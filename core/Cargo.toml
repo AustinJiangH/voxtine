@@ -1,0 +1,19 @@
+[package]
+name = "voixtin-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+cpal = "0.15"
+whisper-rs = "0.11"
+ort = "2.0.0-rc.4" # Silero VAD
+hound = "3.5" # Audio utilities
+ringbuf = "0.3" # Shared memory buffers
+futures = "0.3"
+async-trait = "0.1"

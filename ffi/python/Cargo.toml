@@ -1,0 +1,15 @@
+[package]
+name = "voixtin-python"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "voixtin"
+crate-type = ["cdylib"]
+
+[dependencies]
+voixtin-core = { path = "../../core" }
+pyo3 = { version = "0.21", features = ["extension-module", "abi3-py38"] }
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
