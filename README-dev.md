@@ -19,3 +19,12 @@ winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--passive
 
 ### 3. Critical: The Linker Conflict
 If you have Git for Windows installed, its `link.exe` may conflict with the MSVC linker. Ensure you run build commands from a **Developer PowerShell** (installed with Visual Studio) or manually prioritize the MSVC bin directory in your `PATH`.
+
+### 4. Git Hooks
+This repo ships a `commit-msg` hook in `.githooks/` that strips
+`Co-Authored-By: Claude ...` trailers from commit messages. Enable it once
+per clone:
+
+```bash
+git config core.hooksPath .githooks
+```

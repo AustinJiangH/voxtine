@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#
+# commit-msg hook: strip `Co-Authored-By: Claude ...` trailers from the
+# commit message before the commit is finalised. Other co-authors are
+# left intact.
+#
+# Enable per-clone with:
+#   git config core.hooksPath .githooks
+#
+set -eu
+
+msg_file=$1
+[ -f "$msg_file" ] || exit 0
+
+tmp=$(mktemp)
+# Drop any trailer line whose value mentions Claude (case-insensitive).
+grep -iv '^Co-Authored-By:.*Claude' "$msg_file" > "$tmp" || true
+
+# Collapse trailing blank lines so the message doesn't end with the empty
+# slot the trailer used to occupy.
+awk '
+  /^$/ { buf = buf $0 "\n"; next }
+  { printf "%s", buf; buf = ""; print }
+' "$tmp" > "$msg_file"
+rm -f "$tmp"
