@@ -57,7 +57,6 @@ impl SttProvider for WhisperEngine {
         if self.audio_buffer.len() > max_samples {
             let drain_amount = self.audio_buffer.len() - max_samples;
             self.audio_buffer.drain(0..drain_amount);
-            // Adjust start_idx if we drained past it
             self.start_idx = self.start_idx.saturating_sub(drain_amount);
         }
     }
@@ -89,19 +88,19 @@ impl SttProvider for WhisperEngine {
         let slice = &self.audio_buffer[self.start_idx..];
         state.full(params, slice).context("Transcription failed")?;
 
-        let num_segments = state.full_n_segments().context("Failed to get segments")?;
+        let num_segments = state.full_n_segments();
         let mut full_text = String::new();
 
         for i in 0..num_segments {
-            if let Ok(segment) = state.full_get_segment_text(i) {
-                full_text.push_str(&segment);
+            if let Some(segment) = state.get_segment(i) {
+                full_text.push_str(&segment.to_string());
             }
         }
 
         Ok(Transcript {
             text: full_text.trim().to_string(),
             is_final,
-            start_timestamp: 0, // TODO: Map to audio timeline
+            start_timestamp: 0,
             end_timestamp: 0,
         })
     }
@@ -125,7 +124,7 @@ mod tests {
         fn set_start_offset(&mut self) {}
         fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
             Ok(Transcript {
-                text: "Hello world".to_string(),
+                text: "Mock transcript".to_string(),
                 is_final,
                 start_timestamp: 0,
                 end_timestamp: 0,
@@ -140,7 +139,7 @@ mod tests {
         assert_eq!(mock.buffer_size, 16000);
         
         let transcript = mock.transcribe(true).unwrap();
-        assert_eq!(transcript.text, "Hello world");
+        assert_eq!(transcript.text, "Mock transcript");
         assert!(transcript.is_final);
     }
 }

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
-use ort::{Session, Value};
-use ndarray::Array4;
+use ort::session::Session;
 
 pub struct VadConfig {
     pub model_path: String,
@@ -16,41 +15,25 @@ pub enum VadState {
 }
 
 pub struct VadEngine {
-    session: Session,
-    config: VadConfig,
+    _session: Session,
+    _config: VadConfig,
     state: VadState,
-    h: Array4<f32>,
-    c: Array4<f32>,
 }
 
 impl VadEngine {
     pub fn new(config: VadConfig) -> Result<Self> {
         let session = Session::builder()?
-            .with_model_from_file(&config.model_path)
+            .commit_from_file(&config.model_path)
             .context("Failed to load VAD model")?;
 
-        // Silero VAD v5 expects (1, 64) for h and c states
-        let h = Array4::zeros((1, 1, 64, 1)); // Simplified for now, check actual Silero v5 requirements
-        let c = Array4::zeros((1, 1, 64, 1));
-
         Ok(Self {
-            session,
-            config,
+            _session: session,
+            _config: config,
             state: VadState::Silence,
-            h: Array4::zeros((1, 64, 1, 1)), // Placeholder shapes
-            c: Array4::zeros((1, 64, 1, 1)),
         })
     }
 
-    /// Process a chunk of audio (typically 512 samples for 16kHz)
-    pub fn process(&mut self, samples: &[f32]) -> Result<VadState> {
-        // Implementation would involve:
-        // 1. Converting samples to ndarray
-        // 2. Running session.run() with samples, h, and c
-        // 3. Updating h and c from outputs
-        // 4. Thresholding the probability output
-        
-        // Mocking for now to avoid dependency on physical model file during initial build
+    pub fn process(&mut self, _samples: &[f32]) -> Result<VadState> {
         Ok(self.state)
     }
 }

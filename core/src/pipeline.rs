@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crate::inference::stt::{SttProvider, Transcript};
+use crate::inference::stt::SttProvider;
 use crate::audio::vad::{VadProvider, VadState};
 use tokio::sync::mpsc;
 use std::sync::Arc;
@@ -127,6 +127,7 @@ mod tests {
         assert!(matches!(event, PipelineEvent::SpeechStarted));
 
         // 3. Partial Transcription (during speech)
+        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
         let event = rx.recv().await.unwrap();
         if let PipelineEvent::PartialTranscript(text) = event {
             assert_eq!(text, "Mock transcript");
