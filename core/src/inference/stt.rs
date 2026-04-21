@@ -1,11 +1,24 @@
 use anyhow::{Context, Result};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 use std::path::Path;
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 pub struct SttConfig {
     pub model_path: String,
     pub sample_rate: u32,
     pub use_gpu: bool,
+    /// Initial prompt (a.k.a. context biasing) — improves spelling of niche words.
+    pub initial_prompt: Option<String>,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            sample_rate: 16_000,
+            use_gpu: false,
+            initial_prompt: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -20,11 +33,17 @@ pub trait SttProvider {
     fn push_audio(&mut self, samples: &[f32]);
     fn transcribe(&mut self, is_final: bool) -> Result<Transcript>;
     fn clear_buffer(&mut self);
+    /// Mark the current write position as the start of the active speech segment.
     fn set_start_offset(&mut self);
 }
 
 pub struct WhisperEngine {
+    // The owned `WhisperState` borrows from `ctx`, so the safe move would be a
+    // self-referential struct. We re-create state on demand (cheap relative to
+    // inference) but cache it inside this struct to amortise allocation across
+    // the same engine instance via `Option`.
     ctx: WhisperContext,
+    state: Option<WhisperState>,
     audio_buffer: Vec<f32>,
     config: SttConfig,
     start_idx: usize,
@@ -43,10 +62,18 @@ impl WhisperEngine {
 
         Ok(Self {
             ctx,
+            state: None,
             audio_buffer: Vec::with_capacity(config.sample_rate as usize * 30),
             config,
             start_idx: 0,
         })
+    }
+
+    fn ensure_state(&mut self) -> Result<&mut WhisperState> {
+        if self.state.is_none() {
+            self.state = Some(self.ctx.create_state().context("Failed to create whisper state")?);
+        }
+        Ok(self.state.as_mut().unwrap())
     }
 }
 
@@ -73,24 +100,40 @@ impl SttProvider for WhisperEngine {
     fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
         if self.start_idx >= self.audio_buffer.len() {
             return Ok(Transcript {
-                text: "".to_string(),
+                text: String::new(),
                 is_final,
                 start_timestamp: 0,
                 end_timestamp: 0,
             });
         }
 
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        // Greedy for fast partial passes; beam search for the final, high-quality pass.
+        let strategy = if is_final {
+            SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 }
+        } else {
+            SamplingStrategy::Greedy { best_of: 1 }
+        };
+        let mut params = FullParams::new(strategy);
         params.set_n_threads(if is_final { 4 } else { 2 });
         params.set_language(Some("en"));
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        if let Some(prompt) = self.config.initial_prompt.as_deref() {
+            params.set_initial_prompt(prompt);
+        }
 
-        let mut state = self.ctx.create_state().context("Failed to create state")?;
-        let slice = &self.audio_buffer[self.start_idx..];
-        state.full(params, slice).context("Transcription failed")?;
+        // Snapshot slice end so we can borrow state mutably below.
+        let slice_start = self.start_idx;
+        let slice_end = self.audio_buffer.len();
+        let slice = self.audio_buffer[slice_start..slice_end].to_vec();
+
+        let state = self.ensure_state()?;
+        state.full(params, &slice).context("Transcription failed")?;
 
         let num_segments = state.full_n_segments();
         let mut full_text = String::new();
-
         for i in 0..num_segments {
             if let Some(segment) = state.get_segment(i) {
                 full_text.push_str(&segment.to_string());
@@ -137,7 +180,7 @@ mod tests {
         let mut mock = MockStt { buffer_size: 0 };
         mock.push_audio(&[0.0; 16000]);
         assert_eq!(mock.buffer_size, 16000);
-        
+
         let transcript = mock.transcribe(true).unwrap();
         assert_eq!(transcript.text, "Mock transcript");
         assert!(transcript.is_final);
