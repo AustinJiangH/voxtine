@@ -159,20 +159,25 @@ where
                 if synth_barge.generation() != req.turn_id {
                     continue;
                 }
-                let frame = match tts.synthesize(&req.text) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("tts synth failed: {e}");
-                        continue;
+                // Streaming synth: emit is called per chunk the backend
+                // produces. The closure both pushes to the sink AND
+                // returns false on barge-in so the backend aborts
+                // mid-synthesis rather than running to completion.
+                let barge_for_emit = synth_barge.clone();
+                let sink_for_emit = Arc::clone(&synth_sink);
+                let turn_id = req.turn_id;
+                let synth_result = tts.synthesize_stream(&req.text, &mut |frame| {
+                    if barge_for_emit.generation() != turn_id {
+                        return false;
                     }
-                };
-                // Re-check after synthesis — a barge-in during the
-                // synthesis window means nobody wants this audio.
-                if synth_barge.generation() != req.turn_id {
-                    continue;
-                }
-                if let Err(e) = synth_sink.push_frame(&frame) {
-                    log::warn!("tts frame rejected by sink: {e}");
+                    if let Err(e) = sink_for_emit.push_frame(&frame) {
+                        log::warn!("tts frame rejected by sink: {e}");
+                        return false;
+                    }
+                    true
+                });
+                if let Err(e) = synth_result {
+                    log::warn!("tts synth failed: {e}");
                 }
             }
         });
@@ -276,7 +281,7 @@ mod tests {
     use crate::audio::vad::{VadProvider, VadState};
     use crate::inference::llm::{LlmEvent, LlmProvider};
     use crate::inference::stt::{SttProvider, Transcript};
-    use crate::inference::tts::{SineToneTts, TtsProvider};
+    use crate::inference::tts::{ChunkedSineTts, SineToneTts, TtsProvider};
     use crate::media::{AudioFrame, TokenFrame};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex as StdMutex;
@@ -400,6 +405,42 @@ mod tests {
         assert!(frames.iter().all(|f| f.sample_rate == 16_000));
         assert!(frames.iter().any(|f| !f.samples.is_empty()));
 
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn chunked_tts_produces_multiple_sink_frames_per_sentence() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            ChunkedSineTts::new(16_000, 5, 20), // 5 chunks of 20 ms each
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        for _ in 0..80 {
+            if sink.frames().len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let frames = sink.frames();
+        assert!(
+            frames.len() >= 5,
+            "expected ≥5 streamed chunks, got {}",
+            frames.len()
+        );
         engine.shutdown().expect("clean shutdown");
     }
 

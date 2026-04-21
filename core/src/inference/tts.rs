@@ -31,6 +31,26 @@ pub trait TtsProvider: Send {
     /// mono `AudioFrame` at `sample_rate()`. Samples are in the
     /// `[-1.0, 1.0]` range.
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame>;
+
+    /// Streaming synthesis. The backend calls `emit(frame)` as each
+    /// audio chunk is produced — e.g. Piper can flush a frame per
+    /// phoneme batch so the first 3–4 words are audible before the
+    /// sentence is fully synthesised. If `emit` returns `false` the
+    /// backend must stop producing and return (the caller has decided
+    /// the output is no longer wanted, usually because of a barge-in).
+    ///
+    /// Default implementation: call `synthesize` once and emit the
+    /// single resulting frame. Backends with native streaming support
+    /// should override to achieve within-sentence overlap.
+    fn synthesize_stream(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AudioFrame) -> bool,
+    ) -> Result<()> {
+        let frame = self.synthesize(text)?;
+        emit(frame);
+        Ok(())
+    }
 }
 
 /// Development TTS that emits a short, enveloped sine tone. Duration
@@ -100,6 +120,55 @@ impl TtsProvider for SineToneTts {
     }
 }
 
+/// Test helper: TTS that emits multiple small frames per sentence so
+/// `synthesize_stream` is exercised against the callback contract.
+pub struct ChunkedSineTts {
+    sample_rate: u32,
+    chunk_ms: u32,
+    chunks_per_sentence: usize,
+}
+
+impl ChunkedSineTts {
+    pub fn new(sample_rate: u32, chunks_per_sentence: usize, chunk_ms: u32) -> Self {
+        Self {
+            sample_rate,
+            chunk_ms,
+            chunks_per_sentence,
+        }
+    }
+}
+
+impl TtsProvider for ChunkedSineTts {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
+        // Not used when synthesize_stream is overridden, but trait
+        // requires it.
+        let samples_per_chunk = (self.sample_rate * self.chunk_ms / 1000) as usize;
+        let total = samples_per_chunk * self.chunks_per_sentence;
+        let _ = text;
+        Ok(AudioFrame::new_mono(vec![0.0; total], self.sample_rate))
+    }
+
+    fn synthesize_stream(
+        &mut self,
+        _text: &str,
+        emit: &mut dyn FnMut(AudioFrame) -> bool,
+    ) -> Result<()> {
+        let samples_per_chunk = (self.sample_rate * self.chunk_ms / 1000) as usize;
+        for i in 0..self.chunks_per_sentence {
+            let amp = (i + 1) as f32 / self.chunks_per_sentence as f32 * 0.1;
+            let chunk = vec![amp; samples_per_chunk];
+            if !emit(AudioFrame::new_mono(chunk, self.sample_rate)) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +197,41 @@ mod tests {
         let mut tts = SineToneTts::new(16_000);
         let audio = tts.synthesize("").unwrap();
         assert!(!audio.samples.is_empty());
+    }
+
+    #[test]
+    fn default_synthesize_stream_emits_one_frame() {
+        let mut tts = SineToneTts::new(16_000);
+        let mut frames = 0;
+        tts.synthesize_stream("hi", &mut |_| {
+            frames += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(frames, 1, "default impl should emit exactly one frame");
+    }
+
+    #[test]
+    fn chunked_tts_emits_multiple_frames() {
+        let mut tts = ChunkedSineTts::new(16_000, 4, 50);
+        let mut frames = 0;
+        tts.synthesize_stream("hello world", &mut |_| {
+            frames += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(frames, 4);
+    }
+
+    #[test]
+    fn chunked_tts_stops_when_emit_returns_false() {
+        let mut tts = ChunkedSineTts::new(16_000, 10, 50);
+        let mut frames = 0;
+        tts.synthesize_stream("hello world", &mut |_| {
+            frames += 1;
+            frames < 3
+        })
+        .unwrap();
+        assert_eq!(frames, 3, "should stop after third frame (returned false)");
     }
 }
