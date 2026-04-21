@@ -87,14 +87,18 @@ async fn main() -> Result<()> {
         let mut tts = SineToneTts::new(playback_rate);
         while let Some(ev) = event_rx.recv().await {
             match ev {
-                PipelineEvent::SpeechStarted => eprintln!("[pipeline] speech started"),
-                PipelineEvent::SpeechEnded => eprintln!("[pipeline] speech ended"),
-                PipelineEvent::PartialTranscript(t) => eprintln!("[pipeline] partial: {t}"),
-                PipelineEvent::FinalTranscript(t) => eprintln!("[pipeline] final:   {t}"),
-                PipelineEvent::LlmToken(t) => eprint!("{t}"),
-                PipelineEvent::LlmSentence(s) => {
-                    eprintln!("\n[pipeline] sentence: {s}");
-                    match tts.synthesize(&s) {
+                PipelineEvent::SpeechStarted { .. } => eprintln!("[pipeline] speech started"),
+                PipelineEvent::SpeechEnded { .. } => eprintln!("[pipeline] speech ended"),
+                PipelineEvent::PartialTranscript { text, .. } => {
+                    eprintln!("[pipeline] partial: {text}")
+                }
+                PipelineEvent::FinalTranscript { text, .. } => {
+                    eprintln!("[pipeline] final:   {text}")
+                }
+                PipelineEvent::LlmToken { text, .. } => eprint!("{text}"),
+                PipelineEvent::LlmSentence { text, .. } => {
+                    eprintln!("\n[pipeline] sentence: {text}");
+                    match tts.synthesize(&text) {
                         Ok(frame) => {
                             if let Err(e) = tts_sink.push_frame(&frame) {
                                 eprintln!("[tts] push error: {e}");
@@ -103,7 +107,26 @@ async fn main() -> Result<()> {
                         Err(e) => eprintln!("[tts] synth error: {e}"),
                     }
                 }
-                PipelineEvent::LlmFinished => eprintln!("\n[pipeline] llm finished"),
+                PipelineEvent::LlmFinished { turn_id, .. } => {
+                    eprintln!("\n[pipeline] llm finished (turn {turn_id})");
+                }
+                PipelineEvent::TurnMetrics(m) => {
+                    let ttft = m
+                        .llm_ttft
+                        .map(|d| format!("{} ms", d.as_millis()))
+                        .unwrap_or_else(|| "—".into());
+                    let first_sent = m
+                        .llm_first_sentence
+                        .map(|d| format!("{} ms", d.as_millis()))
+                        .unwrap_or_else(|| "—".into());
+                    eprintln!(
+                        "[metrics] turn {} | ttft {} | first sentence {} | llm total {} ms",
+                        m.turn_id,
+                        ttft,
+                        first_sent,
+                        m.llm_total.as_millis()
+                    );
+                }
             }
         }
     });
