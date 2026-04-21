@@ -247,8 +247,11 @@ where
 
                 // Handler dispatch. Runs against the live PipelineEvent
                 // before it's converted, so handler hooks see the same
-                // shape they always did.
+                // shape they always did. Probability stream isn't
+                // surfaced through AgentHandler — frontends that want
+                // it should subscribe to the broadcast.
                 match &ev {
+                    PipelineEvent::SpeechProbability { .. } => {}
                     PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),
                     PipelineEvent::SpeechEnded { .. } => handler.on_speech_ended(),
                     PipelineEvent::PartialTranscript { text, .. } => {
@@ -352,10 +355,10 @@ impl RunningEngine {
 mod tests {
     use super::*;
     use crate::audio::test_support::{CapturingSink, ChannelSource};
-    use crate::audio::vad::{VadProvider, VadState};
+    use crate::audio::vad::{VadDecision, VadProvider, VadState};
     use crate::inference::llm::{LlmEvent, LlmProvider};
     use crate::inference::stt::{SttProvider, Transcript};
-    use crate::inference::tts::{ChunkedSineTts, SineToneTts, TtsProvider};
+    use crate::inference::tts::{ChunkedSineTts, SineToneTts};
     use crate::media::{AudioFrame, TokenFrame};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex as StdMutex;
@@ -367,9 +370,11 @@ mod tests {
         flip: bool,
     }
     impl VadProvider for ToggleVad {
-        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
             self.flip = !self.flip;
-            Ok(if self.flip { VadState::Speech } else { VadState::Silence })
+            let state = if self.flip { VadState::Speech } else { VadState::Silence };
+            let p = if self.flip { 1.0 } else { 0.0 };
+            Ok(VadDecision::new(state, p))
         }
     }
 
@@ -567,6 +572,51 @@ mod tests {
         assert!(saw_speech_ended, "broadcast missed SpeechEnded");
         assert!(saw_final, "broadcast missed FinalTranscript");
         assert!(saw_metrics, "broadcast missed TurnMetrics");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn speech_probability_events_reach_subscribers() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        for _ in 0..3 {
+            feed.push(f.clone()).await.unwrap();
+        }
+
+        let mut probabilities = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::SpeechProbability { value, .. })) => probabilities.push(value),
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(probabilities.len() >= 3,
+                "expected ≥3 SpeechProbability events, got {}",
+                probabilities.len());
+        for p in &probabilities {
+            assert!((0.0..=1.0).contains(p), "probability out of range: {}", p);
+        }
 
         engine.shutdown().expect("clean shutdown");
     }

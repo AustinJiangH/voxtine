@@ -68,6 +68,9 @@ pub enum EngineEvent {
 impl From<PipelineEvent> for EngineEvent {
     fn from(pe: PipelineEvent) -> Self {
         match pe {
+            PipelineEvent::SpeechProbability { value, at } => {
+                EngineEvent::SpeechProbability { value, at }
+            }
             PipelineEvent::SpeechStarted { at } => EngineEvent::SpeechStarted { at },
             PipelineEvent::SpeechEnded { at } => EngineEvent::SpeechEnded { at },
             PipelineEvent::PartialTranscript { text, at } => {

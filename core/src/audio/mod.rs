@@ -15,7 +15,7 @@ pub use buffer::{AudioBuffer, RingBuffer};
 pub use driver::{AudioDriverConfig, AudioSource, CpalAudioSource};
 pub use playback::{AudioSink, CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
 pub use processor::{AudioProcessor, AudioProcessorConfig};
-pub use vad::{EnergyVad, VadConfig, VadEngine, VadProvider, VadState};
+pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};
 
 /// Audio format specifications
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

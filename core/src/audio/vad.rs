@@ -52,6 +52,25 @@ pub enum VadState {
     Speech,
 }
 
+/// Result of one VAD evaluation. The state is what the pipeline acts
+/// on; the probability is what the UI uses to drive a continuous
+/// "Pulse Orb" responsiveness — high values when the user is mid-word,
+/// low when silent. `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VadDecision {
+    pub state: VadState,
+    pub probability: f32,
+}
+
+impl VadDecision {
+    pub fn new(state: VadState, probability: f32) -> Self {
+        Self {
+            state,
+            probability: probability.clamp(0.0, 1.0),
+        }
+    }
+}
+
 pub struct VadEngine {
     session: Session,
     config: VadConfig,
@@ -154,7 +173,7 @@ impl VadEngine {
 }
 
 impl VadProvider for VadEngine {
-    fn process(&mut self, frame: &AudioFrame) -> Result<VadState> {
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision> {
         if frame.sample_rate != self.config.sample_rate {
             anyhow::bail!(
                 "VadEngine configured for {} Hz, got {} Hz frame",
@@ -163,12 +182,12 @@ impl VadProvider for VadEngine {
             );
         }
         let prob = self.score_frame(&frame.samples)?;
-        Ok(self.update_state(prob))
+        Ok(VadDecision::new(self.update_state(prob), prob))
     }
 }
 
 pub trait VadProvider {
-    fn process(&mut self, frame: &AudioFrame) -> Result<VadState>;
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision>;
 }
 
 /// Dependency-free RMS-threshold VAD. Useful for smoke tests and demos
@@ -210,10 +229,10 @@ impl EnergyVad {
 }
 
 impl VadProvider for EnergyVad {
-    fn process(&mut self, frame: &AudioFrame) -> Result<VadState> {
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision> {
         let samples = &frame.samples;
         if samples.is_empty() {
-            return Ok(self.state);
+            return Ok(VadDecision::new(self.state, 0.0));
         }
         // Keep the configured sample rate in sync with actual input so
         // frame_ms is computed against the right denominator.
@@ -222,6 +241,10 @@ impl VadProvider for EnergyVad {
         }
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
         let is_voice = rms >= self.threshold_rms;
+        // Map RMS to a [0, 1] probability: at threshold → 0.5, scales
+        // up linearly to 1.0 at 4× threshold. Crude but useful for an
+        // orb animation.
+        let probability = (rms / (self.threshold_rms.max(1e-6) * 2.0)).clamp(0.0, 1.0);
         let frame_ms = (samples.len() as u32 * 1000) / self.sample_rate.max(1);
 
         match self.state {
@@ -248,7 +271,7 @@ impl VadProvider for EnergyVad {
                 }
             }
         }
-        Ok(self.state)
+        Ok(VadDecision::new(self.state, probability))
     }
 }
 
@@ -261,8 +284,10 @@ mod tests {
     }
 
     impl VadProvider for MockVad {
-        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
-            Ok(if self.is_speech { VadState::Speech } else { VadState::Silence })
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
+            let state = if self.is_speech { VadState::Speech } else { VadState::Silence };
+            let probability = if self.is_speech { 1.0 } else { 0.0 };
+            Ok(VadDecision::new(state, probability))
         }
     }
 
@@ -279,22 +304,24 @@ mod tests {
     #[test]
     fn test_mock_vad() {
         let mut vad = MockVad { is_speech: true };
-        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Speech);
+        let decision = vad.process(&silent_frame(512, 16_000)).unwrap();
+        assert_eq!(decision.state, VadState::Speech);
+        assert_eq!(decision.probability, 1.0);
     }
 
     #[test]
     fn energy_vad_silent_stays_silent() {
         let mut vad = EnergyVad::new(16_000);
-        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Silence);
-        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Silence);
+        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap().state, VadState::Silence);
+        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap().state, VadState::Silence);
     }
 
     #[test]
     fn energy_vad_triggers_on_loud_frames() {
         let mut vad = EnergyVad::new(16_000).with_threshold(0.01);
         let loud = tone_frame(512, 16_000, 0.3);
-        assert_eq!(vad.process(&loud).unwrap(), VadState::Silence);
-        assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
+        assert_eq!(vad.process(&loud).unwrap().state, VadState::Silence);
+        assert_eq!(vad.process(&loud).unwrap().state, VadState::Speech);
     }
 
     #[test]
@@ -304,11 +331,19 @@ mod tests {
             .with_hysteresis(1, 100);
         let loud = tone_frame(512, 16_000, 0.3);
         let quiet = silent_frame(512, 16_000);
-        assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
-        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
-        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
-        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
-        assert_eq!(vad.process(&quiet).unwrap(), VadState::Silence);
+        assert_eq!(vad.process(&loud).unwrap().state, VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap().state, VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap().state, VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap().state, VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap().state, VadState::Silence);
+    }
+
+    #[test]
+    fn energy_vad_reports_probability_above_zero_for_loud_frame() {
+        let mut vad = EnergyVad::new(16_000).with_threshold(0.01);
+        let loud = tone_frame(512, 16_000, 0.3);
+        let decision = vad.process(&loud).unwrap();
+        assert!(decision.probability > 0.0);
     }
 
     /// State-machine logic isolated from ONNX. Verifies hysteresis behaviour.

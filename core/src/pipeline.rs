@@ -39,6 +39,10 @@ pub struct TurnMetrics {
 
 #[derive(Debug, Clone)]
 pub enum PipelineEvent {
+    /// Continuous VAD probability (per audio frame). Cadence ≈ source
+    /// frame rate. Frontend uses this to drive a reactive listening
+    /// indicator (the "Pulse Orb" in the GUI design).
+    SpeechProbability { value: f32, at: Instant },
     SpeechStarted { at: Instant },
     PartialTranscript { text: String, at: Instant },
     FinalTranscript { text: String, at: Instant },
@@ -60,15 +64,11 @@ struct TurnTimer {
 /// `abort` (miss, barge-in).
 struct Speculation {
     input_text: String,
-    started_at: Instant,
     abort_flag: Arc<AtomicBool>,
     commit_flag: Arc<AtomicBool>,
-    buffered: Arc<StdMutex<Vec<LlmEvent>>>,
     turn_id_slot: Arc<AtomicU64>,
     speech_ended_slot: Arc<StdMutex<Option<Instant>>>,
     stt_final_latency_slot: Arc<StdMutex<Duration>>,
-    first_token_at: Arc<StdMutex<Option<Instant>>>,
-    first_sentence_at: Arc<StdMutex<Option<Instant>>>,
     /// Wakes the forwarder when the pipeline decides commit or abort
     /// *after* `llm_rx` has already closed (otherwise the forwarder
     /// would sit forever awaiting an already-drained channel).
@@ -160,13 +160,14 @@ where
             },
         }
 
-        let decision: Decision = {
+        let (decision, vad_probability) = {
             let mut vad = self.vad.lock().await;
             let mut stt = self.stt.lock().await;
             stt.push_audio(&frame);
-            let vad_state = vad.process(&frame)?;
+            let vad_decision = vad.process(&frame)?;
+            let vad_state = vad_decision.state;
 
-            match (self.is_user_speaking, vad_state) {
+            let d = match (self.is_user_speaking, vad_state) {
                 (false, VadState::Speech) => {
                     stt.set_start_offset();
                     Decision::SpeechStarted
@@ -203,8 +204,19 @@ where
                     }
                 }
                 _ => Decision::None,
-            }
+            };
+            (d, vad_decision.probability)
         };
+
+        // Emit the per-frame probability before the state-machine
+        // decision so subscribers see a continuous stream.
+        let _ = self
+            .event_tx
+            .send(PipelineEvent::SpeechProbability {
+                value: vad_probability,
+                at: Instant::now(),
+            })
+            .await;
 
         match decision {
             Decision::None => {}
@@ -386,15 +398,11 @@ where
 
         self.speculation = Some(Speculation {
             input_text: text,
-            started_at: Instant::now(),
             abort_flag,
             commit_flag,
-            buffered,
             turn_id_slot,
             speech_ended_slot,
             stt_final_latency_slot,
-            first_token_at,
-            first_sentence_at,
             decision,
         });
 
@@ -762,8 +770,10 @@ mod tests {
     }
 
     impl VadProvider for ToggleMockVad {
-        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
-            Ok(if self.is_speech { VadState::Speech } else { VadState::Silence })
+        fn process(&mut self, _frame: &AudioFrame) -> Result<crate::audio::vad::VadDecision> {
+            let state = if self.is_speech { VadState::Speech } else { VadState::Silence };
+            let p = if self.is_speech { 1.0 } else { 0.0 };
+            Ok(crate::audio::vad::VadDecision::new(state, p))
         }
     }
 
@@ -821,6 +831,19 @@ mod tests {
         out
     }
 
+    /// Receive the next event that isn't a `SpeechProbability`. The
+    /// per-frame probability stream interleaves with everything else
+    /// and would clutter the assertions in tests written before it
+    /// existed.
+    async fn recv_non_probability(rx: &mut mpsc::Receiver<PipelineEvent>) -> Option<PipelineEvent> {
+        loop {
+            match rx.recv().await? {
+                PipelineEvent::SpeechProbability { .. } => continue,
+                other => return Some(other),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_pipeline_full_cycle() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -832,7 +855,7 @@ mod tests {
             vad.is_speech = true;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
 
         {
             let mut vad = pipeline.vad.lock().await;
@@ -840,11 +863,11 @@ mod tests {
         }
         pipeline.process_audio(frame(512)).await.unwrap();
 
-        match rx.recv().await.unwrap() {
+        match recv_non_probability(&mut rx).await.unwrap() {
             PipelineEvent::FinalTranscript { text, .. } => assert_eq!(text, "Hello machine"),
             other => panic!("Expected FinalTranscript, got {:?}", other),
         }
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechEnded { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechEnded { .. }));
 
         let rest = drain(&mut rx, Duration::from_millis(100)).await;
         let has_token = rest.iter().any(|e| matches!(e, PipelineEvent::LlmToken { text, .. } if text == "Hi"));
@@ -920,15 +943,15 @@ mod tests {
             v.is_speech = true;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
 
         {
             let mut v = pipeline.vad.lock().await;
             v.is_speech = false;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::FinalTranscript { .. }));
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechEnded { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::FinalTranscript { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechEnded { .. }));
 
         let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
 
@@ -982,7 +1005,7 @@ mod tests {
         }
         pipeline.process_audio(frame(512)).await.unwrap();
         // Drain SpeechStarted.
-        assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
 
         // Produce partial transcripts with enough wall-clock elapsed
         // between them to cross the speculation stability threshold.
