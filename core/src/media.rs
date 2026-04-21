@@ -10,18 +10,25 @@
 //! Every frame carries a timestamp so the latency spine works without
 //! side-channel bookkeeping.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A chunk of PCM audio flowing through the system — mic capture, TTS
 /// output, telephone adapter ingress, etc. Samples are `f32` in the
 /// `[-1.0, 1.0]` range.
+///
+/// Samples are held in an `Arc<[f32]>` so cloning a frame is O(1) —
+/// multi-consumer fan-out (tests, tees, logging sinks) doesn't copy
+/// the audio buffer. Constructing from a `Vec<f32>` reuses the Vec's
+/// allocation via the `Vec -> Arc<[T]>` conversion in std, so capture
+/// callbacks still build a single allocation per frame.
 #[derive(Debug, Clone)]
 pub struct AudioFrame {
-    /// Mono or interleaved multi-channel PCM, channel count governed by
-    /// `channels`. Capture downmixes to mono at the driver; TTS emits
-    /// mono; transport adapters may emit multi-channel but should
-    /// downmix before feeding the pipeline.
-    pub samples: Vec<f32>,
+    /// Mono or interleaved multi-channel PCM, channel count governed
+    /// by `channels`. Capture downmixes to mono at the driver; TTS
+    /// emits mono; transport adapters may emit multi-channel but
+    /// should downmix before feeding the pipeline.
+    pub samples: Arc<[f32]>,
     pub sample_rate: u32,
     pub channels: u16,
     /// When the first sample of this frame entered the process (mic
@@ -30,18 +37,18 @@ pub struct AudioFrame {
 }
 
 impl AudioFrame {
-    pub fn new_mono(samples: Vec<f32>, sample_rate: u32) -> Self {
+    pub fn new_mono(samples: impl Into<Arc<[f32]>>, sample_rate: u32) -> Self {
         Self {
-            samples,
+            samples: samples.into(),
             sample_rate,
             channels: 1,
             timestamp: Instant::now(),
         }
     }
 
-    pub fn new(samples: Vec<f32>, sample_rate: u32, channels: u16) -> Self {
+    pub fn new(samples: impl Into<Arc<[f32]>>, sample_rate: u32, channels: u16) -> Self {
         Self {
-            samples,
+            samples: samples.into(),
             sample_rate,
             channels: channels.max(1),
             timestamp: Instant::now(),
@@ -95,5 +102,15 @@ mod tests {
         let f = AudioFrame::new(vec![0.0; 32_000], 16_000, 2);
         assert_eq!(f.duration(), Duration::from_millis(1000));
         assert_eq!(f.frames_per_channel(), 16_000);
+    }
+
+    #[test]
+    fn clone_shares_sample_buffer() {
+        let f1 = AudioFrame::new_mono(vec![0.1, 0.2, 0.3], 16_000);
+        assert_eq!(Arc::strong_count(&f1.samples), 1);
+        let f2 = f1.clone();
+        // Both frames point to the same allocation.
+        assert_eq!(Arc::strong_count(&f1.samples), 2);
+        assert!(Arc::ptr_eq(&f1.samples, &f2.samples));
     }
 }
