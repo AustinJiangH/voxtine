@@ -1,5 +1,7 @@
+use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use std::path::Path;
+use std::time::Instant;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 pub struct SttConfig {
@@ -25,12 +27,22 @@ impl Default for SttConfig {
 pub struct Transcript {
     pub text: String,
     pub is_final: bool,
-    pub start_timestamp: u64,
-    pub end_timestamp: u64,
+    /// When the transcript was produced.
+    pub emitted_at: Instant,
+}
+
+impl Transcript {
+    pub fn now(text: String, is_final: bool) -> Self {
+        Self {
+            text,
+            is_final,
+            emitted_at: Instant::now(),
+        }
+    }
 }
 
 pub trait SttProvider {
-    fn push_audio(&mut self, samples: &[f32]);
+    fn push_audio(&mut self, frame: &AudioFrame);
     fn transcribe(&mut self, is_final: bool) -> Result<Transcript>;
     fn clear_buffer(&mut self);
     /// Mark the current write position as the start of the active speech segment.
@@ -78,8 +90,15 @@ impl WhisperEngine {
 }
 
 impl SttProvider for WhisperEngine {
-    fn push_audio(&mut self, samples: &[f32]) {
-        self.audio_buffer.extend_from_slice(samples);
+    fn push_audio(&mut self, frame: &AudioFrame) {
+        if frame.sample_rate != self.config.sample_rate {
+            log::warn!(
+                "WhisperEngine configured for {} Hz, received {} Hz frame — audio quality will degrade until a resampler is wired in",
+                self.config.sample_rate,
+                frame.sample_rate
+            );
+        }
+        self.audio_buffer.extend_from_slice(&frame.samples);
         let max_samples = (self.config.sample_rate * 30) as usize;
         if self.audio_buffer.len() > max_samples {
             let drain_amount = self.audio_buffer.len() - max_samples;
@@ -99,12 +118,7 @@ impl SttProvider for WhisperEngine {
 
     fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
         if self.start_idx >= self.audio_buffer.len() {
-            return Ok(Transcript {
-                text: String::new(),
-                is_final,
-                start_timestamp: 0,
-                end_timestamp: 0,
-            });
+            return Ok(Transcript::now(String::new(), is_final));
         }
 
         // Greedy for fast partial passes; beam search for the final, high-quality pass.
@@ -140,12 +154,7 @@ impl SttProvider for WhisperEngine {
             }
         }
 
-        Ok(Transcript {
-            text: full_text.trim().to_string(),
-            is_final,
-            start_timestamp: 0,
-            end_timestamp: 0,
-        })
+        Ok(Transcript::now(full_text.trim().to_string(), is_final))
     }
 }
 
@@ -158,28 +167,24 @@ mod tests {
     }
 
     impl SttProvider for MockStt {
-        fn push_audio(&mut self, samples: &[f32]) {
-            self.buffer_size += samples.len();
+        fn push_audio(&mut self, frame: &AudioFrame) {
+            self.buffer_size += frame.samples.len();
         }
         fn clear_buffer(&mut self) {
             self.buffer_size = 0;
         }
         fn set_start_offset(&mut self) {}
         fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
-            Ok(Transcript {
-                text: "Mock transcript".to_string(),
-                is_final,
-                start_timestamp: 0,
-                end_timestamp: 0,
-            })
+            Ok(Transcript::now("Mock transcript".to_string(), is_final))
         }
     }
 
     #[test]
     fn test_mock_stt() {
         let mut mock = MockStt { buffer_size: 0 };
-        mock.push_audio(&[0.0; 16000]);
-        assert_eq!(mock.buffer_size, 16000);
+        let frame = AudioFrame::new_mono(vec![0.0; 16_000], 16_000);
+        mock.push_audio(&frame);
+        assert_eq!(mock.buffer_size, 16_000);
 
         let transcript = mock.transcribe(true).unwrap();
         assert_eq!(transcript.text, "Mock transcript");

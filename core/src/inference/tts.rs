@@ -8,6 +8,7 @@
 //! `SineToneTts` implementation exists so the end-to-end pipeline can be
 //! exercised and heard without any model files.
 
+use crate::media::AudioFrame;
 use anyhow::Result;
 
 pub struct TtsConfig {
@@ -23,12 +24,13 @@ impl Default for TtsConfig {
 }
 
 pub trait TtsProvider: Send {
-    /// Sample rate (Hz) of the f32 PCM returned by `synthesize`.
+    /// Sample rate (Hz) of the audio frames returned by `synthesize`.
     fn sample_rate(&self) -> u32;
 
-    /// Synthesise one chunk of text — typically a sentence — into mono
-    /// f32 PCM at `sample_rate()`. Samples are in the [-1.0, 1.0] range.
-    fn synthesize(&mut self, text: &str) -> Result<Vec<f32>>;
+    /// Synthesise one chunk of text — typically a sentence — into a
+    /// mono `AudioFrame` at `sample_rate()`. Samples are in the
+    /// `[-1.0, 1.0]` range.
+    fn synthesize(&mut self, text: &str) -> Result<AudioFrame>;
 }
 
 /// Development TTS that emits a short, enveloped sine tone. Duration
@@ -69,16 +71,15 @@ impl TtsProvider for SineToneTts {
         self.sample_rate
     }
 
-    fn synthesize(&mut self, text: &str) -> Result<Vec<f32>> {
+    fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
         let char_count = text.chars().count().max(1) as u32;
         let total_samples = (self.sample_rate * char_count * self.ms_per_char / 1000) as usize;
         if total_samples == 0 {
-            return Ok(Vec::new());
+            return Ok(AudioFrame::new_mono(Vec::new(), self.sample_rate));
         }
 
         let mut out = Vec::with_capacity(total_samples);
         let step = 2.0 * std::f32::consts::PI * self.freq_hz / self.sample_rate as f32;
-        // ~20 ms linear attack/release to avoid clicks.
         let attack = ((self.sample_rate as f32) * 0.02) as usize;
 
         for i in 0..total_samples {
@@ -95,7 +96,7 @@ impl TtsProvider for SineToneTts {
                 self.phase -= std::f32::consts::TAU;
             }
         }
-        Ok(out)
+        Ok(AudioFrame::new_mono(out, self.sample_rate))
     }
 }
 
@@ -108,24 +109,24 @@ mod tests {
         let mut tts = SineToneTts::new(16_000);
         let short = tts.synthesize("hi").unwrap();
         let long = tts.synthesize("hello world from voixtin").unwrap();
-        assert!(long.len() > short.len() * 4);
+        assert!(long.samples.len() > short.samples.len() * 4);
     }
 
     #[test]
     fn sine_samples_are_in_range() {
         let mut tts = SineToneTts::new(16_000).with_amplitude(0.5);
         let audio = tts.synthesize("test").unwrap();
-        assert!(!audio.is_empty());
-        for s in &audio {
+        assert!(!audio.samples.is_empty());
+        assert_eq!(audio.sample_rate, 16_000);
+        for s in &audio.samples {
             assert!((-0.5..=0.5).contains(s), "sample out of range: {}", s);
         }
     }
 
     #[test]
     fn empty_text_still_produces_some_audio() {
-        // chars().count().max(1) keeps us from zero-length synthesis.
         let mut tts = SineToneTts::new(16_000);
         let audio = tts.synthesize("").unwrap();
-        assert!(!audio.is_empty());
+        assert!(!audio.samples.is_empty());
     }
 }

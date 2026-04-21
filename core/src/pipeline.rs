@@ -2,6 +2,7 @@ use crate::audio::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::llm::{LlmEvent, LlmProvider};
 use crate::inference::stt::SttProvider;
+use crate::media::AudioFrame;
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,21 +65,21 @@ where
 
     /// Drive the pipeline from an audio stream. Returns when the audio
     /// channel is closed or the event channel is dropped.
-    pub async fn run_loop(mut self, mut audio_rx: mpsc::Receiver<Vec<f32>>) -> Result<()> {
-        while let Some(samples) = audio_rx.recv().await {
-            if self.process_audio(samples).await.is_err() {
+    pub async fn run_loop(mut self, mut audio_rx: mpsc::Receiver<AudioFrame>) -> Result<()> {
+        while let Some(frame) = audio_rx.recv().await {
+            if self.process_audio(frame).await.is_err() {
                 break;
             }
         }
         Ok(())
     }
 
-    pub async fn process_audio(&mut self, samples: Vec<f32>) -> Result<()> {
+    pub async fn process_audio(&mut self, frame: AudioFrame) -> Result<()> {
         let mut vad = self.vad.lock().await;
         let mut stt = self.stt.lock().await;
 
-        stt.push_audio(&samples);
-        let vad_state = vad.process(&samples)?;
+        stt.push_audio(&frame);
+        let vad_state = vad.process(&frame)?;
 
         match (self.is_user_speaking, vad_state) {
             (false, VadState::Speech) => {
@@ -124,8 +125,8 @@ where
                                 continue;
                             }
                             let pipe_event = match event {
-                                LlmEvent::Token(t) => PipelineEvent::LlmToken(t),
-                                LlmEvent::SentenceBoundary(s) => PipelineEvent::LlmSentence(s),
+                                LlmEvent::Token(t) => PipelineEvent::LlmToken(t.text),
+                                LlmEvent::SentenceBoundary(s) => PipelineEvent::LlmSentence(s.text),
                                 LlmEvent::Finished => PipelineEvent::LlmFinished,
                             };
                             if event_tx.send(pipe_event).await.is_err() {
@@ -163,30 +164,30 @@ mod tests {
     use super::*;
     use crate::inference::llm::LlmEvent;
     use crate::inference::stt::Transcript;
+    use crate::media::TokenFrame;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn frame(n: usize) -> AudioFrame {
+        AudioFrame::new_mono(vec![0.0; n], 16_000)
+    }
 
     struct ToggleMockVad {
         is_speech: bool,
     }
 
     impl VadProvider for ToggleMockVad {
-        fn process(&mut self, _samples: &[f32]) -> Result<VadState> {
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
             Ok(if self.is_speech { VadState::Speech } else { VadState::Silence })
         }
     }
 
     struct MockStt;
     impl SttProvider for MockStt {
-        fn push_audio(&mut self, _samples: &[f32]) {}
+        fn push_audio(&mut self, _frame: &AudioFrame) {}
         fn clear_buffer(&mut self) {}
         fn set_start_offset(&mut self) {}
         fn transcribe(&mut self, _is_final: bool) -> Result<Transcript> {
-            Ok(Transcript {
-                text: "Hello machine".to_string(),
-                is_final: true,
-                start_timestamp: 0,
-                end_timestamp: 0,
-            })
+            Ok(Transcript::now("Hello machine".to_string(), true))
         }
     }
 
@@ -199,7 +200,7 @@ mod tests {
             _abort: Arc<AtomicBool>,
         ) -> Result<()> {
             tokio::spawn(async move {
-                tx.send(LlmEvent::Token("Hi".to_string())).await.ok();
+                tx.send(LlmEvent::Token(TokenFrame::now("Hi"))).await.ok();
                 tx.send(LlmEvent::Finished).await.ok();
             });
             Ok(())
@@ -212,20 +213,18 @@ mod tests {
         let vad = ToggleMockVad { is_speech: false };
         let mut pipeline = Pipeline::new(vad, MockStt, MockLlm, tx);
 
-        // Speech Starts
         {
             let mut vad = pipeline.vad.lock().await;
             vad.is_speech = true;
         }
-        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
+        pipeline.process_audio(frame(512)).await.unwrap();
         assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechStarted));
 
-        // Speech Ends -> STT -> LLM
         {
             let mut vad = pipeline.vad.lock().await;
             vad.is_speech = false;
         }
-        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
+        pipeline.process_audio(frame(512)).await.unwrap();
 
         match rx.recv().await.unwrap() {
             PipelineEvent::FinalTranscript(text) => assert_eq!(text, "Hello machine"),
@@ -242,8 +241,6 @@ mod tests {
 
     #[tokio::test]
     async fn barge_in_drops_stale_llm_events() {
-        // Spawn a slow LLM, trigger end-of-turn, then start speaking again
-        // before the LLM finishes. The forwarder should drop the late tokens.
         struct SlowLlm;
         impl LlmProvider for SlowLlm {
             fn generate_stream(
@@ -258,7 +255,7 @@ mod tests {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
-                        if tx.send(LlmEvent::Token("x".into())).await.is_err() {
+                        if tx.send(LlmEvent::Token(TokenFrame::now("x"))).await.is_err() {
                             return;
                         }
                     }
@@ -272,34 +269,29 @@ mod tests {
         let vad = ToggleMockVad { is_speech: false };
         let mut pipeline = Pipeline::new(vad, MockStt, SlowLlm, tx);
 
-        // Drive: silence -> speech -> silence (LLM kicks off)
         {
             let mut v = pipeline.vad.lock().await;
             v.is_speech = true;
         }
-        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
+        pipeline.process_audio(frame(512)).await.unwrap();
         assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechStarted));
 
         {
             let mut v = pipeline.vad.lock().await;
             v.is_speech = false;
         }
-        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
+        pipeline.process_audio(frame(512)).await.unwrap();
         assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::FinalTranscript(_)));
         assert!(matches!(rx.recv().await.unwrap(), PipelineEvent::SpeechEnded));
 
-        // Let one LLM token through, then barge in.
         let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
 
         {
             let mut v = pipeline.vad.lock().await;
             v.is_speech = true;
         }
-        pipeline.process_audio(vec![0.0; 512]).await.unwrap();
+        pipeline.process_audio(frame(512)).await.unwrap();
 
-        // Drain remaining events for a short window; assert no LlmToken
-        // arrives after a fresh SpeechStarted (i.e., generation id gating
-        // is dropping the slow producer's output).
         let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
         let mut saw_speech_started = false;
         let mut tokens_after_barge = 0;

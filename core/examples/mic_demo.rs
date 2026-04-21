@@ -28,6 +28,7 @@ use voixtin_core::audio::{
 use voixtin_core::inference::llm::{LlmConfig, MistralEngine};
 use voixtin_core::inference::stt::{SttProvider, Transcript};
 use voixtin_core::inference::tts::{SineToneTts, TtsProvider};
+use voixtin_core::media::AudioFrame;
 use voixtin_core::pipeline::{Pipeline, PipelineEvent};
 
 /// Stub STT that returns a canned transcript on every finalisation — lets
@@ -37,16 +38,11 @@ struct CannedStt {
 }
 
 impl SttProvider for CannedStt {
-    fn push_audio(&mut self, _: &[f32]) {}
+    fn push_audio(&mut self, _: &AudioFrame) {}
     fn clear_buffer(&mut self) {}
     fn set_start_offset(&mut self) {}
     fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
-        Ok(Transcript {
-            text: self.text.clone(),
-            is_final,
-            start_timestamp: 0,
-            end_timestamp: 0,
-        })
+        Ok(Transcript::now(self.text.clone(), is_final))
     }
 }
 
@@ -99,7 +95,11 @@ async fn main() -> Result<()> {
                 PipelineEvent::LlmSentence(s) => {
                     eprintln!("\n[pipeline] sentence: {s}");
                     match tts.synthesize(&s) {
-                        Ok(audio) => tts_sink.push_mono(&audio),
+                        Ok(frame) => {
+                            if let Err(e) = tts_sink.push_frame(&frame) {
+                                eprintln!("[tts] push error: {e}");
+                            }
+                        }
                         Err(e) => eprintln!("[tts] synth error: {e}"),
                     }
                 }

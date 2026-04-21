@@ -14,6 +14,7 @@
 //!   - `output` : float32, shape [1, 1]      — speech probability
 //!   - `stateN` : float32, shape [2, 1, 128] — new recurrent state
 
+use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use ort::session::Session;
 use ort::value::Tensor;
@@ -153,14 +154,21 @@ impl VadEngine {
 }
 
 impl VadProvider for VadEngine {
-    fn process(&mut self, samples: &[f32]) -> Result<VadState> {
-        let prob = self.score_frame(samples)?;
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadState> {
+        if frame.sample_rate != self.config.sample_rate {
+            anyhow::bail!(
+                "VadEngine configured for {} Hz, got {} Hz frame",
+                self.config.sample_rate,
+                frame.sample_rate
+            );
+        }
+        let prob = self.score_frame(&frame.samples)?;
         Ok(self.update_state(prob))
     }
 }
 
 pub trait VadProvider {
-    fn process(&mut self, samples: &[f32]) -> Result<VadState>;
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadState>;
 }
 
 /// Dependency-free RMS-threshold VAD. Useful for smoke tests and demos
@@ -202,9 +210,15 @@ impl EnergyVad {
 }
 
 impl VadProvider for EnergyVad {
-    fn process(&mut self, samples: &[f32]) -> Result<VadState> {
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadState> {
+        let samples = &frame.samples;
         if samples.is_empty() {
             return Ok(self.state);
+        }
+        // Keep the configured sample rate in sync with actual input so
+        // frame_ms is computed against the right denominator.
+        if frame.sample_rate != 0 {
+            self.sample_rate = frame.sample_rate;
         }
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
         let is_voice = rms >= self.threshold_rms;
@@ -247,36 +261,39 @@ mod tests {
     }
 
     impl VadProvider for MockVad {
-        fn process(&mut self, _samples: &[f32]) -> Result<VadState> {
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
             Ok(if self.is_speech { VadState::Speech } else { VadState::Silence })
         }
+    }
+
+    fn silent_frame(n: usize, rate: u32) -> AudioFrame {
+        AudioFrame::new_mono(vec![0.0; n], rate)
+    }
+
+    fn tone_frame(n: usize, rate: u32, amp: f32) -> AudioFrame {
+        let step = std::f32::consts::TAU * 440.0 / rate as f32;
+        let samples: Vec<f32> = (0..n).map(|i| (i as f32 * step).sin() * amp).collect();
+        AudioFrame::new_mono(samples, rate)
     }
 
     #[test]
     fn test_mock_vad() {
         let mut vad = MockVad { is_speech: true };
-        assert_eq!(vad.process(&[0.0; 512]).unwrap(), VadState::Speech);
-    }
-
-    fn loud_frame(amp: f32) -> Vec<f32> {
-        let step = std::f32::consts::TAU * 440.0 / 16_000.0;
-        (0..512).map(|i| (i as f32 * step).sin() * amp).collect()
+        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Speech);
     }
 
     #[test]
     fn energy_vad_silent_stays_silent() {
         let mut vad = EnergyVad::new(16_000);
-        assert_eq!(vad.process(&vec![0.0; 512]).unwrap(), VadState::Silence);
-        assert_eq!(vad.process(&vec![0.0; 512]).unwrap(), VadState::Silence);
+        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Silence);
+        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap(), VadState::Silence);
     }
 
     #[test]
     fn energy_vad_triggers_on_loud_frames() {
         let mut vad = EnergyVad::new(16_000).with_threshold(0.01);
-        let loud = loud_frame(0.3);
-        // First consecutive loud frame — still pending.
+        let loud = tone_frame(512, 16_000, 0.3);
         assert_eq!(vad.process(&loud).unwrap(), VadState::Silence);
-        // Second consecutive loud frame — crosses min_speech_frames.
         assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
     }
 
@@ -285,10 +302,9 @@ mod tests {
         let mut vad = EnergyVad::new(16_000)
             .with_threshold(0.01)
             .with_hysteresis(1, 100);
-        let loud = loud_frame(0.3);
+        let loud = tone_frame(512, 16_000, 0.3);
+        let quiet = silent_frame(512, 16_000);
         assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
-        // 512 samples at 16k ≈ 32 ms per frame. Need ~4 silent frames to cross 100 ms.
-        let quiet = vec![0.0; 512];
         assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
         assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
         assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);

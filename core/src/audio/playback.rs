@@ -17,6 +17,7 @@
 //! sink is actually running at.
 
 use crate::audio::barge_in::Flushable;
+use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -37,13 +38,15 @@ impl Default for PlaybackConfig {
 #[derive(Clone)]
 pub struct PlaybackHandle {
     buf: Arc<Mutex<VecDeque<f32>>>,
+    sample_rate: u32,
     channels: u16,
 }
 
 impl PlaybackHandle {
-    fn new(channels: u16) -> Self {
+    fn new(sample_rate: u32, channels: u16) -> Self {
         Self {
             buf: Arc::new(Mutex::new(VecDeque::with_capacity(48_000))),
+            sample_rate,
             channels: channels.max(1),
         }
     }
@@ -54,8 +57,12 @@ impl PlaybackHandle {
         self.channels
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Push already-interleaved samples matching the sink's channel
-    /// count. Most callers want `push_mono`.
+    /// count. Most callers want `push_mono` or `push_frame`.
     pub fn push(&self, samples: &[f32]) {
         if let Ok(mut buf) = self.buf.lock() {
             buf.extend(samples);
@@ -63,8 +70,6 @@ impl PlaybackHandle {
     }
 
     /// Push mono samples, replicating each across the sink's channels.
-    /// TTS typically synthesises mono — this handles the expansion so
-    /// callers don't have to know the output channel count.
     pub fn push_mono(&self, samples: &[f32]) {
         if let Ok(mut buf) = self.buf.lock() {
             if self.channels == 1 {
@@ -77,6 +82,33 @@ impl PlaybackHandle {
                 }
             }
         }
+    }
+
+    /// Push an `AudioFrame`. Rejects with `Err` when the frame's sample
+    /// rate doesn't match the sink — silently mixing rates is the kind
+    /// of bug that turns into "the bot speaks in chipmunk voice" later.
+    /// Mono frames get expanded to the sink's channel count via
+    /// `push_mono`; multi-channel frames must already match.
+    pub fn push_frame(&self, frame: &AudioFrame) -> Result<()> {
+        if frame.sample_rate != self.sample_rate {
+            anyhow::bail!(
+                "playback handle is {} Hz but frame is {} Hz; resample before push_frame",
+                self.sample_rate,
+                frame.sample_rate
+            );
+        }
+        if frame.channels == 1 {
+            self.push_mono(&frame.samples);
+        } else if frame.channels == self.channels {
+            self.push(&frame.samples);
+        } else {
+            anyhow::bail!(
+                "playback handle is {} channels but frame is {}; downmix before push_frame",
+                self.channels,
+                frame.channels
+            );
+        }
+        Ok(())
     }
 
     /// Drop everything currently queued for playback.
@@ -132,7 +164,7 @@ impl CpalPlaybackSink {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let handle = PlaybackHandle::new(channels);
+        let handle = PlaybackHandle::new(sample_rate, channels);
         let err_fn = |err| log::error!("Playback stream error: {}", err);
 
         let stream = match sample_format {
@@ -233,7 +265,7 @@ mod tests {
 
     #[test]
     fn handle_push_clear_and_pending() {
-        let h = PlaybackHandle::new(1);
+        let h = PlaybackHandle::new(16_000, 1);
         h.push(&[0.1, 0.2, 0.3]);
         assert_eq!(h.pending_samples(), 3);
         h.clear();
@@ -242,25 +274,41 @@ mod tests {
 
     #[test]
     fn push_mono_expands_to_configured_channels() {
-        let h = PlaybackHandle::new(2);
+        let h = PlaybackHandle::new(16_000, 2);
         h.push_mono(&[0.5, -0.5]);
         assert_eq!(h.pending_samples(), 4);
-        // Expect [0.5, 0.5, -0.5, -0.5] interleaved.
         let snapshot: Vec<f32> = h.buf.lock().unwrap().iter().copied().collect();
         assert_eq!(snapshot, vec![0.5, 0.5, -0.5, -0.5]);
     }
 
     #[test]
     fn push_mono_is_passthrough_for_mono_sinks() {
-        let h = PlaybackHandle::new(1);
+        let h = PlaybackHandle::new(16_000, 1);
         h.push_mono(&[0.1, 0.2, 0.3]);
         assert_eq!(h.pending_samples(), 3);
     }
 
     #[test]
+    fn push_frame_accepts_matching_rate() {
+        let h = PlaybackHandle::new(48_000, 2);
+        let frame = AudioFrame::new_mono(vec![0.1, -0.1], 48_000);
+        h.push_frame(&frame).unwrap();
+        assert_eq!(h.pending_samples(), 4); // mono -> stereo expansion
+    }
+
+    #[test]
+    fn push_frame_rejects_rate_mismatch() {
+        let h = PlaybackHandle::new(48_000, 2);
+        let frame = AudioFrame::new_mono(vec![0.1, -0.1], 16_000);
+        let err = h.push_frame(&frame).unwrap_err();
+        assert!(format!("{err}").contains("48000"));
+        assert_eq!(h.pending_samples(), 0);
+    }
+
+    #[test]
     fn handle_implements_flushable_and_clears_via_barge_in() {
         use crate::audio::barge_in::BargeInController;
-        let h = PlaybackHandle::new(2);
+        let h = PlaybackHandle::new(16_000, 2);
         h.push(&[0.0; 128]);
         assert_eq!(h.pending_samples(), 128);
 

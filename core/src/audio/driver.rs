@@ -1,3 +1,4 @@
+use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
@@ -36,7 +37,7 @@ pub struct CpalAudioSource {
     supported: SupportedStreamConfig,
     stream: Option<Stream>,
     is_capturing: Arc<AtomicBool>,
-    sample_tx: Option<mpsc::Sender<Vec<f32>>>,
+    frame_tx: Option<mpsc::Sender<AudioFrame>>,
 }
 
 impl CpalAudioSource {
@@ -63,7 +64,7 @@ impl CpalAudioSource {
             supported,
             stream: None,
             is_capturing: Arc::new(AtomicBool::new(false)),
-            sample_tx: None,
+            frame_tx: None,
         })
     }
 
@@ -100,9 +101,10 @@ impl CpalAudioSource {
 
         let is_capturing = self.is_capturing.clone();
         let tx = self
-            .sample_tx
+            .frame_tx
             .clone()
-            .context("sample_tx must be set before building stream")?;
+            .context("frame_tx must be set before building stream")?;
+        let sample_rate = self.supported.sample_rate().0;
         let channels = self.supported.channels() as usize;
         let err_fn = |err| log::error!("Audio stream error: {}", err);
 
@@ -114,7 +116,7 @@ impl CpalAudioSource {
                         let samples = downmix_to_mono(data, channels, |s| {
                             s as f32 / i16::MAX as f32
                         });
-                        let _ = tx.try_send(samples);
+                        let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
                 },
                 err_fn,
@@ -125,7 +127,7 @@ impl CpalAudioSource {
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     if is_capturing.load(Ordering::Relaxed) {
                         let samples = downmix_to_mono(data, channels, |s| s);
-                        let _ = tx.try_send(samples);
+                        let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
                 },
                 err_fn,
@@ -138,7 +140,7 @@ impl CpalAudioSource {
                         let samples = downmix_to_mono(data, channels, |s| {
                             (s as i32 - 32_768) as f32 / 32_768.0
                         });
-                        let _ = tx.try_send(samples);
+                        let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
                 },
                 err_fn,
@@ -202,16 +204,16 @@ impl AudioSource for CpalAudioSource {
     }
 }
 
-/// Construct a CPAL source paired with a tokio receiver of `Vec<f32>`
-/// chunks (mono, at the device's native sample rate). The receiver can
-/// be passed directly to `Pipeline::run_loop`.
+/// Construct a CPAL source paired with a tokio receiver of
+/// `AudioFrame`s (mono, at the device's native sample rate). The
+/// receiver can be passed directly to `Pipeline::run_loop`.
 pub fn create_audio_source(
     config: AudioDriverConfig,
-) -> Result<(CpalAudioSource, mpsc::Receiver<Vec<f32>>)> {
+) -> Result<(CpalAudioSource, mpsc::Receiver<AudioFrame>)> {
     let (tx, rx) = mpsc::channel(64);
 
     let mut source = CpalAudioSource::new(config)?;
-    source.sample_tx = Some(tx);
+    source.frame_tx = Some(tx);
 
     Ok((source, rx))
 }

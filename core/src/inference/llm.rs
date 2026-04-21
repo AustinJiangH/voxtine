@@ -1,3 +1,4 @@
+use crate::media::TokenFrame;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,9 +13,9 @@ pub struct LlmConfig {
 #[derive(Debug, Clone)]
 pub enum LlmEvent {
     /// Single token (or token fragment) emitted by the model.
-    Token(String),
+    Token(TokenFrame),
     /// A complete sentence ready to hand to TTS.
-    SentenceBoundary(String),
+    SentenceBoundary(TokenFrame),
     /// Generation reached EOS or aborted.
     Finished,
 }
@@ -101,18 +102,28 @@ impl LlmProvider for MistralEngine {
                 if abort_signal.load(Ordering::Relaxed) {
                     break;
                 }
-                if tx.send(LlmEvent::Token(token.to_string())).await.is_err() {
+                if tx
+                    .send(LlmEvent::Token(TokenFrame::now(token)))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 if let Some(sentence) = acc.push(token) {
-                    if tx.send(LlmEvent::SentenceBoundary(sentence)).await.is_err() {
+                    if tx
+                        .send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             }
             if let Some(tail) = acc.flush() {
-                tx.send(LlmEvent::SentenceBoundary(tail)).await.ok();
+                tx.send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)))
+                    .await
+                    .ok();
             }
             tx.send(LlmEvent::Finished).await.ok();
         });
@@ -151,8 +162,8 @@ mod tests {
         let mut sentences: Vec<String> = Vec::new();
         while let Some(ev) = rx.recv().await {
             match ev {
-                LlmEvent::Token(t) => tokens.push_str(&t),
-                LlmEvent::SentenceBoundary(s) => sentences.push(s),
+                LlmEvent::Token(t) => tokens.push_str(&t.text),
+                LlmEvent::SentenceBoundary(s) => sentences.push(s.text),
                 LlmEvent::Finished => break,
             }
         }
