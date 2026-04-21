@@ -1,34 +1,29 @@
-//! Engine facade — declarative assembly of pipeline + playback + TTS.
+//! Engine facade — declarative assembly of pipeline + I/O + TTS.
 //!
-//! The Python SDK and Tauri GUI both expect an `Engine(config).start(handler)`
-//! surface. The `EngineBuilder` below is the Rust-side equivalent: it takes
-//! provider instances declaratively, wires up the audio source, pipeline,
-//! TTS synth, and playback sink, and returns a `RunningEngine` handle.
-//!
-//! The handler (`AgentHandler`) is observational for now. Tool calls,
-//! "speak this instead" overrides, and filler-audio timeouts slot in
-//! later — those need a shared `EngineContext` handle that isn't in
-//! scope of this foundation PR.
+//! The four inference stages (VAD / STT / LLM / TTS) are generic
+//! parameters. Audio I/O — the capture source and playback sink — flows
+//! through `Box<dyn AudioSource>` and `Arc<dyn AudioSink>`, so the same
+//! engine drives a CPAL mic/speakers pair today, a Twilio ConversationRelay
+//! pair tomorrow, and a pair of test harness stubs in CI. The convenience
+//! `cpal_defaults()` wires up the CPAL pair and handles the keep-alive
+//! dance for the playback stream.
 
 use crate::audio::vad::VadProvider;
 use crate::audio::{
-    create_audio_source, AudioDriverConfig, AudioSource, BargeInController, CpalAudioSource,
+    AudioDriverConfig, AudioSink, AudioSource, BargeInController, CpalAudioSource,
     CpalPlaybackSink, Flushable, PlaybackConfig,
 };
 use crate::inference::llm::LlmProvider;
 use crate::inference::stt::SttProvider;
 use crate::inference::tts::TtsProvider;
 use crate::pipeline::{Pipeline, PipelineEvent, TurnMetrics};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use std::any::Any;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Observational hooks fired as the pipeline processes a conversation.
-///
-/// Every method is optional (defaulted to a no-op), so implementors only
-/// override what they care about. The Python SDK's `AgentProtocol` and
-/// Tauri GUI bridge are both thin adapters over this trait.
 pub trait AgentHandler: Send + 'static {
     fn on_speech_started(&mut self) {}
     fn on_speech_ended(&mut self) {}
@@ -39,7 +34,6 @@ pub trait AgentHandler: Send + 'static {
     fn on_turn_metrics(&mut self, _metrics: &TurnMetrics) {}
 }
 
-/// Default handler: does nothing. Useful for smoke tests.
 pub struct NoOpHandler;
 impl AgentHandler for NoOpHandler {}
 
@@ -55,8 +49,13 @@ where
     stt: S,
     llm: L,
     tts: T,
-    capture: AudioDriverConfig,
-    playback: PlaybackConfig,
+    source: Option<Box<dyn AudioSource>>,
+    sink: Option<Arc<dyn AudioSink>>,
+    /// Objects whose lifetime must extend for as long as the engine
+    /// runs — most commonly a CPAL `CpalPlaybackSink` whose handle is
+    /// used as the actual `AudioSink` while the parent struct owns the
+    /// `cpal::Stream`. These drop when `RunningEngine` drops.
+    keep_alive: Vec<Box<dyn Any>>,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -72,51 +71,79 @@ where
             stt,
             llm,
             tts,
-            capture: AudioDriverConfig::default(),
-            playback: PlaybackConfig::default(),
+            source: None,
+            sink: None,
+            keep_alive: Vec::new(),
         }
     }
 
-    pub fn with_capture(mut self, cfg: AudioDriverConfig) -> Self {
-        self.capture = cfg;
+    /// Install a custom audio source (Twilio WebSocket, WAV replay,
+    /// generator, …). Overwrites any previously configured source.
+    pub fn with_source<A: AudioSource>(mut self, source: A) -> Self {
+        self.source = Some(Box::new(source));
         self
     }
 
-    pub fn with_playback(mut self, cfg: PlaybackConfig) -> Self {
-        self.playback = cfg;
+    /// Install a custom audio sink. Overwrites any previously
+    /// configured sink.
+    pub fn with_sink(mut self, sink: Arc<dyn AudioSink>) -> Self {
+        self.sink = Some(sink);
         self
     }
 
-    /// Construct the audio source, playback sink, pipeline, and event
-    /// consumer; start the capture stream; return a `RunningEngine` to
-    /// the caller.
-    ///
-    /// The audio source and playback sink are held inside
-    /// `RunningEngine`. They own `cpal::Stream`s that are `!Send` on
-    /// Windows, so `RunningEngine` is `!Send`. Awaiting `wait()` from
-    /// `#[tokio::main]`'s main future is fine (main runs on one thread
-    /// via `block_on`); spawning it on a multi-thread worker would not
-    /// compile, which is correct — the audio streams must stay on one
-    /// thread.
+    /// Attach an arbitrary value to the engine's lifetime. Useful when
+    /// the actual sink/source is a handle whose parent owns an
+    /// OS-resource that must stay alive (e.g. `CpalPlaybackSink` owns
+    /// the `cpal::Stream`; its `handle()` is the `AudioSink`).
+    pub fn keep_alive<K: 'static>(mut self, value: K) -> Self {
+        self.keep_alive.push(Box::new(value));
+        self
+    }
+
+    /// Convenience: wire in a CPAL mic source and CPAL speaker sink,
+    /// using device defaults. Stashes the playback sink in the builder's
+    /// keep-alive list so the stream survives for the engine's lifetime.
+    pub fn cpal_defaults(self) -> Result<Self> {
+        self.cpal(AudioDriverConfig::default(), PlaybackConfig::default())
+    }
+
+    pub fn cpal(
+        mut self,
+        capture: AudioDriverConfig,
+        playback: PlaybackConfig,
+    ) -> Result<Self> {
+        let source = CpalAudioSource::new(capture)?;
+        let sink = CpalPlaybackSink::new(playback)?;
+        let handle = sink.handle();
+        self.source = Some(Box::new(source));
+        self.sink = Some(Arc::new(handle));
+        self.keep_alive.push(Box::new(sink));
+        Ok(self)
+    }
+
+    /// Build and start the engine.
     pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
-        let (mut source, audio_rx) = create_audio_source(self.capture)?;
-        let playback = CpalPlaybackSink::new(self.playback)?;
-        let playback_handle = playback.handle();
+        let mut source = self
+            .source
+            .ok_or_else(|| anyhow!("EngineBuilder requires an audio source — call cpal_defaults() or with_source()"))?;
+        let sink = self
+            .sink
+            .ok_or_else(|| anyhow!("EngineBuilder requires an audio sink — call cpal_defaults() or with_sink()"))?;
 
         log::info!(
-            "engine: capture {} Hz (device {} ch) → mono | playback {} Hz × {} ch",
+            "engine: capture {} Hz | playback {} Hz × {} ch",
             source.sample_rate(),
-            source.device_channels(),
-            playback.sample_rate(),
-            playback.channels()
+            sink.sample_rate(),
+            sink.channels(),
         );
 
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>(128);
         let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx);
         let barge = pipeline.barge_in();
-        barge.register_flushable(Arc::new(playback_handle.clone()) as Arc<dyn Flushable>);
+        // AudioSink: Flushable, so the same Arc satisfies both contracts.
+        barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
 
-        let tts_playback_handle = playback_handle.clone();
+        let tts_sink = Arc::clone(&sink);
         let mut tts = self.tts;
         let mut handler = handler;
         let event_task = tokio::spawn(async move {
@@ -136,11 +163,8 @@ where
                         handler.on_sentence(&text);
                         match tts.synthesize(&text) {
                             Ok(frame) => {
-                                if let Err(e) = tts_playback_handle.push_frame(&frame) {
-                                    log::warn!(
-                                        "tts frame at {} Hz didn't match playback sink; drop: {e}",
-                                        frame.sample_rate
-                                    );
+                                if let Err(e) = tts_sink.push_frame(&frame) {
+                                    log::warn!("tts frame rejected by sink: {e}");
                                 }
                             }
                             Err(e) => log::warn!("tts synth failed: {e}"),
@@ -152,13 +176,16 @@ where
             }
         });
 
-        source.start_capture()?;
+        // Hand the pipeline its own channel end; the source pushes into it.
+        let (audio_tx, audio_rx) = mpsc::channel(64);
+        source.start(audio_tx)?;
 
         let pipeline_task: JoinHandle<Result<()>> = tokio::spawn(pipeline.run_loop(audio_rx));
 
         Ok(RunningEngine {
-            _source: source,
-            _playback: playback,
+            source,
+            _sink: sink,
+            _keep_alive: self.keep_alive,
             pipeline_task,
             event_task,
             barge,
@@ -166,36 +193,33 @@ where
     }
 }
 
-/// Handle to a live engine. Holds the audio streams, the pipeline task,
-/// and the event-consumer task. Drop it (or call `shutdown`) to tear
-/// everything down.
+/// Handle to a live engine.
 pub struct RunningEngine {
-    // !Send — these own cpal::Stream which is !Send on Windows.
-    _source: CpalAudioSource,
-    _playback: CpalPlaybackSink,
+    source: Box<dyn AudioSource>,
+    _sink: Arc<dyn AudioSink>,
+    _keep_alive: Vec<Box<dyn Any>>,
     pipeline_task: JoinHandle<Result<()>>,
     event_task: JoinHandle<()>,
     barge: BargeInController,
 }
 
 impl RunningEngine {
-    /// Shared barge-in controller. Register additional `Flushable`
-    /// sinks on it, or call `trigger()` to force a barge-in from code.
+    /// Shared barge-in controller — register extra `Flushable`s or
+    /// trigger a manual barge-in from code.
     pub fn barge_in(&self) -> BargeInController {
         self.barge.clone()
     }
 
-    /// Await the pipeline task; resolves when the audio channel closes.
+    /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.pipeline_task.await;
         self.event_task.abort();
         pipeline_result.map_err(anyhow::Error::from)?
     }
 
-    /// Stop capture, abort background tasks. Call before drop for clean
-    /// shutdown.
+    /// Stop capture and abort background tasks. Returns immediately.
     pub fn shutdown(mut self) -> Result<()> {
-        self._source.stop_capture()?;
+        self.source.stop()?;
         self.pipeline_task.abort();
         self.event_task.abort();
         Ok(())
@@ -205,11 +229,165 @@ impl RunningEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::test_support::{CapturingSink, ChannelSource};
+    use crate::audio::vad::{VadProvider, VadState};
+    use crate::inference::llm::{LlmEvent, LlmProvider};
+    use crate::inference::stt::{SttProvider, Transcript};
+    use crate::inference::tts::{SineToneTts, TtsProvider};
+    use crate::media::{AudioFrame, TokenFrame};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
 
-    #[test]
-    fn no_op_handler_compiles_and_has_defaults() {
-        // Type-level smoke test: NoOpHandler is a valid AgentHandler.
-        fn accept<H: AgentHandler>(_: H) {}
-        accept(NoOpHandler);
+    /// VAD that flips between Silence and Speech each call. Lets a
+    /// test push two frames and observe a full turn cycle.
+    struct ToggleVad {
+        flip: bool,
+    }
+    impl VadProvider for ToggleVad {
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadState> {
+            self.flip = !self.flip;
+            Ok(if self.flip { VadState::Speech } else { VadState::Silence })
+        }
+    }
+
+    struct CannedStt;
+    impl SttProvider for CannedStt {
+        fn push_audio(&mut self, _: &AudioFrame) {}
+        fn clear_buffer(&mut self) {}
+        fn set_start_offset(&mut self) {}
+        fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
+            Ok(Transcript::now("hi.".to_string(), is_final))
+        }
+    }
+
+    struct CannedLlm;
+    impl LlmProvider for CannedLlm {
+        fn generate_stream(
+            &mut self,
+            _prompt: String,
+            tx: mpsc::Sender<LlmEvent>,
+            _abort: Arc<AtomicBool>,
+        ) -> Result<()> {
+            tokio::spawn(async move {
+                tx.send(LlmEvent::Token(TokenFrame::now("Hello"))).await.ok();
+                tx.send(LlmEvent::SentenceBoundary(TokenFrame::now("Hello.")))
+                    .await
+                    .ok();
+                tx.send(LlmEvent::Finished).await.ok();
+            });
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingHandler {
+        speech_started: AtomicUsize,
+        speech_ended: AtomicUsize,
+        finals: StdMutex<Vec<String>>,
+        sentences: StdMutex<Vec<String>>,
+        ttfts_ms: StdMutex<Vec<u128>>,
+    }
+
+    impl CountingHandler {
+        fn shared() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+    }
+
+    struct SharedHandler(Arc<CountingHandler>);
+    impl AgentHandler for SharedHandler {
+        fn on_speech_started(&mut self) {
+            self.0.speech_started.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        fn on_speech_ended(&mut self) {
+            self.0.speech_ended.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        fn on_final_transcript(&mut self, text: &str) {
+            self.0.finals.lock().unwrap().push(text.to_string());
+        }
+        fn on_sentence(&mut self, text: &str) {
+            self.0.sentences.lock().unwrap().push(text.to_string());
+        }
+        fn on_turn_metrics(&mut self, m: &TurnMetrics) {
+            if let Some(d) = m.llm_ttft {
+                self.0.ttfts_ms.lock().unwrap().push(d.as_millis());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn engine_runs_headlessly_with_custom_source_and_sink() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let observed = CountingHandler::shared();
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(SharedHandler(observed.clone()))
+        .expect("engine starts");
+
+        // Two frames: first triggers SpeechStarted (flip → Speech),
+        // second triggers SpeechEnded → STT → LLM → TTS → sink.
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        // Wait briefly for async LLM + TTS to flow through.
+        for _ in 0..40 {
+            if !sink.frames().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(observed.speech_started.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(observed.speech_ended.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(observed.finals.lock().unwrap().as_slice(), &["hi.".to_string()]);
+        assert_eq!(observed.sentences.lock().unwrap().as_slice(), &["Hello.".to_string()]);
+
+        let frames = sink.frames();
+        assert!(!frames.is_empty(), "TTS audio never reached the sink");
+        assert!(frames.iter().all(|f| f.sample_rate == 16_000));
+        assert!(frames.iter().any(|f| !f.samples.is_empty()));
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn barge_in_flushes_capturing_sink_via_audiosink_trait() {
+        let (source, _feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        // Pre-load some audio to simulate queued playback.
+        sink.push_frame(&AudioFrame::new_mono(vec![0.5; 256], 16_000))
+            .unwrap();
+        assert!(!sink.frames().is_empty());
+
+        // Trigger barge-in via the controller.
+        engine.barge_in().trigger();
+
+        // CapturingSink::flush() clears its buffer.
+        assert_eq!(sink.flush_count(), 1, "flush should fire exactly once");
+        assert!(sink.frames().is_empty(), "buffer should be cleared");
+
+        engine.shutdown().expect("clean shutdown");
     }
 }

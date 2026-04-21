@@ -7,15 +7,14 @@ pub mod buffer;
 pub mod driver;
 pub mod playback;
 pub mod processor;
-pub mod source;
+pub mod test_support;
 pub mod vad;
 
 pub use barge_in::{BargeInController, Flushable};
 pub use buffer::{AudioBuffer, RingBuffer};
-pub use driver::{create_audio_source, AudioDriverConfig, AudioSource, CpalAudioSource};
-pub use playback::{CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
+pub use driver::{AudioDriverConfig, AudioSource, CpalAudioSource};
+pub use playback::{AudioSink, CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
 pub use processor::{AudioProcessor, AudioProcessorConfig};
-pub use source::AudioSourceCombiner;
 pub use vad::{EnergyVad, VadConfig, VadEngine, VadProvider, VadState};
 
 /// Audio format specifications

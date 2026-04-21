@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use std::time::Instant;
-use voixtin_core::audio::{AudioDriverConfig, EnergyVad, PlaybackConfig};
+use voixtin_core::audio::EnergyVad;
 use voixtin_core::engine::{AgentHandler, EngineBuilder};
 use voixtin_core::inference::llm::{LlmConfig, MistralEngine};
 use voixtin_core::inference::stt::{SttProvider, Transcript};
@@ -100,8 +100,7 @@ async fn main() -> Result<()> {
         })?,
         SineToneTts::new(48_000),
     )
-    .with_capture(AudioDriverConfig::default())
-    .with_playback(PlaybackConfig::default())
+    .cpal_defaults()?
     .run(DemoHandler { started_at: None })?;
 
     eprintln!("Voixtin demo running. Speak to trigger a response. Ctrl-C to exit.");

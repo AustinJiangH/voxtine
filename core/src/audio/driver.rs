@@ -1,3 +1,10 @@
+//! CPAL-backed audio capture and the generic `AudioSource` trait.
+//!
+//! `AudioSource` is the plug-point for any audio ingress: a microphone
+//! via CPAL, a WebSocket stream from Twilio's ConversationRelay, a WAV
+//! file replayed for tests, a synthetic generator. Implementations push
+//! `AudioFrame`s into an mpsc sender that the engine owns.
+
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -6,14 +13,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// `AudioSource` is not `Send` because the underlying `cpal::Stream` is
-/// not `Send` on all platforms (notably Windows WASAPI). Keep the source
-/// on one thread and communicate via the mpsc channel returned by
-/// `create_audio_source`.
-pub trait AudioSource {
-    fn start_capture(&mut self) -> Result<()>;
-    fn stop_capture(&mut self) -> Result<()>;
+/// Anything that produces `AudioFrame`s and can be started / stopped.
+///
+/// `AudioSource` is not `Send`-bounded at the trait level because some
+/// concrete implementations (notably CPAL's `Stream` on Windows) are
+/// `!Send`. The engine holds sources on one thread.
+pub trait AudioSource: 'static {
+    /// Begin producing frames. The source takes ownership of the
+    /// sender; frames are `try_send`'d until `stop()` is called, the
+    /// receiver is dropped, or the source naturally ends.
+    fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()>;
+    fn stop(&mut self) -> Result<()>;
     fn is_capturing(&self) -> bool;
+    /// Native sample rate the source produces at.
+    fn sample_rate(&self) -> u32;
 }
 
 pub struct AudioDriverConfig {
@@ -42,10 +55,8 @@ pub struct CpalAudioSource {
 
 impl CpalAudioSource {
     /// `_config` is a hint only — the device's default input
-    /// configuration is used. WASAPI shared mode rejects any other
-    /// stream config, so attempting to force a specific rate/channel
-    /// count would fail on most Windows endpoints. Read `sample_rate()`
-    /// after construction for the actual capture rate.
+    /// configuration is used. Callers read `sample_rate()` for the
+    /// actual capture rate.
     pub fn new(_config: AudioDriverConfig) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
@@ -79,11 +90,6 @@ impl CpalAudioSource {
         }
 
         Ok(devices)
-    }
-
-    /// Sample rate (Hz) the source is actually capturing at.
-    pub fn sample_rate(&self) -> u32 {
-        self.supported.sample_rate().0
     }
 
     /// Channel count the underlying device is producing. Samples sent
@@ -167,15 +173,14 @@ fn downmix_to_mono<S: Copy, F: Fn(S) -> f32>(data: &[S], channels: usize, to_f32
 }
 
 impl AudioSource for CpalAudioSource {
-    fn start_capture(&mut self) -> Result<()> {
+    fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()> {
+        self.frame_tx = Some(tx);
         if self.is_capturing.load(Ordering::Relaxed) {
             return Ok(());
         }
-
         self.stream = Some(self.build_stream()?);
         self.stream.as_ref().unwrap().play()?;
         self.is_capturing.store(true, Ordering::Relaxed);
-
         log::info!(
             "Audio capture started ({} Hz, {} ch -> mono)",
             self.sample_rate(),
@@ -184,17 +189,14 @@ impl AudioSource for CpalAudioSource {
         Ok(())
     }
 
-    fn stop_capture(&mut self) -> Result<()> {
+    fn stop(&mut self) -> Result<()> {
         if !self.is_capturing.load(Ordering::Relaxed) {
             return Ok(());
         }
-
         self.is_capturing.store(false, Ordering::Relaxed);
-
         if let Some(stream) = self.stream.take() {
             drop(stream);
         }
-
         log::info!("Audio capture stopped");
         Ok(())
     }
@@ -202,20 +204,10 @@ impl AudioSource for CpalAudioSource {
     fn is_capturing(&self) -> bool {
         self.is_capturing.load(Ordering::Relaxed)
     }
-}
 
-/// Construct a CPAL source paired with a tokio receiver of
-/// `AudioFrame`s (mono, at the device's native sample rate). The
-/// receiver can be passed directly to `Pipeline::run_loop`.
-pub fn create_audio_source(
-    config: AudioDriverConfig,
-) -> Result<(CpalAudioSource, mpsc::Receiver<AudioFrame>)> {
-    let (tx, rx) = mpsc::channel(64);
-
-    let mut source = CpalAudioSource::new(config)?;
-    source.frame_tx = Some(tx);
-
-    Ok((source, rx))
+    fn sample_rate(&self) -> u32 {
+        self.supported.sample_rate().0
+    }
 }
 
 #[cfg(test)]
@@ -226,15 +218,8 @@ mod tests {
     fn test_list_devices() {
         let devices = CpalAudioSource::list_devices();
         match devices {
-            Ok(list) => {
-                log::info!("Found {} audio devices", list.len());
-                for name in &list {
-                    log::info!("  - {}", name);
-                }
-            }
-            Err(e) => {
-                log::warn!("Failed to list audio devices: {}", e);
-            }
+            Ok(list) => log::info!("Found {} audio devices", list.len()),
+            Err(e) => log::warn!("Failed to list audio devices: {}", e),
         }
     }
 
@@ -255,7 +240,6 @@ mod tests {
 
     #[test]
     fn downmix_averages_channels() {
-        // Stereo interleaved: L, R, L, R
         let data = [0.0f32, 1.0, -1.0, 1.0];
         let out = downmix_to_mono(&data, 2, |s| s);
         assert_eq!(out, vec![0.5, 0.0]);

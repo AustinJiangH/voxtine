@@ -24,6 +24,19 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+/// Generic audio sink. Plug-point for any egress: speakers via CPAL, a
+/// Twilio WebSocket write end, a WAV file, a test-only capture buffer.
+///
+/// Must be cheaply shareable (`Send + Sync`) because the engine hands
+/// the same sink to multiple tasks — the event consumer (which pushes
+/// synthesised audio) and the `BargeInController` (which flushes on
+/// interruption).
+pub trait AudioSink: Flushable + Send + Sync + 'static {
+    fn push_frame(&self, frame: &AudioFrame) -> Result<()>;
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+}
+
 pub struct PlaybackConfig {
     pub sample_rate: u32,
     pub channels: u16,
@@ -126,6 +139,20 @@ impl PlaybackHandle {
 impl Flushable for PlaybackHandle {
     fn flush(&self) {
         self.clear();
+    }
+}
+
+impl AudioSink for PlaybackHandle {
+    fn push_frame(&self, frame: &AudioFrame) -> Result<()> {
+        // Inherent method handles the real work — this just exposes it
+        // through the trait.
+        PlaybackHandle::push_frame(self, frame)
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
     }
 }
 
