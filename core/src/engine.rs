@@ -17,11 +17,11 @@ use crate::event::EngineEvent;
 use crate::inference::llm::{LlmProvider, ToolCall};
 use crate::inference::stt::SttProvider;
 use crate::inference::tts::TtsProvider;
-use crate::pipeline::{Pipeline, PipelineEvent, TurnMetrics};
+use crate::pipeline::{Pipeline, PipelineEvent, ToolResultBus, ToolResultSubmission, TurnMetrics};
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -32,6 +32,47 @@ use tokio::task::JoinHandle;
 /// up or use a dedicated mpsc bridge.
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
+/// Capacity of the tool-result broadcast channel. Tool results are
+/// small and rare per turn; 64 is plenty to absorb bursts.
+const TOOL_RESULT_BROADCAST_CAPACITY: usize = 64;
+
+/// How long the LLM forwarder waits for tool-call results before
+/// giving up and emitting `FinishReason::Error("tool call timed out")`.
+/// Configurable via `EngineBuilder::with_tool_timeout`.
+const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Handle handed to consumers (handler hooks, broadcast subscribers,
+/// SDK adapters) so they can submit tool-call results back to the
+/// engine. Cheaply cloneable; submit from any thread / task.
+#[derive(Clone)]
+pub struct AgentContext {
+    bus: ToolResultBus,
+}
+
+impl AgentContext {
+    /// Submit a tool-call result. `turn_id` and `call_id` come from the
+    /// `EngineEvent::LlmToolCall` (or `AgentHandler::on_tool_call`'s
+    /// `ToolCall` argument) the engine emitted.
+    pub fn submit_tool_result(
+        &self,
+        turn_id: u64,
+        call_id: impl Into<String>,
+        result: impl Into<String>,
+    ) -> Result<()> {
+        let submission = ToolResultSubmission {
+            turn_id,
+            call_id: call_id.into(),
+            result: result.into(),
+        };
+        // `send` only errors if there are zero subscribers — meaning
+        // no LLM forwarder is currently waiting for this result. That
+        // happens when the user barges in mid-tool-call: discard the
+        // result, the engine doesn't want it any more.
+        let _ = self.bus.send(submission);
+        Ok(())
+    }
+}
+
 /// Observational hooks fired as the pipeline processes a conversation.
 pub trait AgentHandler: Send + 'static {
     fn on_speech_started(&mut self) {}
@@ -40,11 +81,11 @@ pub trait AgentHandler: Send + 'static {
     fn on_final_transcript(&mut self, _text: &str) {}
     fn on_token(&mut self, _text: &str) {}
     fn on_sentence(&mut self, _text: &str) {}
-    /// LLM is requesting a tool be invoked. The engine doesn't yet
-    /// dispatch tools (the planned `AgentContext` extension closes that
-    /// loop); this hook lets handlers observe call requests today and
-    /// gives the SDK a place to plug into.
-    fn on_tool_call(&mut self, _call: &ToolCall) {}
+    /// LLM is requesting a tool be invoked. Handlers call
+    /// `ctx.submit_tool_result(turn_id, &call.call_id, result)` once
+    /// the result is ready (synchronously or from a spawned task —
+    /// `AgentContext` is `Clone + Send`).
+    fn on_tool_call(&mut self, _turn_id: u64, _call: &ToolCall, _ctx: &AgentContext) {}
     fn on_turn_metrics(&mut self, _metrics: &TurnMetrics) {}
 }
 
@@ -70,6 +111,7 @@ where
     /// used as the actual `AudioSink` while the parent struct owns the
     /// `cpal::Stream`. These drop when `RunningEngine` drops.
     keep_alive: Vec<Box<dyn Any>>,
+    tool_timeout: Duration,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -88,7 +130,15 @@ where
             source: None,
             sink: None,
             keep_alive: Vec::new(),
+            tool_timeout: DEFAULT_TOOL_TIMEOUT,
         }
+    }
+
+    /// How long the LLM forwarder waits for tool-call results before
+    /// emitting `Finished { reason: Error("tool call timed out") }`.
+    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_timeout = timeout;
+        self
     }
 
     /// Install a custom audio source (Twilio WebSocket, WAV replay,
@@ -153,7 +203,11 @@ where
 
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>(128);
         let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
-        let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx);
+        let (tool_result_bus, _) = broadcast::channel::<ToolResultSubmission>(
+            TOOL_RESULT_BROADCAST_CAPACITY,
+        );
+        let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
+            .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout);
         let barge = pipeline.barge_in();
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
@@ -234,6 +288,7 @@ where
         // (b) dispatch to the in-process AgentHandler. The TTS sentence
         // path additionally forwards a SynthRequest to the worker.
         let mut handler = handler;
+        let agent_ctx = AgentContext { bus: tool_result_bus.clone() };
         let event_broadcast = broadcast_tx.clone();
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
@@ -267,7 +322,9 @@ where
                     }
                     PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
                     PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
-                    PipelineEvent::LlmToolCall { call, .. } => handler.on_tool_call(call),
+                    PipelineEvent::LlmToolCall { call, turn_id, .. } => {
+                        handler.on_tool_call(*turn_id, call, &agent_ctx);
+                    }
                     PipelineEvent::LlmFinished { .. } => {}
                     PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
                 }
@@ -294,6 +351,7 @@ where
             tts_task,
             barge,
             event_broadcast: broadcast_tx,
+            tool_result_bus,
         })
     }
 }
@@ -314,6 +372,7 @@ pub struct RunningEngine {
     tts_task: JoinHandle<()>,
     barge: BargeInController,
     event_broadcast: broadcast::Sender<EngineEvent>,
+    tool_result_bus: ToolResultBus,
 }
 
 impl RunningEngine {
@@ -321,6 +380,15 @@ impl RunningEngine {
     /// trigger a manual barge-in from code.
     pub fn barge_in(&self) -> BargeInController {
         self.barge.clone()
+    }
+
+    /// Hand out an `AgentContext` for non-handler consumers (Tauri
+    /// bridge, Python SDK, anything subscribed to the broadcast that
+    /// needs to submit tool results).
+    pub fn context(&self) -> AgentContext {
+        AgentContext {
+            bus: self.tool_result_bus.clone(),
+        }
     }
 
     /// Subscribe to the engine's event stream. Multiple subscribers
@@ -595,14 +663,17 @@ mod tests {
         engine.shutdown().expect("clean shutdown");
     }
 
-    /// Mock LLM that emits a single tool call followed by Finished.
-    /// Used to validate the tool-call surface end-to-end.
-    struct ToolCallingLlm;
-    impl LlmProvider for ToolCallingLlm {
+    /// Stateful mock: first call emits a ToolCall + Finished{ToolCall};
+    /// subsequent calls emit normal text + Finished{EndOfStream}. Lets
+    /// the dispatch round-trip be exercised end-to-end.
+    struct ToolThenAnswerLlm {
+        call_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl LlmProvider for ToolThenAnswerLlm {
         fn capabilities(&self) -> crate::inference::llm::Capabilities {
             crate::inference::llm::Capabilities {
-                backend: "tool-calling-mock",
-                model_name: "ToolCallingLlm".into(),
+                backend: "tool-then-answer-mock",
+                model_name: "ToolThenAnswerLlm".into(),
                 context_length: 0,
                 device: "test".into(),
                 supports_tools: true,
@@ -614,56 +685,94 @@ mod tests {
             tx: mpsc::Sender<LlmEvent>,
             _abort: Arc<AtomicBool>,
         ) -> Result<()> {
+            let n = self
+                .call_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
-                tx.send(LlmEvent::ToolCall(crate::inference::llm::ToolCall {
-                    call_id: "call_42".into(),
-                    name: "get_weather".into(),
-                    arguments: r#"{"city":"Toronto"}"#.into(),
-                }))
-                .await
-                .ok();
-                tx.send(LlmEvent::Finished {
-                    reason: crate::inference::llm::FinishReason::ToolCall,
-                })
-                .await
-                .ok();
+                if n == 0 {
+                    // First call: emit a tool call, then pause.
+                    tx.send(LlmEvent::ToolCall(crate::inference::llm::ToolCall {
+                        call_id: "call_42".into(),
+                        name: "get_weather".into(),
+                        arguments: r#"{"city":"Toronto"}"#.into(),
+                    }))
+                    .await
+                    .ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: crate::inference::llm::FinishReason::ToolCall,
+                    })
+                    .await
+                    .ok();
+                } else {
+                    // Continuation: emit a normal sentence + EOS.
+                    tx.send(LlmEvent::Token(crate::media::TokenFrame::now(
+                        "It's 65°F.",
+                    )))
+                    .await
+                    .ok();
+                    tx.send(LlmEvent::SentenceBoundary(crate::media::TokenFrame::now(
+                        "It's 65°F.",
+                    )))
+                    .await
+                    .ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: crate::inference::llm::FinishReason::EndOfStream,
+                    })
+                    .await
+                    .ok();
+                }
             });
             Ok(())
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tool_calls_reach_handler_and_broadcast_subscriber() {
+    async fn tool_call_round_trip_handler_submits_engine_relaunches() {
         use std::sync::Mutex as StdMutex;
 
-        #[derive(Default)]
-        struct ToolHandler {
-            calls: Arc<StdMutex<Vec<(String, String, String)>>>,
+        /// Handler that, on each tool call, submits a canned result via
+        /// the AgentContext. Simulates a real handler doing async work
+        /// — tokio::spawn so the submission isn't strictly inline.
+        struct EchoToolHandler {
+            seen: Arc<StdMutex<Vec<(u64, String)>>>,
         }
-        impl AgentHandler for ToolHandler {
-            fn on_tool_call(&mut self, call: &crate::inference::llm::ToolCall) {
-                self.calls.lock().unwrap().push((
-                    call.call_id.clone(),
-                    call.name.clone(),
-                    call.arguments.clone(),
-                ));
+        impl AgentHandler for EchoToolHandler {
+            fn on_tool_call(
+                &mut self,
+                turn_id: u64,
+                call: &crate::inference::llm::ToolCall,
+                ctx: &AgentContext,
+            ) {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((turn_id, call.call_id.clone()));
+                let _ = ctx.submit_tool_result(
+                    turn_id,
+                    &call.call_id,
+                    "65°F partly cloudy",
+                );
             }
         }
 
-        let calls = Arc::new(StdMutex::new(Vec::new()));
-        let handler = ToolHandler { calls: calls.clone() };
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let handler = EchoToolHandler { seen: seen.clone() };
 
         let (source, feed) = ChannelSource::new(16_000);
         let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let llm = ToolThenAnswerLlm {
+            call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
 
         let engine = EngineBuilder::new(
             ToggleVad { flip: false },
             CannedStt,
-            ToolCallingLlm,
+            llm,
             SineToneTts::new(16_000),
         )
         .with_source(source)
         .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_tool_timeout(Duration::from_secs(2))
         .run(handler)
         .expect("engine starts");
 
@@ -673,10 +782,11 @@ mod tests {
         feed.push(f.clone()).await.unwrap();
         feed.push(f).await.unwrap();
 
-        // Wait for the broadcast LlmToolCall.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut saw_tool_call = false;
-        let mut saw_finished_with_toolcall_reason = false;
+        let mut saw_continuation_token = false;
+        let mut final_reason = None;
+        let mut metrics_finish_reason = None;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -685,29 +795,89 @@ mod tests {
             match tokio::time::timeout(remaining, events.recv()).await {
                 Ok(Ok(EngineEvent::LlmToolCall { call, .. })) => {
                     assert_eq!(call.call_id, "call_42");
-                    assert_eq!(call.name, "get_weather");
-                    assert!(call.arguments.contains("Toronto"));
                     saw_tool_call = true;
                 }
+                Ok(Ok(EngineEvent::LlmToken { text, .. })) => {
+                    if text.contains("65°F") {
+                        saw_continuation_token = true;
+                    }
+                }
                 Ok(Ok(EngineEvent::LlmFinished { reason, .. })) => {
-                    if matches!(reason, crate::inference::llm::FinishReason::ToolCall) {
-                        saw_finished_with_toolcall_reason = true;
+                    final_reason = Some(reason);
+                }
+                Ok(Ok(EngineEvent::TurnMetrics(m))) => {
+                    metrics_finish_reason = m.finish_reason.clone();
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+
+        assert!(saw_tool_call, "LlmToolCall should reach broadcast");
+        assert!(saw_continuation_token,
+                "continuation LlmToken should reach broadcast after dispatch");
+        assert!(matches!(final_reason,
+                         Some(crate::inference::llm::FinishReason::EndOfStream)),
+                "final Finished should be EndOfStream, got {:?}", final_reason);
+        assert!(matches!(metrics_finish_reason,
+                         Some(crate::inference::llm::FinishReason::EndOfStream)),
+                "TurnMetrics.finish_reason should be EndOfStream");
+        assert_eq!(seen.lock().unwrap().len(), 1, "handler should see 1 tool call");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tool_dispatch_times_out_when_handler_never_submits() {
+        // Handler does nothing — never submits a result. Dispatch
+        // should hit the configured timeout and emit Finished{Error}.
+        struct SilentHandler;
+        impl AgentHandler for SilentHandler {}
+
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let llm = ToolThenAnswerLlm {
+            call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            llm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_tool_timeout(Duration::from_millis(200))
+        .run(SilentHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        let mut error_finish = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::LlmFinished { reason, .. })) => {
+                    if matches!(reason, crate::inference::llm::FinishReason::Error(_)) {
+                        error_finish = Some(reason);
+                        break;
                     }
                 }
                 Ok(Ok(_)) => {}
                 _ => break,
             }
         }
-        assert!(saw_tool_call, "broadcast missed LlmToolCall");
-        assert!(saw_finished_with_toolcall_reason,
-                "Finished should carry FinishReason::ToolCall");
-
-        // Handler hook fires too.
-        let observed = calls.lock().unwrap();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].0, "call_42");
-        assert_eq!(observed[0].1, "get_weather");
-
+        assert!(matches!(error_finish, Some(crate::inference::llm::FinishReason::Error(_))),
+                "expected Finished{{Error}} on tool timeout, got {:?}", error_finish);
         engine.shutdown().expect("clean shutdown");
     }
 

@@ -1,14 +1,33 @@
 use crate::audio::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
-use crate::inference::llm::{FinishReason, GenerationRequest, LlmEvent, LlmProvider, ToolCall};
+use crate::inference::llm::{
+    FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, ToolCall,
+};
 use crate::inference::stt::SttProvider;
 use crate::media::AudioFrame;
 use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, Notify};
+
+/// Submission a handler / SDK adapter sends back to close a tool call.
+/// Routed via a broadcast channel so multiple in-flight LLM forwarders
+/// (rare but possible) can each filter for their own `turn_id`.
+#[derive(Debug, Clone)]
+pub struct ToolResultSubmission {
+    pub turn_id: u64,
+    pub call_id: String,
+    pub result: String,
+}
+
+/// Broadcast bus over which tool-call results are returned to the
+/// LLM forwarder. Created once by the engine; clones go to every
+/// `AgentContext` and to the pipeline's tool-dispatch helper.
+pub type ToolResultBus = broadcast::Sender<ToolResultSubmission>;
 
 /// Minimum interval between partial-transcript runs (design doc cadence).
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
@@ -102,6 +121,8 @@ where
     speculation: Option<Speculation>,
     barge_in: BargeInController,
     current_turn: Option<TurnTimer>,
+    tool_result_bus: Option<ToolResultBus>,
+    tool_timeout: Duration,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -124,6 +145,8 @@ where
             speculation: None,
             barge_in: BargeInController::new(),
             current_turn: None,
+            tool_result_bus: None,
+            tool_timeout: Duration::from_secs(30),
         }
     }
 
@@ -132,6 +155,20 @@ where
     /// in-flight LLM call would conflict on a shared KV cache.
     pub fn with_speculation(mut self, enabled: bool) -> Self {
         self.speculation_enabled = enabled;
+        self
+    }
+
+    /// Enable tool-call dispatch. The forwarder for a normal turn
+    /// will, on `LlmEvent::Finished { reason: ToolCall }` with
+    /// outstanding pending calls, await `ToolResultSubmission`s on
+    /// `bus` (filtering by turn_id), build a continuation
+    /// `GenerationRequest` with the assistant's partial text and the
+    /// tool results appended, and re-launch the LLM with the same
+    /// turn_id. Speculation forwarders don't do this — a tool call
+    /// during speculation finalises the turn and falls back.
+    pub fn with_tool_dispatch(mut self, bus: ToolResultBus, timeout: Duration) -> Self {
+        self.tool_result_bus = Some(bus);
+        self.tool_timeout = timeout;
         self
     }
 
@@ -287,34 +324,34 @@ where
                         // Miss — abort the speculation, run fresh.
                         spec.abort_flag.store(true, Ordering::Relaxed);
                         spec.decision.notify_waiters();
-                        let mut llm = self.llm.lock().await;
-                        let event_tx = self.event_tx.clone();
-                        let barge = self.barge_in.clone();
                         spawn_normal_llm_run(
-                            &mut *llm,
+                            self.llm.clone(),
                             text,
-                            event_tx,
-                            barge,
+                            self.event_tx.clone(),
+                            self.barge_in.clone(),
                             speech_started_at,
                             speech_ended_at,
                             stt_final_latency,
                             Some(false),
-                        )?;
+                            self.tool_result_bus.clone(),
+                            self.tool_timeout,
+                        )
+                        .await?;
                     }
                 } else {
-                    let mut llm = self.llm.lock().await;
-                    let event_tx = self.event_tx.clone();
-                    let barge = self.barge_in.clone();
                     spawn_normal_llm_run(
-                        &mut *llm,
+                        self.llm.clone(),
                         text,
-                        event_tx,
-                        barge,
+                        self.event_tx.clone(),
+                        self.barge_in.clone(),
                         speech_started_at,
                         speech_ended_at,
                         stt_final_latency,
                         None,
-                    )?;
+                        self.tool_result_bus.clone(),
+                        self.tool_timeout,
+                    )
+                    .await?;
                 }
             }
             Decision::Partial {
@@ -424,92 +461,290 @@ where
 
 }
 
-fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
-    llm: &mut L,
-    text: String,
+/// Launch a normal (non-speculative) LLM turn. The spawned task owns
+/// the per-turn state and handles the tool-dispatch loop in-line:
+/// when the model emits `Finished { reason: ToolCall }` and there are
+/// outstanding pending tool calls, the task waits on the tool-result
+/// bus, builds a continuation `GenerationRequest`, and re-launches
+/// the LLM with the same `turn_id`. Tokens from the continuation flow
+/// through as if it were one generation.
+async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
+    llm: Arc<Mutex<L>>,
+    user_text: String,
     event_tx: mpsc::Sender<PipelineEvent>,
     barge: BargeInController,
     speech_started_at: Instant,
     speech_ended_at: Instant,
     stt_final_latency: Duration,
     speculation_hit: Option<bool>,
+    tool_result_bus: Option<ToolResultBus>,
+    tool_timeout: Duration,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
     let abort_signal = barge.abort_flag();
     let controller = barge;
 
-    let (llm_tx, mut llm_rx) = mpsc::channel(32);
-    llm.generate_stream(GenerationRequest::from_user(text), llm_tx, abort_signal)?;
+    let initial_request = GenerationRequest::from_user(user_text);
+    let (initial_tx, initial_rx) = mpsc::channel::<LlmEvent>(32);
+    {
+        let mut guard = llm.lock().await;
+        guard.generate_stream(initial_request.clone(), initial_tx, abort_signal.clone())?;
+    }
+
+    // Subscribe to the tool-result bus BEFORE the LLM emits anything,
+    // so submissions that fire in response to a ToolCall event reach
+    // a subscriber that already exists. (broadcast::send only delivers
+    // to subscribers existing at send time.)
+    let mut tool_sub = tool_result_bus.as_ref().map(|b| b.subscribe());
 
     tokio::spawn(async move {
+        let mut current_request = initial_request;
+        let mut llm_rx = initial_rx;
         let mut first_token_at: Option<Instant> = None;
         let mut first_sentence_at: Option<Instant> = None;
-        while let Some(event) = llm_rx.recv().await {
-            if controller.generation() != turn_id {
-                continue;
-            }
-            let pipe_event = match event {
-                LlmEvent::Token(t) => {
-                    if first_token_at.is_none() {
-                        first_token_at = Some(t.emitted_at);
-                    }
-                    PipelineEvent::LlmToken {
-                        text: t.text,
-                        at: t.emitted_at,
-                        turn_id,
-                    }
-                }
-                LlmEvent::SentenceBoundary(s) => {
-                    if first_sentence_at.is_none() {
-                        first_sentence_at = Some(s.emitted_at);
-                    }
-                    PipelineEvent::LlmSentence {
-                        text: s.text,
-                        at: s.emitted_at,
-                        turn_id,
-                    }
-                }
-                LlmEvent::ToolCall(call) => PipelineEvent::LlmToolCall {
-                    call,
-                    at: Instant::now(),
-                    turn_id,
-                },
-                LlmEvent::Finished { reason } => {
-                    let now = Instant::now();
-                    if event_tx
-                        .send(PipelineEvent::LlmFinished {
-                            at: now,
-                            turn_id,
-                            reason: reason.clone(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let metrics = TurnMetrics {
-                        turn_id,
-                        speech_started_at,
-                        speech_ended_at,
-                        stt_final_latency,
-                        llm_ttft: first_token_at
-                            .map(|t| t.saturating_duration_since(speech_ended_at)),
-                        llm_first_sentence: first_sentence_at
-                            .map(|t| t.saturating_duration_since(speech_ended_at)),
-                        llm_total: now.saturating_duration_since(speech_ended_at),
-                        speculation_hit,
-                        finish_reason: Some(reason),
-                    };
-                    let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
+        let mut assistant_text_so_far = String::new();
+        let mut pending_calls: Vec<ToolCall> = Vec::new();
+
+        'turn: loop {
+            while let Some(event) = llm_rx.recv().await {
+                if controller.generation() != turn_id {
                     return;
                 }
-            };
-            if event_tx.send(pipe_event).await.is_err() {
-                return;
+                let pipe_event = match event {
+                    LlmEvent::Token(t) => {
+                        if first_token_at.is_none() {
+                            first_token_at = Some(t.emitted_at);
+                        }
+                        assistant_text_so_far.push_str(&t.text);
+                        PipelineEvent::LlmToken {
+                            text: t.text,
+                            at: t.emitted_at,
+                            turn_id,
+                        }
+                    }
+                    LlmEvent::SentenceBoundary(s) => {
+                        if first_sentence_at.is_none() {
+                            first_sentence_at = Some(s.emitted_at);
+                        }
+                        PipelineEvent::LlmSentence {
+                            text: s.text,
+                            at: s.emitted_at,
+                            turn_id,
+                        }
+                    }
+                    LlmEvent::ToolCall(call) => {
+                        pending_calls.push(call.clone());
+                        PipelineEvent::LlmToolCall {
+                            call,
+                            at: Instant::now(),
+                            turn_id,
+                        }
+                    }
+                    LlmEvent::Finished { reason } => {
+                        // Tool dispatch hand-off path: only when this is
+                        // a tool-call pause AND we have a bus AND there
+                        // are outstanding calls to wait on. Otherwise
+                        // (incl. plain ToolCall reason with no calls or
+                        // no bus configured) finalise the turn.
+                        let dispatchable = matches!(reason, FinishReason::ToolCall)
+                            && !pending_calls.is_empty()
+                            && tool_sub.is_some();
+                        if dispatchable {
+                            let sub = tool_sub.as_mut().unwrap();
+                            let dispatch_result = await_tool_results(
+                                sub,
+                                turn_id,
+                                &pending_calls,
+                                tool_timeout,
+                                &controller,
+                            )
+                            .await;
+                            match dispatch_result {
+                                ToolDispatchOutcome::Complete(results) => {
+                                    let cont = build_continuation_request(
+                                        &current_request,
+                                        &assistant_text_so_far,
+                                        &pending_calls,
+                                        &results,
+                                    );
+                                    let (cont_tx, cont_rx) = mpsc::channel::<LlmEvent>(32);
+                                    let launch_result = {
+                                        let mut guard = llm.lock().await;
+                                        guard.generate_stream(
+                                            cont.clone(),
+                                            cont_tx,
+                                            abort_signal.clone(),
+                                        )
+                                    };
+                                    if let Err(e) = launch_result {
+                                        emit_finished_with_metrics(
+                                            &event_tx,
+                                            turn_id,
+                                            speech_started_at,
+                                            speech_ended_at,
+                                            stt_final_latency,
+                                            first_token_at,
+                                            first_sentence_at,
+                                            speculation_hit,
+                                            FinishReason::Error(format!(
+                                                "tool continuation launch failed: {e}"
+                                            )),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    current_request = cont;
+                                    llm_rx = cont_rx;
+                                    pending_calls.clear();
+                                    assistant_text_so_far.clear();
+                                    continue 'turn;
+                                }
+                                ToolDispatchOutcome::Aborted => return,
+                                ToolDispatchOutcome::TimedOut => {
+                                    emit_finished_with_metrics(
+                                        &event_tx,
+                                        turn_id,
+                                        speech_started_at,
+                                        speech_ended_at,
+                                        stt_final_latency,
+                                        first_token_at,
+                                        first_sentence_at,
+                                        speculation_hit,
+                                        FinishReason::Error("tool call timed out".into()),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        }
+                        emit_finished_with_metrics(
+                            &event_tx,
+                            turn_id,
+                            speech_started_at,
+                            speech_ended_at,
+                            stt_final_latency,
+                            first_token_at,
+                            first_sentence_at,
+                            speculation_hit,
+                            reason,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                if event_tx.send(pipe_event).await.is_err() {
+                    return;
+                }
             }
+            // llm_rx closed without Finished. Treat as EOS.
+            return;
         }
     });
     Ok(())
+}
+
+enum ToolDispatchOutcome {
+    Complete(HashMap<String, String>),
+    TimedOut,
+    Aborted,
+}
+
+async fn await_tool_results(
+    sub: &mut broadcast::Receiver<ToolResultSubmission>,
+    turn_id: u64,
+    pending: &[ToolCall],
+    timeout: Duration,
+    controller: &BargeInController,
+) -> ToolDispatchOutcome {
+    let needed: HashSet<String> = pending.iter().map(|c| c.call_id.clone()).collect();
+    let mut results: HashMap<String, String> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    while results.len() < needed.len() {
+        if controller.generation() != turn_id {
+            return ToolDispatchOutcome::Aborted;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return ToolDispatchOutcome::TimedOut;
+        }
+        match tokio::time::timeout(remaining, sub.recv()).await {
+            Ok(Ok(submission)) => {
+                if submission.turn_id == turn_id && needed.contains(&submission.call_id) {
+                    results.insert(submission.call_id, submission.result);
+                }
+            }
+            Ok(Err(_lagged)) => {
+                // Broadcast lagged — try again. Submissions for this
+                // turn may have been dropped, in which case the
+                // deadline will catch it.
+            }
+            Err(_elapsed) => return ToolDispatchOutcome::TimedOut,
+        }
+    }
+    ToolDispatchOutcome::Complete(results)
+}
+
+fn build_continuation_request(
+    original: &GenerationRequest,
+    assistant_text_so_far: &str,
+    pending: &[ToolCall],
+    results: &HashMap<String, String>,
+) -> GenerationRequest {
+    let mut messages = original.messages.clone();
+    if !assistant_text_so_far.is_empty() {
+        messages.push(Message::assistant(assistant_text_so_far));
+    }
+    for call in pending {
+        let result = results
+            .get(&call.call_id)
+            .cloned()
+            .unwrap_or_default();
+        messages.push(Message::tool(result, &call.call_id));
+    }
+    GenerationRequest {
+        messages,
+        system_prompt: original.system_prompt.clone(),
+        sampling: original.sampling.clone(),
+        max_tokens: original.max_tokens,
+        stop: original.stop.clone(),
+        tools: original.tools.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_finished_with_metrics(
+    event_tx: &mpsc::Sender<PipelineEvent>,
+    turn_id: u64,
+    speech_started_at: Instant,
+    speech_ended_at: Instant,
+    stt_final_latency: Duration,
+    first_token_at: Option<Instant>,
+    first_sentence_at: Option<Instant>,
+    speculation_hit: Option<bool>,
+    reason: FinishReason,
+) {
+    let now = Instant::now();
+    let _ = event_tx
+        .send(PipelineEvent::LlmFinished {
+            at: now,
+            turn_id,
+            reason: reason.clone(),
+        })
+        .await;
+    let metrics = TurnMetrics {
+        turn_id,
+        speech_started_at,
+        speech_ended_at,
+        stt_final_latency,
+        llm_ttft: first_token_at.map(|t| t.saturating_duration_since(speech_ended_at)),
+        llm_first_sentence: first_sentence_at
+            .map(|t| t.saturating_duration_since(speech_ended_at)),
+        llm_total: now.saturating_duration_since(speech_ended_at),
+        speculation_hit,
+        finish_reason: Some(reason),
+    };
+    let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }
 
 struct SpeculationForwarderArgs {
