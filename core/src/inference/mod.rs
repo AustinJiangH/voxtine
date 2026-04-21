@@ -1,3 +1,4 @@
-pub mod stt;
+pub mod brain;
 pub mod llm;
+pub mod stt;
 pub mod tts;

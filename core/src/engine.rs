@@ -342,17 +342,17 @@ where
 
         let pipeline_task: JoinHandle<Result<()>> = tokio::spawn(pipeline.run_loop(audio_rx));
 
-        Ok(RunningEngine {
+        Ok(RunningEngine::from_core(RunningEngineCore {
             source,
-            _sink: sink,
-            _keep_alive: self.keep_alive,
+            sink,
+            keep_alive: self.keep_alive,
             pipeline_task,
             event_task,
             tts_task,
             barge,
             event_broadcast: broadcast_tx,
-            tool_result_bus,
-        })
+            tool_result_bus: Some(tool_result_bus),
+        }))
     }
 }
 
@@ -362,65 +362,79 @@ struct SynthRequest {
     turn_id: u64,
 }
 
+/// Internal state of a running engine. Produced by both
+/// `EngineBuilder` (Direct mode) and `BrainEngineBuilder` (Agent
+/// mode); `RunningEngine` wraps it with a stable public API.
+///
+/// Brain mode has no tool-result bus (tool dispatch is a Direct-mode
+/// concern). Leave `tool_result_bus` as `None` there.
+pub struct RunningEngineCore {
+    pub source: Box<dyn AudioSource>,
+    pub sink: Arc<dyn AudioSink>,
+    pub keep_alive: Vec<Box<dyn Any>>,
+    pub pipeline_task: JoinHandle<Result<()>>,
+    pub event_task: JoinHandle<()>,
+    pub tts_task: JoinHandle<()>,
+    pub barge: BargeInController,
+    pub event_broadcast: broadcast::Sender<EngineEvent>,
+    pub tool_result_bus: Option<ToolResultBus>,
+}
+
 /// Handle to a live engine.
 pub struct RunningEngine {
-    source: Box<dyn AudioSource>,
-    _sink: Arc<dyn AudioSink>,
-    _keep_alive: Vec<Box<dyn Any>>,
-    pipeline_task: JoinHandle<Result<()>>,
-    event_task: JoinHandle<()>,
-    tts_task: JoinHandle<()>,
-    barge: BargeInController,
-    event_broadcast: broadcast::Sender<EngineEvent>,
-    tool_result_bus: ToolResultBus,
+    core: RunningEngineCore,
 }
 
 impl RunningEngine {
+    pub fn from_core(core: RunningEngineCore) -> Self {
+        Self { core }
+    }
+
     /// Shared barge-in controller — register extra `Flushable`s or
     /// trigger a manual barge-in from code.
     pub fn barge_in(&self) -> BargeInController {
-        self.barge.clone()
+        self.core.barge.clone()
     }
 
-    /// Hand out an `AgentContext` for non-handler consumers (Tauri
-    /// bridge, Python SDK, anything subscribed to the broadcast that
-    /// needs to submit tool results).
-    pub fn context(&self) -> AgentContext {
-        AgentContext {
-            bus: self.tool_result_bus.clone(),
-        }
+    /// Hand out an `AgentContext` for non-handler consumers that need
+    /// to submit tool-call results. Returns `None` in Agent mode
+    /// because tool dispatch only exists in Direct mode — Agent-mode
+    /// brains handle their own tools inline.
+    pub fn context(&self) -> Option<AgentContext> {
+        self.core
+            .tool_result_bus
+            .as_ref()
+            .map(|bus| AgentContext { bus: bus.clone() })
     }
 
     /// Subscribe to the engine's event stream. Multiple subscribers
     /// are supported (Tauri bridge, logger, metrics exporter, your own
     /// handler). A subscriber that lags behind by more than
-    /// `EVENT_BROADCAST_CAPACITY` events will see `RecvError::Lagged`
-    /// — appropriate for high-rate signals like `SpeechProbability`
-    /// where only the latest value matters.
+    /// `EVENT_BROADCAST_CAPACITY` events will see `RecvError::Lagged`.
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
-        self.event_broadcast.subscribe()
+        self.core.event_broadcast.subscribe()
     }
 
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
-        let pipeline_result = self.pipeline_task.await;
-        let _ = self.event_broadcast.send(EngineEvent::EngineStopped {
+        let pipeline_result = self.core.pipeline_task.await;
+        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
             at: Instant::now(),
         });
-        self.event_task.abort();
-        self.tts_task.abort();
+        self.core.event_task.abort();
+        self.core.tts_task.abort();
         pipeline_result.map_err(anyhow::Error::from)?
     }
 
     /// Stop capture and abort background tasks. Returns immediately.
     pub fn shutdown(mut self) -> Result<()> {
-        self.source.stop()?;
-        let _ = self.event_broadcast.send(EngineEvent::EngineStopped {
+        self.core.source.stop()?;
+        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
             at: Instant::now(),
         });
-        self.pipeline_task.abort();
-        self.event_task.abort();
-        self.tts_task.abort();
+        self.core.pipeline_task.abort();
+        self.core.event_task.abort();
+        self.core.tts_task.abort();
         Ok(())
     }
 }
