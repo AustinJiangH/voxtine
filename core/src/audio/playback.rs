@@ -7,6 +7,14 @@
 //! `Send + Sync` handle that also implements `Flushable` so it can be
 //! registered on a `BargeInController` — triggering a barge-in clears the
 //! queued audio in one atomic swap.
+//!
+//! The sink uses the device's default output config (sample rate,
+//! channel count, sample format). Requesting a specific rate via
+//! `PlaybackConfig` is a hint only — WASAPI shared mode rejects any
+//! stream config that doesn't match the device's mix format, so forcing
+//! 16 kHz mono on a 48 kHz stereo device always fails. Callers can read
+//! `sample_rate()` / `channels()` after construction to learn what the
+//! sink is actually running at.
 
 use crate::audio::barge_in::Flushable;
 use anyhow::{Context, Result};
@@ -29,17 +37,45 @@ impl Default for PlaybackConfig {
 #[derive(Clone)]
 pub struct PlaybackHandle {
     buf: Arc<Mutex<VecDeque<f32>>>,
+    channels: u16,
 }
 
 impl PlaybackHandle {
-    fn new() -> Self {
-        Self { buf: Arc::new(Mutex::new(VecDeque::with_capacity(16_000))) }
+    fn new(channels: u16) -> Self {
+        Self {
+            buf: Arc::new(Mutex::new(VecDeque::with_capacity(48_000))),
+            channels: channels.max(1),
+        }
     }
 
-    /// Append samples to the playback queue.
+    /// Channel count the sink is running at. `push_mono` expands each
+    /// mono sample to this many channels.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Push already-interleaved samples matching the sink's channel
+    /// count. Most callers want `push_mono`.
     pub fn push(&self, samples: &[f32]) {
         if let Ok(mut buf) = self.buf.lock() {
             buf.extend(samples);
+        }
+    }
+
+    /// Push mono samples, replicating each across the sink's channels.
+    /// TTS typically synthesises mono — this handles the expansion so
+    /// callers don't have to know the output channel count.
+    pub fn push_mono(&self, samples: &[f32]) {
+        if let Ok(mut buf) = self.buf.lock() {
+            if self.channels == 1 {
+                buf.extend(samples);
+            } else {
+                for &s in samples {
+                    for _ in 0..self.channels {
+                        buf.push_back(s);
+                    }
+                }
+            }
         }
     }
 
@@ -70,7 +106,11 @@ pub struct CpalPlaybackSink {
 }
 
 impl CpalPlaybackSink {
-    pub fn new(config: PlaybackConfig) -> Result<Self> {
+    /// The `config` argument is a hint. In practice the device's default
+    /// output configuration is used so the stream build doesn't fail on
+    /// devices (like most Windows WASAPI endpoints) that only accept
+    /// their own mix format.
+    pub fn new(_config: PlaybackConfig) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -82,16 +122,20 @@ impl CpalPlaybackSink {
             .context("Failed to get default output config")?;
         log::info!("Default output config: {:?}", supported);
 
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        let sample_format = supported.sample_format();
+
         let stream_config = StreamConfig {
-            channels: config.channels,
-            sample_rate: cpal::SampleRate(config.sample_rate),
+            channels,
+            sample_rate: cpal::SampleRate(sample_rate),
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let handle = PlaybackHandle::new();
+        let handle = PlaybackHandle::new(channels);
         let err_fn = |err| log::error!("Playback stream error: {}", err);
 
-        let stream = match supported.sample_format() {
+        let stream = match sample_format {
             SampleFormat::F32 => {
                 let buf = handle.buf.clone();
                 device.build_output_stream(
@@ -124,14 +168,17 @@ impl CpalPlaybackSink {
         .context("Failed to build output stream")?;
 
         stream.play()?;
-        log::info!("Audio playback started");
+        log::info!(
+            "Audio playback started ({} Hz, {} channel(s))",
+            sample_rate, channels
+        );
 
         Ok(Self {
             _device: device,
             _stream: stream,
             handle,
-            sample_rate: config.sample_rate,
-            channels: config.channels,
+            sample_rate,
+            channels,
         })
     }
 
@@ -183,11 +230,10 @@ fn fill_u16(data: &mut [u16], buf: &Arc<Mutex<VecDeque<f32>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn handle_push_clear_and_pending() {
-        let h = PlaybackHandle::new();
+        let h = PlaybackHandle::new(1);
         h.push(&[0.1, 0.2, 0.3]);
         assert_eq!(h.pending_samples(), 3);
         h.clear();
@@ -195,9 +241,26 @@ mod tests {
     }
 
     #[test]
+    fn push_mono_expands_to_configured_channels() {
+        let h = PlaybackHandle::new(2);
+        h.push_mono(&[0.5, -0.5]);
+        assert_eq!(h.pending_samples(), 4);
+        // Expect [0.5, 0.5, -0.5, -0.5] interleaved.
+        let snapshot: Vec<f32> = h.buf.lock().unwrap().iter().copied().collect();
+        assert_eq!(snapshot, vec![0.5, 0.5, -0.5, -0.5]);
+    }
+
+    #[test]
+    fn push_mono_is_passthrough_for_mono_sinks() {
+        let h = PlaybackHandle::new(1);
+        h.push_mono(&[0.1, 0.2, 0.3]);
+        assert_eq!(h.pending_samples(), 3);
+    }
+
+    #[test]
     fn handle_implements_flushable_and_clears_via_barge_in() {
         use crate::audio::barge_in::BargeInController;
-        let h = PlaybackHandle::new();
+        let h = PlaybackHandle::new(2);
         h.push(&[0.0; 128]);
         assert_eq!(h.pending_samples(), 128);
 
@@ -207,8 +270,5 @@ mod tests {
 
         assert!(controller.is_aborted());
         assert_eq!(h.pending_samples(), 0);
-        // Avoid an unused-import warning on the `Ordering` re-export when
-        // tests are compiled in isolation.
-        let _ = Ordering::Relaxed;
     }
 }

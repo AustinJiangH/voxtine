@@ -11,6 +11,11 @@
 //!
 //! Tip: wear headphones. The mic will otherwise pick up the sine tone
 //! from your speakers and retrigger the VAD in a tight loop.
+//!
+//! The audio source and sink both adapt to the device's default
+//! configuration (WASAPI shared mode rejects anything else). VAD and TTS
+//! are configured with the actual sample rates exposed after
+//! construction.
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -49,21 +54,24 @@ impl SttProvider for CannedStt {
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let sample_rate = 16_000u32;
+    // Build source and sink. The configs are hints; both negotiate to the
+    // device's actual default config under the hood.
+    let (mut source, audio_rx) = create_audio_source(AudioDriverConfig::default())?;
+    let playback = CpalPlaybackSink::new(PlaybackConfig::default())?;
 
-    let (mut source, audio_rx) = create_audio_source(AudioDriverConfig {
-        sample_rate,
-        channels: 1,
-        buffer_size: 512,
-    })?;
-
-    let playback = CpalPlaybackSink::new(PlaybackConfig {
-        sample_rate,
-        channels: 1,
-    })?;
+    let capture_rate = source.sample_rate();
+    let playback_rate = playback.sample_rate();
     let playback_handle: PlaybackHandle = playback.handle();
 
-    let vad = EnergyVad::new(sample_rate).with_threshold(0.02);
+    eprintln!(
+        "[demo] capture: {} Hz mono ({} ch device, downmixed) | playback: {} Hz {} ch",
+        capture_rate,
+        source.device_channels(),
+        playback_rate,
+        playback.channels(),
+    );
+
+    let vad = EnergyVad::new(capture_rate).with_threshold(0.02);
     let stt = CannedStt {
         text: "hello voixtin".into(),
     };
@@ -78,23 +86,20 @@ async fn main() -> Result<()> {
     let barge: BargeInController = pipeline.barge_in();
     barge.register_flushable(Arc::new(playback_handle.clone()) as Arc<dyn Flushable>);
 
-    // Event consumer: log pipeline activity and hand every sentence to TTS.
     let tts_sink = playback_handle.clone();
     tokio::spawn(async move {
-        let mut tts = SineToneTts::new(sample_rate);
+        let mut tts = SineToneTts::new(playback_rate);
         while let Some(ev) = event_rx.recv().await {
             match ev {
                 PipelineEvent::SpeechStarted => eprintln!("[pipeline] speech started"),
                 PipelineEvent::SpeechEnded => eprintln!("[pipeline] speech ended"),
                 PipelineEvent::PartialTranscript(t) => eprintln!("[pipeline] partial: {t}"),
                 PipelineEvent::FinalTranscript(t) => eprintln!("[pipeline] final:   {t}"),
-                PipelineEvent::LlmToken(t) => {
-                    eprint!("{t}");
-                }
+                PipelineEvent::LlmToken(t) => eprint!("{t}"),
                 PipelineEvent::LlmSentence(s) => {
                     eprintln!("\n[pipeline] sentence: {s}");
                     match tts.synthesize(&s) {
-                        Ok(audio) => tts_sink.push(&audio),
+                        Ok(audio) => tts_sink.push_mono(&audio),
                         Err(e) => eprintln!("[tts] synth error: {e}"),
                     }
                 }
@@ -112,8 +117,6 @@ async fn main() -> Result<()> {
     let _keep_playback = playback;
     let _keep_source = source;
 
-    // Heartbeat so the demo doesn't silently appear hung. The pipeline
-    // run_loop below is what actually drives the event stream.
     let heartbeat = tokio::spawn(async {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
