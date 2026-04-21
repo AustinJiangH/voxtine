@@ -143,8 +143,41 @@ where
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
 
-        let tts_sink = Arc::clone(&sink);
+        // --- TTS worker task -----------------------------------------
+        // Synthesis runs on its own task so a slow backend (Piper can
+        // take 50-200 ms per sentence) never back-pressures LLM token
+        // handling or starves the pipeline loop. The worker checks the
+        // barge-in generation before and after each synthesis so stale
+        // sentences are dropped cleanly.
+        let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
+        let synth_sink = Arc::clone(&sink);
+        let synth_barge = barge.clone();
         let mut tts = self.tts;
+        let tts_task = tokio::spawn(async move {
+            while let Some(req) = synth_rx.recv().await {
+                // Drop work queued before a barge-in.
+                if synth_barge.generation() != req.turn_id {
+                    continue;
+                }
+                let frame = match tts.synthesize(&req.text) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        log::warn!("tts synth failed: {e}");
+                        continue;
+                    }
+                };
+                // Re-check after synthesis — a barge-in during the
+                // synthesis window means nobody wants this audio.
+                if synth_barge.generation() != req.turn_id {
+                    continue;
+                }
+                if let Err(e) = synth_sink.push_frame(&frame) {
+                    log::warn!("tts frame rejected by sink: {e}");
+                }
+            }
+        });
+
+        // --- Event consumer task ------------------------------------
         let mut handler = handler;
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
@@ -159,15 +192,15 @@ where
                         handler.on_final_transcript(&text);
                     }
                     PipelineEvent::LlmToken { text, .. } => handler.on_token(&text),
-                    PipelineEvent::LlmSentence { text, .. } => {
+                    PipelineEvent::LlmSentence { text, turn_id, .. } => {
                         handler.on_sentence(&text);
-                        match tts.synthesize(&text) {
-                            Ok(frame) => {
-                                if let Err(e) = tts_sink.push_frame(&frame) {
-                                    log::warn!("tts frame rejected by sink: {e}");
-                                }
-                            }
-                            Err(e) => log::warn!("tts synth failed: {e}"),
+                        if synth_tx
+                            .send(SynthRequest { text, turn_id })
+                            .await
+                            .is_err()
+                        {
+                            // Worker has exited — can't synthesise further.
+                            break;
                         }
                     }
                     PipelineEvent::LlmFinished { .. } => {}
@@ -188,9 +221,16 @@ where
             _keep_alive: self.keep_alive,
             pipeline_task,
             event_task,
+            tts_task,
             barge,
         })
     }
+}
+
+/// Work item handed from the event consumer to the TTS worker.
+struct SynthRequest {
+    text: String,
+    turn_id: u64,
 }
 
 /// Handle to a live engine.
@@ -200,6 +240,7 @@ pub struct RunningEngine {
     _keep_alive: Vec<Box<dyn Any>>,
     pipeline_task: JoinHandle<Result<()>>,
     event_task: JoinHandle<()>,
+    tts_task: JoinHandle<()>,
     barge: BargeInController,
 }
 
@@ -214,6 +255,7 @@ impl RunningEngine {
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.pipeline_task.await;
         self.event_task.abort();
+        self.tts_task.abort();
         pipeline_result.map_err(anyhow::Error::from)?
     }
 
@@ -222,6 +264,7 @@ impl RunningEngine {
         self.source.stop()?;
         self.pipeline_task.abort();
         self.event_task.abort();
+        self.tts_task.abort();
         Ok(())
     }
 }
