@@ -163,10 +163,14 @@ where
         // take 50-200 ms per sentence) never back-pressures LLM token
         // handling or starves the pipeline loop. The worker checks the
         // barge-in generation before and after each synthesis so stale
-        // sentences are dropped cleanly.
+        // sentences are dropped cleanly. Progress events
+        // (TtsSynthesisStarted / TtsChunkReady / TtsSentenceCompleted)
+        // go onto the broadcast so the frontend can sync the orb's
+        // "Speaking" animation with actual playback activity.
         let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
         let synth_sink = Arc::clone(&sink);
         let synth_barge = barge.clone();
+        let synth_broadcast = broadcast_tx.clone();
         let mut tts = self.tts;
         let tts_task = tokio::spawn(async move {
             while let Some(req) = synth_rx.recv().await {
@@ -174,13 +178,18 @@ where
                 if synth_barge.generation() != req.turn_id {
                     continue;
                 }
-                // Streaming synth: emit is called per chunk the backend
-                // produces. The closure both pushes to the sink AND
-                // returns false on barge-in so the backend aborts
-                // mid-synthesis rather than running to completion.
+
+                let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
+                    turn_id: req.turn_id,
+                    sentence: req.text.clone(),
+                    at: Instant::now(),
+                });
+
                 let barge_for_emit = synth_barge.clone();
                 let sink_for_emit = Arc::clone(&synth_sink);
+                let broadcast_for_emit = synth_broadcast.clone();
                 let turn_id = req.turn_id;
+                let mut chunks_emitted = 0usize;
                 let synth_result = tts.synthesize_stream(&req.text, &mut |frame| {
                     if barge_for_emit.generation() != turn_id {
                         return false;
@@ -189,10 +198,27 @@ where
                         log::warn!("tts frame rejected by sink: {e}");
                         return false;
                     }
+                    chunks_emitted += 1;
+                    let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
+                        turn_id,
+                        samples: frame.samples.len(),
+                        duration_ms: frame.duration().as_millis() as u32,
+                        at: Instant::now(),
+                    });
                     true
                 });
-                if let Err(e) = synth_result {
-                    log::warn!("tts synth failed: {e}");
+                match synth_result {
+                    Ok(()) if chunks_emitted > 0 => {
+                        let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
+                            turn_id,
+                            at: Instant::now(),
+                        });
+                    }
+                    Ok(()) => {
+                        // No chunks emitted — barge-in landed before
+                        // the first chunk. Nothing to "complete".
+                    }
+                    Err(e) => log::warn!("tts synth failed: {e}"),
                 }
             }
         });
@@ -541,6 +567,61 @@ mod tests {
         assert!(saw_speech_ended, "broadcast missed SpeechEnded");
         assert!(saw_final, "broadcast missed FinalTranscript");
         assert!(saw_metrics, "broadcast missed TurnMetrics");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tts_progress_events_fire_with_chunked_backend() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            ChunkedSineTts::new(16_000, 3, 20),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut started = 0;
+        let mut chunks = 0;
+        let mut completed = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::TtsSynthesisStarted { sentence, .. })) => {
+                    assert_eq!(sentence, "Hello.");
+                    started += 1;
+                }
+                Ok(Ok(EngineEvent::TtsChunkReady { samples, duration_ms, .. })) => {
+                    assert!(samples > 0);
+                    assert!(duration_ms > 0);
+                    chunks += 1;
+                }
+                Ok(Ok(EngineEvent::TtsSentenceCompleted { .. })) => {
+                    completed += 1;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(started, 1, "expected exactly one TtsSynthesisStarted");
+        assert_eq!(completed, 1, "expected exactly one TtsSentenceCompleted");
+        assert!(chunks >= 3, "expected ≥3 chunk events, got {}", chunks);
 
         engine.shutdown().expect("clean shutdown");
     }
