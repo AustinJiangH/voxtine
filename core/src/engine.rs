@@ -13,6 +13,7 @@ use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, BargeInController, CpalAudioSource,
     CpalPlaybackSink, Flushable, PlaybackConfig,
 };
+use crate::event::EngineEvent;
 use crate::inference::llm::LlmProvider;
 use crate::inference::stt::SttProvider;
 use crate::inference::tts::TtsProvider;
@@ -20,8 +21,16 @@ use crate::pipeline::{Pipeline, PipelineEvent, TurnMetrics};
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use std::time::Instant;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
+
+/// Capacity of the event broadcast channel. Subscribers that fall
+/// further behind than this drop intermediate events with `Lagged` —
+/// fine for high-rate signals (SpeechProbability) where only the
+/// latest value matters; consumers that need every event should keep
+/// up or use a dedicated mpsc bridge.
+const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 /// Observational hooks fired as the pipeline processes a conversation.
 pub trait AgentHandler: Send + 'static {
@@ -138,10 +147,16 @@ where
         );
 
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>(128);
+        let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
         let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx);
         let barge = pipeline.barge_in();
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
+
+        // Lifecycle: announce the engine is up. We send before the
+        // tasks start so a subscriber attached *after* run() returns
+        // still observes the right state via the subsequent events.
+        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now() });
 
         // --- TTS worker task -----------------------------------------
         // Synthesis runs on its own task so a slow backend (Piper can
@@ -183,34 +198,49 @@ where
         });
 
         // --- Event consumer task ------------------------------------
+        // Receives PipelineEvents from the pipeline, fans them out two
+        // ways: (a) broadcast to all subscribers as EngineEvent, and
+        // (b) dispatch to the in-process AgentHandler. The TTS sentence
+        // path additionally forwards a SynthRequest to the worker.
         let mut handler = handler;
+        let event_broadcast = broadcast_tx.clone();
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
             while let Some(ev) = rx.recv().await {
-                match ev {
+                // Mirror the LlmSentence text into a SynthRequest before
+                // we move `text` into broadcast/handler dispatch below.
+                if let PipelineEvent::LlmSentence { ref text, turn_id, .. } = ev {
+                    if synth_tx
+                        .send(SynthRequest { text: text.clone(), turn_id })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+
+                // Handler dispatch. Runs against the live PipelineEvent
+                // before it's converted, so handler hooks see the same
+                // shape they always did.
+                match &ev {
                     PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),
                     PipelineEvent::SpeechEnded { .. } => handler.on_speech_ended(),
                     PipelineEvent::PartialTranscript { text, .. } => {
-                        handler.on_partial_transcript(&text);
+                        handler.on_partial_transcript(text);
                     }
                     PipelineEvent::FinalTranscript { text, .. } => {
-                        handler.on_final_transcript(&text);
+                        handler.on_final_transcript(text);
                     }
-                    PipelineEvent::LlmToken { text, .. } => handler.on_token(&text),
-                    PipelineEvent::LlmSentence { text, turn_id, .. } => {
-                        handler.on_sentence(&text);
-                        if synth_tx
-                            .send(SynthRequest { text, turn_id })
-                            .await
-                            .is_err()
-                        {
-                            // Worker has exited — can't synthesise further.
-                            break;
-                        }
-                    }
+                    PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
+                    PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
                     PipelineEvent::LlmFinished { .. } => {}
-                    PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(&m),
+                    PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
                 }
+
+                // Broadcast — `send` errors only when there are zero
+                // subscribers, which is fine; events without listeners
+                // are silently dropped.
+                let _ = event_broadcast.send(EngineEvent::from(ev));
             }
         });
 
@@ -228,6 +258,7 @@ where
             event_task,
             tts_task,
             barge,
+            event_broadcast: broadcast_tx,
         })
     }
 }
@@ -247,6 +278,7 @@ pub struct RunningEngine {
     event_task: JoinHandle<()>,
     tts_task: JoinHandle<()>,
     barge: BargeInController,
+    event_broadcast: broadcast::Sender<EngineEvent>,
 }
 
 impl RunningEngine {
@@ -256,9 +288,22 @@ impl RunningEngine {
         self.barge.clone()
     }
 
+    /// Subscribe to the engine's event stream. Multiple subscribers
+    /// are supported (Tauri bridge, logger, metrics exporter, your own
+    /// handler). A subscriber that lags behind by more than
+    /// `EVENT_BROADCAST_CAPACITY` events will see `RecvError::Lagged`
+    /// — appropriate for high-rate signals like `SpeechProbability`
+    /// where only the latest value matters.
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.event_broadcast.subscribe()
+    }
+
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.pipeline_task.await;
+        let _ = self.event_broadcast.send(EngineEvent::EngineStopped {
+            at: Instant::now(),
+        });
         self.event_task.abort();
         self.tts_task.abort();
         pipeline_result.map_err(anyhow::Error::from)?
@@ -267,6 +312,9 @@ impl RunningEngine {
     /// Stop capture and abort background tasks. Returns immediately.
     pub fn shutdown(mut self) -> Result<()> {
         self.source.stop()?;
+        let _ = self.event_broadcast.send(EngineEvent::EngineStopped {
+            at: Instant::now(),
+        });
         self.pipeline_task.abort();
         self.event_task.abort();
         self.tts_task.abort();
@@ -441,6 +489,110 @@ mod tests {
             "expected ≥5 streamed chunks, got {}",
             frames.len()
         );
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_delivers_engine_events_to_external_consumer() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        // Subscribe BEFORE driving the pipeline so we observe the
+        // SpeechStarted/SpeechEnded etc. events.
+        let mut events = engine.subscribe();
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        // Collect events for a short window.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let mut saw_speech_started = false;
+        let mut saw_speech_ended = false;
+        let mut saw_final = false;
+        let mut saw_metrics = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::SpeechStarted { .. })) => saw_speech_started = true,
+                Ok(Ok(EngineEvent::SpeechEnded { .. })) => saw_speech_ended = true,
+                Ok(Ok(EngineEvent::FinalTranscript { .. })) => saw_final = true,
+                Ok(Ok(EngineEvent::TurnMetrics(_))) => saw_metrics = true,
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+
+        assert!(saw_speech_started, "broadcast missed SpeechStarted");
+        assert!(saw_speech_ended, "broadcast missed SpeechEnded");
+        assert!(saw_final, "broadcast missed FinalTranscript");
+        assert!(saw_metrics, "broadcast missed TurnMetrics");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn multiple_subscribers_each_receive_events_independently() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut a = engine.subscribe();
+        let mut b = engine.subscribe();
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        let mut a_count = 0usize;
+        let mut b_count = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::select! {
+                ev = a.recv() => match ev {
+                    Ok(_) => a_count += 1,
+                    Err(_) => {}
+                },
+                ev = b.recv() => match ev {
+                    Ok(_) => b_count += 1,
+                    Err(_) => {}
+                },
+                _ = tokio::time::sleep(remaining) => break,
+            }
+        }
+        // Both subscribers should have received the same number of
+        // events (they're independent broadcast clones).
+        assert!(a_count > 0, "subscriber A got nothing");
+        assert!(b_count > 0, "subscriber B got nothing");
+
         engine.shutdown().expect("clean shutdown");
     }
 
