@@ -1,6 +1,6 @@
 use crate::audio::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
-use crate::inference::llm::{LlmEvent, LlmProvider};
+use crate::inference::llm::{FinishReason, GenerationRequest, LlmEvent, LlmProvider, ToolCall};
 use crate::inference::stt::SttProvider;
 use crate::media::AudioFrame;
 use anyhow::Result;
@@ -35,6 +35,9 @@ pub struct TurnMetrics {
     /// a speculation that missed and fell through to a fresh LLM run
     /// (false), or no speculation was attempted (None).
     pub speculation_hit: Option<bool>,
+    /// Why the LLM stopped — EOS, max tokens, error. (Aborted turns
+    /// don't reach the metrics emit point.)
+    pub finish_reason: Option<FinishReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +52,13 @@ pub enum PipelineEvent {
     SpeechEnded { at: Instant },
     LlmToken { text: String, at: Instant, turn_id: u64 },
     LlmSentence { text: String, at: Instant, turn_id: u64 },
-    LlmFinished { at: Instant, turn_id: u64 },
+    /// LLM emitted a tool call request. Subscribers (typically the
+    /// agent handler) are expected to dispatch the tool and re-launch
+    /// generation with the result appended as `Message::tool(...)`.
+    /// The pipeline does NOT auto-dispatch — that's a future
+    /// AgentContext extension.
+    LlmToolCall { call: ToolCall, at: Instant, turn_id: u64 },
+    LlmFinished { at: Instant, turn_id: u64, reason: FinishReason },
     TurnMetrics(TurnMetrics),
 }
 
@@ -376,7 +385,11 @@ where
 
         let mut llm = self.llm.lock().await;
         let (llm_tx, llm_rx) = mpsc::channel::<LlmEvent>(32);
-        llm.generate_stream(text.clone(), llm_tx, abort_flag.clone())?;
+        llm.generate_stream(
+            GenerationRequest::from_user(text.clone()),
+            llm_tx,
+            abort_flag.clone(),
+        )?;
         drop(llm);
 
         let controller = self.barge_in.clone();
@@ -426,7 +439,7 @@ fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     let controller = barge;
 
     let (llm_tx, mut llm_rx) = mpsc::channel(32);
-    llm.generate_stream(text, llm_tx, abort_signal)?;
+    llm.generate_stream(GenerationRequest::from_user(text), llm_tx, abort_signal)?;
 
     tokio::spawn(async move {
         let mut first_token_at: Option<Instant> = None;
@@ -456,10 +469,19 @@ fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                         turn_id,
                     }
                 }
-                LlmEvent::Finished => {
+                LlmEvent::ToolCall(call) => PipelineEvent::LlmToolCall {
+                    call,
+                    at: Instant::now(),
+                    turn_id,
+                },
+                LlmEvent::Finished { reason } => {
                     let now = Instant::now();
                     if event_tx
-                        .send(PipelineEvent::LlmFinished { at: now, turn_id })
+                        .send(PipelineEvent::LlmFinished {
+                            at: now,
+                            turn_id,
+                            reason: reason.clone(),
+                        })
                         .await
                         .is_err()
                     {
@@ -476,6 +498,7 @@ fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                             .map(|t| t.saturating_duration_since(speech_ended_at)),
                         llm_total: now.saturating_duration_since(speech_ended_at),
                         speculation_hit,
+                        finish_reason: Some(reason),
                     };
                     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
                     return;
@@ -626,7 +649,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                             return;
                         }
                         match event {
-                            LlmEvent::Finished => {
+                            LlmEvent::Finished { reason } => {
                                 emit_finished(
                                     &event_tx,
                                     turn_id,
@@ -635,6 +658,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                     &stt_final_latency_slot,
                                     &first_token_at,
                                     &first_sentence_at,
+                                    reason,
                                 )
                                 .await;
                                 return;
@@ -675,10 +699,10 @@ async fn commit_and_drain(
         let mut buf = buffered.lock().unwrap();
         std::mem::take(&mut *buf)
     };
-    let mut saw_finished = false;
+    let mut finish_reason: Option<FinishReason> = None;
     for ev in drained {
-        if matches!(ev, LlmEvent::Finished) {
-            saw_finished = true;
+        if let LlmEvent::Finished { reason } = ev {
+            finish_reason = Some(reason);
             continue;
         }
         if let Some(pe) = to_pipe_event(ev, turn_id) {
@@ -687,7 +711,7 @@ async fn commit_and_drain(
             }
         }
     }
-    if saw_finished {
+    if let Some(reason) = finish_reason {
         emit_finished(
             event_tx,
             turn_id,
@@ -696,6 +720,7 @@ async fn commit_and_drain(
             stt_final_latency_slot,
             first_token_at,
             first_sentence_at,
+            reason,
         )
         .await;
     }
@@ -709,6 +734,7 @@ async fn emit_finished(
     stt_final_latency_slot: &Arc<StdMutex<Duration>>,
     first_token_at: &Arc<StdMutex<Option<Instant>>>,
     first_sentence_at: &Arc<StdMutex<Option<Instant>>>,
+    reason: FinishReason,
 ) {
     let now = Instant::now();
     let speech_ended_at = speech_ended_slot.lock().unwrap().unwrap_or(now);
@@ -722,7 +748,11 @@ async fn emit_finished(
         .unwrap()
         .map(|t| t.saturating_duration_since(speech_ended_at));
     let _ = event_tx
-        .send(PipelineEvent::LlmFinished { at: now, turn_id })
+        .send(PipelineEvent::LlmFinished {
+            at: now,
+            turn_id,
+            reason: reason.clone(),
+        })
         .await;
     let metrics = TurnMetrics {
         turn_id,
@@ -733,6 +763,7 @@ async fn emit_finished(
         llm_first_sentence: first_sent,
         llm_total: now.saturating_duration_since(speech_ended_at),
         speculation_hit: Some(true),
+        finish_reason: Some(reason),
     };
     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }
@@ -749,7 +780,12 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
             at: s.emitted_at,
             turn_id,
         }),
-        LlmEvent::Finished => None,
+        LlmEvent::ToolCall(call) => Some(PipelineEvent::LlmToolCall {
+            call,
+            at: Instant::now(),
+            turn_id,
+        }),
+        LlmEvent::Finished { .. } => None,
     }
 }
 
@@ -799,17 +835,34 @@ mod tests {
         }
     }
 
+    fn mock_capabilities(name: &str) -> crate::inference::llm::Capabilities {
+        crate::inference::llm::Capabilities {
+            backend: "mock-test",
+            model_name: name.to_string(),
+            context_length: 0,
+            device: "test".into(),
+            supports_tools: false,
+        }
+    }
+
     struct MockLlm;
     impl LlmProvider for MockLlm {
+        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+            mock_capabilities("MockLlm")
+        }
         fn generate_stream(
             &mut self,
-            _prompt: String,
+            _request: GenerationRequest,
             tx: mpsc::Sender<LlmEvent>,
             _abort: Arc<AtomicBool>,
         ) -> Result<()> {
             tokio::spawn(async move {
                 tx.send(LlmEvent::Token(TokenFrame::now("Hi"))).await.ok();
-                tx.send(LlmEvent::Finished).await.ok();
+                tx.send(LlmEvent::Finished {
+                        reason: FinishReason::EndOfStream,
+                    })
+                    .await
+                    .ok();
             });
             Ok(())
         }
@@ -912,9 +965,12 @@ mod tests {
     async fn barge_in_drops_stale_llm_events_and_suppresses_metrics() {
         struct SlowLlm;
         impl LlmProvider for SlowLlm {
+            fn capabilities(&self) -> crate::inference::llm::Capabilities {
+                mock_capabilities("SlowLlm")
+            }
             fn generate_stream(
                 &mut self,
-                _prompt: String,
+                _request: GenerationRequest,
                 tx: mpsc::Sender<LlmEvent>,
                 abort: Arc<AtomicBool>,
             ) -> Result<()> {
@@ -928,7 +984,11 @@ mod tests {
                             return;
                         }
                     }
-                    tx.send(LlmEvent::Finished).await.ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: FinishReason::EndOfStream,
+                    })
+                    .await
+                    .ok();
                 });
                 Ok(())
             }

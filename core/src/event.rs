@@ -11,6 +11,7 @@
 //! `window.emit("voixtin", payload)`); a metrics exporter another;
 //! and so on.
 
+use crate::inference::llm::{FinishReason, ToolCall};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use std::time::Instant;
 
@@ -37,7 +38,22 @@ pub enum EngineEvent {
     // ---- LLM ------------------------------------------------------
     LlmToken { text: String, at: Instant, turn_id: u64 },
     LlmSentence { text: String, at: Instant, turn_id: u64 },
-    LlmFinished { at: Instant, turn_id: u64 },
+    /// LLM is requesting a tool invocation. Subscribers (typically a
+    /// dispatcher in the agent layer) are expected to execute the tool
+    /// and re-launch generation with the result appended as
+    /// `Message::tool(...)`. Engine-side dispatch is not yet wired —
+    /// see the [LLM Backend Protocol] design doc for the planned
+    /// AgentContext extension that closes the loop.
+    LlmToolCall {
+        call: ToolCall,
+        at: Instant,
+        turn_id: u64,
+    },
+    LlmFinished {
+        at: Instant,
+        turn_id: u64,
+        reason: FinishReason,
+    },
     TurnMetrics(TurnMetrics),
 
     // ---- TTS / Playback ------------------------------------------
@@ -85,8 +101,11 @@ impl From<PipelineEvent> for EngineEvent {
             PipelineEvent::LlmSentence { text, at, turn_id } => {
                 EngineEvent::LlmSentence { text, at, turn_id }
             }
-            PipelineEvent::LlmFinished { at, turn_id } => {
-                EngineEvent::LlmFinished { at, turn_id }
+            PipelineEvent::LlmToolCall { call, at, turn_id } => {
+                EngineEvent::LlmToolCall { call, at, turn_id }
+            }
+            PipelineEvent::LlmFinished { at, turn_id, reason } => {
+                EngineEvent::LlmFinished { at, turn_id, reason }
             }
             PipelineEvent::TurnMetrics(m) => EngineEvent::TurnMetrics(m),
         }
