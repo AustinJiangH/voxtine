@@ -163,6 +163,81 @@ pub trait VadProvider {
     fn process(&mut self, samples: &[f32]) -> Result<VadState>;
 }
 
+/// Dependency-free RMS-threshold VAD. Useful for smoke tests and demos
+/// where loading Silero ONNX isn't desired. Reuses the same hysteresis
+/// logic as `VadEngine` so transition behaviour is consistent.
+pub struct EnergyVad {
+    threshold_rms: f32,
+    sample_rate: u32,
+    state: VadState,
+    consecutive_speech_frames: u32,
+    silence_ms_accum: u32,
+    min_speech_frames: u32,
+    min_silence_duration_ms: u32,
+}
+
+impl EnergyVad {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            threshold_rms: 0.015,
+            sample_rate,
+            state: VadState::Silence,
+            consecutive_speech_frames: 0,
+            silence_ms_accum: 0,
+            min_speech_frames: 2,
+            min_silence_duration_ms: 400,
+        }
+    }
+
+    pub fn with_threshold(mut self, threshold_rms: f32) -> Self {
+        self.threshold_rms = threshold_rms;
+        self
+    }
+
+    pub fn with_hysteresis(mut self, min_speech_frames: u32, min_silence_duration_ms: u32) -> Self {
+        self.min_speech_frames = min_speech_frames;
+        self.min_silence_duration_ms = min_silence_duration_ms;
+        self
+    }
+}
+
+impl VadProvider for EnergyVad {
+    fn process(&mut self, samples: &[f32]) -> Result<VadState> {
+        if samples.is_empty() {
+            return Ok(self.state);
+        }
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        let is_voice = rms >= self.threshold_rms;
+        let frame_ms = (samples.len() as u32 * 1000) / self.sample_rate.max(1);
+
+        match self.state {
+            VadState::Silence => {
+                if is_voice {
+                    self.consecutive_speech_frames += 1;
+                    if self.consecutive_speech_frames >= self.min_speech_frames {
+                        self.state = VadState::Speech;
+                        self.silence_ms_accum = 0;
+                    }
+                } else {
+                    self.consecutive_speech_frames = 0;
+                }
+            }
+            VadState::Speech => {
+                if !is_voice {
+                    self.silence_ms_accum = self.silence_ms_accum.saturating_add(frame_ms);
+                    if self.silence_ms_accum >= self.min_silence_duration_ms {
+                        self.state = VadState::Silence;
+                        self.consecutive_speech_frames = 0;
+                    }
+                } else {
+                    self.silence_ms_accum = 0;
+                }
+            }
+        }
+        Ok(self.state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +256,43 @@ mod tests {
     fn test_mock_vad() {
         let mut vad = MockVad { is_speech: true };
         assert_eq!(vad.process(&[0.0; 512]).unwrap(), VadState::Speech);
+    }
+
+    fn loud_frame(amp: f32) -> Vec<f32> {
+        let step = std::f32::consts::TAU * 440.0 / 16_000.0;
+        (0..512).map(|i| (i as f32 * step).sin() * amp).collect()
+    }
+
+    #[test]
+    fn energy_vad_silent_stays_silent() {
+        let mut vad = EnergyVad::new(16_000);
+        assert_eq!(vad.process(&vec![0.0; 512]).unwrap(), VadState::Silence);
+        assert_eq!(vad.process(&vec![0.0; 512]).unwrap(), VadState::Silence);
+    }
+
+    #[test]
+    fn energy_vad_triggers_on_loud_frames() {
+        let mut vad = EnergyVad::new(16_000).with_threshold(0.01);
+        let loud = loud_frame(0.3);
+        // First consecutive loud frame — still pending.
+        assert_eq!(vad.process(&loud).unwrap(), VadState::Silence);
+        // Second consecutive loud frame — crosses min_speech_frames.
+        assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
+    }
+
+    #[test]
+    fn energy_vad_ends_after_sustained_silence() {
+        let mut vad = EnergyVad::new(16_000)
+            .with_threshold(0.01)
+            .with_hysteresis(1, 100);
+        let loud = loud_frame(0.3);
+        assert_eq!(vad.process(&loud).unwrap(), VadState::Speech);
+        // 512 samples at 16k ≈ 32 ms per frame. Need ~4 silent frames to cross 100 ms.
+        let quiet = vec![0.0; 512];
+        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap(), VadState::Speech);
+        assert_eq!(vad.process(&quiet).unwrap(), VadState::Silence);
     }
 
     /// State-machine logic isolated from ONNX. Verifies hysteresis behaviour.

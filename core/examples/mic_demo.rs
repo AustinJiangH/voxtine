@@ -1,0 +1,127 @@
+//! End-to-end mic demo.
+//!
+//! Wires the default microphone through the full pipeline (energy VAD →
+//! stub STT → mock LLM → sine-tone TTS) and plays the synthesised audio
+//! through the default output device. The playback sink is registered on
+//! the barge-in controller, so if you start speaking while the tone is
+//! playing the queued audio is flushed immediately.
+//!
+//! Run with:
+//!   cargo run --example mic_demo -p voixtin-core
+//!
+//! Tip: wear headphones. The mic will otherwise pick up the sine tone
+//! from your speakers and retrigger the VAD in a tight loop.
+
+use anyhow::Result;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use voixtin_core::audio::{
+    create_audio_source, AudioDriverConfig, AudioSource, BargeInController, CpalPlaybackSink,
+    EnergyVad, Flushable, PlaybackConfig, PlaybackHandle,
+};
+use voixtin_core::inference::llm::{LlmConfig, MistralEngine};
+use voixtin_core::inference::stt::{SttProvider, Transcript};
+use voixtin_core::inference::tts::{SineToneTts, TtsProvider};
+use voixtin_core::pipeline::{Pipeline, PipelineEvent};
+
+/// Stub STT that returns a canned transcript on every finalisation — lets
+/// the demo run without a Whisper model.
+struct CannedStt {
+    text: String,
+}
+
+impl SttProvider for CannedStt {
+    fn push_audio(&mut self, _: &[f32]) {}
+    fn clear_buffer(&mut self) {}
+    fn set_start_offset(&mut self) {}
+    fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
+        Ok(Transcript {
+            text: self.text.clone(),
+            is_final,
+            start_timestamp: 0,
+            end_timestamp: 0,
+        })
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let sample_rate = 16_000u32;
+
+    let (mut source, audio_rx) = create_audio_source(AudioDriverConfig {
+        sample_rate,
+        channels: 1,
+        buffer_size: 512,
+    })?;
+
+    let playback = CpalPlaybackSink::new(PlaybackConfig {
+        sample_rate,
+        channels: 1,
+    })?;
+    let playback_handle: PlaybackHandle = playback.handle();
+
+    let vad = EnergyVad::new(sample_rate).with_threshold(0.02);
+    let stt = CannedStt {
+        text: "hello voixtin".into(),
+    };
+    let llm = MistralEngine::new(LlmConfig {
+        model_path: String::new(),
+        n_ctx: 0,
+        use_gpu: false,
+    })?;
+
+    let (event_tx, mut event_rx) = mpsc::channel::<PipelineEvent>(128);
+    let pipeline = Pipeline::new(vad, stt, llm, event_tx);
+    let barge: BargeInController = pipeline.barge_in();
+    barge.register_flushable(Arc::new(playback_handle.clone()) as Arc<dyn Flushable>);
+
+    // Event consumer: log pipeline activity and hand every sentence to TTS.
+    let tts_sink = playback_handle.clone();
+    tokio::spawn(async move {
+        let mut tts = SineToneTts::new(sample_rate);
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                PipelineEvent::SpeechStarted => eprintln!("[pipeline] speech started"),
+                PipelineEvent::SpeechEnded => eprintln!("[pipeline] speech ended"),
+                PipelineEvent::PartialTranscript(t) => eprintln!("[pipeline] partial: {t}"),
+                PipelineEvent::FinalTranscript(t) => eprintln!("[pipeline] final:   {t}"),
+                PipelineEvent::LlmToken(t) => {
+                    eprint!("{t}");
+                }
+                PipelineEvent::LlmSentence(s) => {
+                    eprintln!("\n[pipeline] sentence: {s}");
+                    match tts.synthesize(&s) {
+                        Ok(audio) => tts_sink.push(&audio),
+                        Err(e) => eprintln!("[tts] synth error: {e}"),
+                    }
+                }
+                PipelineEvent::LlmFinished => eprintln!("\n[pipeline] llm finished"),
+            }
+        }
+    });
+
+    source.start_capture()?;
+    eprintln!("Voixtin demo running. Speak to trigger a response. Ctrl-C to exit.");
+    eprintln!("(Using EnergyVad + CannedStt + MistralEngine mock + SineToneTts.)");
+
+    // Keep the playback sink + audio source alive on this thread. Both
+    // own cpal::Stream objects that are !Send on Windows.
+    let _keep_playback = playback;
+    let _keep_source = source;
+
+    // Heartbeat so the demo doesn't silently appear hung. The pipeline
+    // run_loop below is what actually drives the event stream.
+    let heartbeat = tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            eprintln!("[demo] still listening…");
+        }
+    });
+
+    let result = pipeline.run_loop(audio_rx).await;
+    heartbeat.abort();
+    result
+}
