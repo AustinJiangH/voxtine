@@ -73,16 +73,6 @@ impl<L: LlmProvider + Send + 'static> LlmBrain<L> {
         self
     }
 
-    fn trim_history(&self) {
-        if let Some(limit) = self.history_limit {
-            let mut history = self.history.lock().unwrap();
-            if history.len() > limit {
-                let drop = history.len() - limit;
-                history.drain(0..drop);
-            }
-        }
-    }
-
     pub fn history_len(&self) -> usize {
         self.history.lock().unwrap().len()
     }
@@ -95,15 +85,24 @@ impl<L: LlmProvider + Send + 'static> Brain for LlmBrain<L> {
         tx: mpsc::Sender<String>,
         abort: Arc<AtomicBool>,
     ) -> Result<()> {
-        // Append the user message to history before we build the
-        // request, so the LLM sees it in context.
-        {
-            let mut history = self.history.lock().unwrap();
-            history.push(Message::user(user_text.clone()));
-        }
-        self.trim_history();
-
-        let messages = self.history.lock().unwrap().clone();
+        // Build the prompt's message list WITHOUT committing the user
+        // message to history yet — if the LLM launch fails we don't
+        // want to poison history with an orphan user turn. The
+        // message is recorded in the spawned task below, after
+        // generate_stream returns Ok.
+        let user_message = Message::user(user_text);
+        let messages = {
+            let history = self.history.lock().unwrap();
+            let mut msgs = history.clone();
+            msgs.push(user_message.clone());
+            if let Some(limit) = self.history_limit {
+                if msgs.len() > limit {
+                    let drop = msgs.len() - limit;
+                    msgs.drain(0..drop);
+                }
+            }
+            msgs
+        };
         let request = GenerationRequest {
             messages,
             system_prompt: self.system_prompt.clone(),
@@ -123,6 +122,18 @@ impl<L: LlmProvider + Send + 'static> Brain for LlmBrain<L> {
                 if let Err(e) = guard.generate_stream(request, llm_tx, abort.clone()) {
                     log::warn!("LlmBrain: generate_stream failed: {e}");
                     return;
+                }
+            }
+            // Launch succeeded — now it's safe to commit the user
+            // message to history.
+            {
+                let mut history = history_for_task.lock().unwrap();
+                history.push(user_message);
+                if let Some(limit) = history_limit {
+                    if history.len() > limit {
+                        let drop = history.len() - limit;
+                        history.drain(0..drop);
+                    }
                 }
             }
             let mut assistant_text = String::new();
@@ -303,5 +314,54 @@ mod tests {
             device: String::new(),
             supports_tools: false,
         };
+    }
+
+    /// LlmProvider whose `generate_stream` always returns `Err`.
+    /// Simulates a backend that refuses to launch (OOM, model not
+    /// loaded, bad request) so we can verify LlmBrain doesn't poison
+    /// conversation history with an orphan user message.
+    struct FailingLlm;
+    impl LlmProvider for FailingLlm {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                backend: "failing-test",
+                model_name: "FailingLlm".into(),
+                context_length: 0,
+                device: "test".into(),
+                supports_tools: false,
+            }
+        }
+        fn generate_stream(
+            &mut self,
+            _request: GenerationRequest,
+            _tx: mpsc::Sender<LlmEvent>,
+            _abort: Arc<AtomicBool>,
+        ) -> Result<()> {
+            anyhow::bail!("backend refused launch")
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_brain_does_not_commit_user_message_on_launch_failure() {
+        let mut brain = LlmBrain::new(FailingLlm);
+        assert_eq!(brain.history_len(), 0);
+
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let abort = Arc::new(AtomicBool::new(false));
+        brain.respond("first utterance".into(), tx, abort).unwrap();
+
+        // No chunks should arrive.
+        assert!(rx.recv().await.is_none());
+
+        // Give the spawned task a moment to run and log its failure.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // History must still be empty — otherwise the next turn would
+        // re-prompt with a stale orphan user message.
+        assert_eq!(
+            brain.history_len(),
+            0,
+            "history should not carry an orphan user message when launch fails"
+        );
     }
 }
