@@ -236,45 +236,73 @@ fn decoder_uses_kv_cache(session: &Session) -> bool {
 struct WhisperTokens {
     sot: u32,
     eot: u32,
-    /// `<|transcribe|>` (vs `<|translate|>`).
-    transcribe: u32,
     /// `<|notimestamps|>`.
     no_timestamps: u32,
-    /// `<|<lang>|>` — resolved from `config.language`. `None` for
-    /// English-only models which already bake the language into SOT.
+    /// Multilingual models only: `<|<lang>|>` + `<|transcribe|>`. For
+    /// English-only models (`.en`) these are `None` and the decoder
+    /// prefix shrinks to `[sot, no_timestamps]` — matching what the
+    /// `.en` Whisper exports were trained against. Including
+    /// `<|transcribe|>` in the prefix on a `.en` model causes the
+    /// decoder to emit `<|endoftext|>` immediately and return an
+    /// empty transcript (the bug that kept the talking_demo silent).
     language: Option<u32>,
+    transcribe: Option<u32>,
 }
 
 impl WhisperTokens {
     fn from_tokenizer(tok: &Tokenizer, language: &str) -> Result<Self> {
-        let lookup = |t: &str| -> Result<u32> {
-            tok.token_to_id(t)
-                .ok_or_else(|| anyhow::anyhow!("tokenizer missing special token {t}"))
+        let sot = tok
+            .token_to_id("<|startoftranscript|>")
+            .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|startoftranscript|>"))?;
+        let eot = tok
+            .token_to_id("<|endoftext|>")
+            .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|endoftext|>"))?;
+        let no_timestamps = tok
+            .token_to_id("<|notimestamps|>")
+            .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|notimestamps|>"))?;
+
+        // Detect multilingual vs `.en`: multilingual exports include
+        // language + task tokens in the vocab. We probe `<|en|>` as the
+        // canonical multilingual marker (every multilingual export has
+        // it; no `.en` export does). When absent, this is a `.en` model
+        // and BOTH the language token and `<|transcribe|>` must be
+        // omitted from the decoder prefix.
+        let is_multilingual = tok.token_to_id("<|en|>").is_some();
+        let (language, transcribe) = if is_multilingual {
+            let lang = tok
+                .token_to_id(&format!("<|{language}|>"))
+                .ok_or_else(|| anyhow::anyhow!(
+                    "multilingual Whisper tokenizer missing <|{language}|>"
+                ))?;
+            let task = tok
+                .token_to_id("<|transcribe|>")
+                .ok_or_else(|| anyhow::anyhow!(
+                    "multilingual Whisper tokenizer missing <|transcribe|>"
+                ))?;
+            (Some(lang), Some(task))
+        } else {
+            (None, None)
         };
-        let sot = lookup("<|startoftranscript|>")?;
-        let eot = lookup("<|endoftext|>")?;
-        let transcribe = lookup("<|transcribe|>")?;
-        let no_timestamps = lookup("<|notimestamps|>")?;
-        // English-only Whisper models (".en") don't have language tokens.
-        // Multilingual models do; we require `<|en|>` etc. to exist.
-        let language_token = format!("<|{language}|>");
-        let language = tok.token_to_id(&language_token);
+
         Ok(Self {
             sot,
             eot,
-            transcribe,
             no_timestamps,
             language,
+            transcribe,
         })
     }
 
     fn prompt_ids(&self) -> Vec<u32> {
-        // <|startoftranscript|> [<|lang|>] <|transcribe|> <|notimestamps|>
+        // Multilingual: <|sot|><|lang|><|transcribe|><|notimestamps|>
+        // English-only: <|sot|><|notimestamps|>
         let mut p = vec![self.sot];
         if let Some(l) = self.language {
             p.push(l);
         }
-        p.push(self.transcribe);
+        if let Some(t) = self.transcribe {
+            p.push(t);
+        }
         p.push(self.no_timestamps);
         p
     }
