@@ -26,7 +26,8 @@
 //! 1. `push_audio` buffers incoming f32 samples into a 30-second ring.
 //! 2. `transcribe` slices `start_idx..len`, runs an 80-mel
 //!    log-spectrogram (25 ms Hann window, 10 ms hop, 400-point FFT,
-//!    HTK-style mel filterbank, log + normalize exactly as OpenAI's
+//!    Slaney-scale mel filterbank with Slaney area-norm, reflective
+//!    centring before STFT, log + normalize exactly as OpenAI's
 //!    reference) padded/truncated to 3000 frames, and feeds it as
 //!    `input_features: (1, 80, 3000)` to the encoder session.
 //! 3. The encoder's `last_hidden_state` is passed into the decoder with
@@ -171,6 +172,38 @@ fn hann_window() -> Vec<f32> {
 /// Compute the Whisper log-mel spectrogram for `audio`. Pads or
 /// truncates to exactly 30 s (`N_SAMPLES` samples) before STFT. Output
 /// shape is `(N_MELS, N_FRAMES)` in row-major f32.
+///
+/// **Centering**: OpenAI's reference (`whisper/audio.py`) calls
+/// `torch.stft(..., center=True)` (the default), which reflect-pads
+/// the audio by `n_fft / 2` samples on each side before windowing.
+/// HuggingFace `WhisperFeatureExtractor` does the same via
+/// `audio_utils.spectrogram(..., center=True, pad_mode="reflect")`.
+/// With centering, frame `t` is centred on sample `t * hop_length`.
+/// Without it, the first frame integrates samples `[0, n_fft)` only,
+/// the mel features are time-shifted by ~12.5 ms relative to what the
+/// model was trained on, and Whisper-tiny in particular regresses
+/// hard — the encoder-then-decoder returns `<|endoftext|>` immediately
+/// and the transcript comes back empty (the bug the talking_demo was
+/// hitting). Refs:
+///   * <https://github.com/openai/whisper/blob/main/whisper/audio.py>
+///     (`stft = torch.stft(audio, N_FFT, HOP_LENGTH, window=window, return_complex=True)`)
+///   * `huggingface/transformers/src/transformers/audio_utils.py`
+///     (`spectrogram(..., center: bool = True, pad_mode: str = "reflect")`)
+///   * `ggml-org/whisper.cpp` PR #1148 — adding reflective padding to
+///     match OpenAI was a "significant accuracy improvement", esp. on
+///     tiny / base.
+///
+/// Implementation: we build a working buffer of length
+/// `N_SAMPLES + N_FFT` whose middle `N_SAMPLES` is the (zero-padded)
+/// audio and whose first/last `N_FFT/2` samples are reflections of the
+/// audio. Frame `t` reads from offset `t * HOP_LENGTH`, so frame 0 is
+/// effectively centred on audio sample 0.
+///
+/// **Drop-last-frame**: with centering, the STFT produces
+/// `1 + N_SAMPLES / HOP_LENGTH = 3001` frames. OpenAI then does
+/// `stft[..., :-1]` to drop the trailing frame, leaving exactly
+/// `N_FRAMES = 3000`. We simply iterate `0..N_FRAMES`, which is
+/// equivalent.
 fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec<f32> {
     // Pad / truncate to N_SAMPLES.
     let mut padded = Vec::with_capacity(N_SAMPLES);
@@ -180,6 +213,26 @@ fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec
         padded.extend_from_slice(audio);
         padded.resize(N_SAMPLES, 0.0);
     }
+
+    // Reflective padding to mimic torch.stft(center=True). We need
+    // N_FFT/2 samples of reflection on each side. NumPy/Torch
+    // reflection excludes the endpoint sample (i.e. for input
+    // [a, b, c, d] the left reflection of length 2 is [c, b], not
+    // [b, a]). We build a contiguous buffer with the same layout.
+    let half = N_FFT / 2;
+    debug_assert!(padded.len() >= half + 1);
+    let mut centered = Vec::with_capacity(N_SAMPLES + N_FFT);
+    // Left reflection: padded[1..=half] reversed.
+    for i in 1..=half {
+        centered.push(padded[i]);
+    }
+    centered.extend_from_slice(&padded);
+    // Right reflection: padded[len-2 .. len-2-half-1] going backwards.
+    let len = padded.len();
+    for i in 1..=half {
+        centered.push(padded[len - 1 - i]);
+    }
+    debug_assert_eq!(centered.len(), N_SAMPLES + N_FFT);
 
     let n_bins = N_FFT / 2 + 1;
     let mut mel_spec = vec![0.0f32; N_MELS * N_FRAMES];
@@ -192,19 +245,19 @@ fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec
 
     for t in 0..N_FRAMES {
         let start = t * HOP_LENGTH;
-        // Frame is always in-bounds: N_SAMPLES + padding is explicitly
-        // sized to allow N_FRAMES hops (OpenAI centres via reflection
-        // before padding; we approximate by zero-padding past the end
-        // of `padded`, which only affects the last ~1–2 frames and
-        // doesn't change the log-mel's downstream ASR behaviour).
+        // With the reflective pre-pad in `centered`, frame `t` reads
+        // `centered[start..start + N_FFT]`, which corresponds to
+        // `padded[start - half .. start - half + N_FFT]` in the
+        // original (uncentred) coordinate system — i.e. the frame is
+        // centred on `padded[start]`, matching torch.stft(center=True).
         for (i, slot) in frame.iter_mut().enumerate().take(N_FFT) {
-            let idx = start + i;
-            let x = if idx < padded.len() { padded[idx] } else { 0.0 };
+            let x = centered[start + i];
             *slot = Complex32::new(x * window[i], 0.0);
         }
         fft.process_with_scratch(&mut frame, &mut scratch);
 
-        // Magnitude^2 of the first n_bins spectral points.
+        // Magnitude^2 of the first n_bins spectral points (power).
+        // Matches OpenAI: `magnitudes = stft[..., :-1].abs() ** 2`.
         for k in 0..n_bins {
             let c = frame[k];
             power[k] = c.re * c.re + c.im * c.im;
@@ -360,9 +413,9 @@ pub struct WhisperOnnxEngine {
     encoder: Session,
     decoder: Session,
     tokenizer: Tokenizer,
-    /// Cached HTK mel filterbank (`N_MELS * (N_FFT/2+1)`). Built once
-    /// at load time; sharing across transcribes is fine because it's
-    /// pure input-independent state.
+    /// Cached Slaney mel filterbank (`N_MELS * (N_FFT/2+1)`). Built
+    /// once at load time; sharing across transcribes is fine because
+    /// it's pure input-independent state.
     mel_filters: Arc<Vec<f32>>,
     /// Cached Hann window.
     window: Arc<Vec<f32>>,
@@ -837,6 +890,121 @@ mod tests {
         assert_eq!(parse_language_hint("lang=en some text"), Some("en"));
         assert_eq!(parse_language_hint(""), None);
         assert_eq!(parse_language_hint("just a prompt"), None);
+    }
+
+    /// Minimal RIFF/WAVE reader for 16-bit PCM mono. Walks the chunk
+    /// list (skipping `LIST`/`INFO` etc.) until it finds `data`, then
+    /// decodes int16 little-endian samples to f32 in [-1, 1]. Returns
+    /// `(samples, sample_rate)`. Test-only — production audio comes
+    /// from cpal in f32 and never touches this path.
+    fn read_wav_pcm16_mono(path: &Path) -> (Vec<f32>, u32) {
+        let bytes = std::fs::read(path).expect("read wav");
+        assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE");
+        let mut sr: u32 = 0;
+        let mut bits: u16 = 0;
+        let mut channels: u16 = 0;
+        let mut i = 12usize;
+        let mut data_start = None;
+        let mut data_len = 0usize;
+        while i + 8 <= bytes.len() {
+            let id = &bytes[i..i + 4];
+            let sz = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]])
+                as usize;
+            i += 8;
+            match id {
+                b"fmt " => {
+                    channels = u16::from_le_bytes([bytes[i + 2], bytes[i + 3]]);
+                    sr = u32::from_le_bytes([
+                        bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+                    ]);
+                    bits = u16::from_le_bytes([bytes[i + 14], bytes[i + 15]]);
+                }
+                b"data" => {
+                    data_start = Some(i);
+                    data_len = sz;
+                    break;
+                }
+                _ => {}
+            }
+            // Chunks are word-aligned (pad to even).
+            i += sz + (sz & 1);
+        }
+        let start = data_start.expect("no data chunk");
+        assert_eq!(channels, 1, "only mono WAV supported");
+        assert_eq!(bits, 16, "only 16-bit PCM supported");
+        let samples: Vec<f32> = bytes[start..start + data_len]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        (samples, sr)
+    }
+
+    /// End-to-end test: run a real 16-kHz mono speech clip (jfk.wav,
+    /// "And so my fellow Americans, ask not what your country...")
+    /// through the full Whisper pipeline and assert we get a non-empty
+    /// transcript that contains canonical jfk vocabulary. Skipped if
+    /// either the bundled model dir or the fixture is missing — both
+    /// `models/whisper-tiny.en/` and `core/tests/fixtures/jfk.wav` ship
+    /// in the repo, so this runs by default in any CI checkout that
+    /// includes them.
+    ///
+    /// Regression guard for "Whisper returns empty string on every
+    /// transcribe call". Fails pre-fix (mel front-end skipped
+    /// reflective centring → encoder sees time-shifted features →
+    /// decoder emits `<|endoftext|>` immediately → `chars=0`) and
+    /// passes post-fix.
+    #[test]
+    fn whisper_jfk_clip_produces_nonempty_transcript() {
+        // Walk up from CARGO_MANIFEST_DIR (= core/) to find the model
+        // and fixture. Skip cleanly if either is absent so this test
+        // doesn't break developer setups without the ~100MB models.
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = manifest
+            .parent()
+            .unwrap()
+            .join("models")
+            .join("whisper-tiny.en");
+        let clip = manifest.join("tests").join("fixtures").join("jfk.wav");
+        if !model_dir.join("encoder_model.onnx").exists() {
+            eprintln!("skipping jfk e2e: {model_dir:?}/encoder_model.onnx not found");
+            return;
+        }
+        if !clip.exists() {
+            eprintln!("skipping jfk e2e: {clip:?} not found");
+            return;
+        }
+
+        let (samples, sr) = read_wav_pcm16_mono(&clip);
+        assert_eq!(sr, 16_000, "fixture must be 16 kHz mono PCM16");
+        assert!(samples.len() > 16_000, "jfk clip should be >1s of audio");
+
+        let cfg = SttConfig {
+            model_path: model_dir.to_string_lossy().into_owned(),
+            sample_rate: 16_000,
+            use_gpu: false,
+            initial_prompt: None,
+        };
+        let mut engine =
+            WhisperOnnxEngine::new(cfg).expect("engine constructs from bundled model");
+        engine.push_audio(&AudioFrame::new_mono(samples, 16_000));
+        let t = engine.transcribe(true).expect("transcribe ok");
+        eprintln!("jfk transcript: {:?}", t.text);
+        assert!(
+            !t.text.is_empty(),
+            "expected a non-empty transcript for jfk.wav, got empty (preprocessing regression?)"
+        );
+        // Soft sanity: the model should produce at least one of these
+        // canonical jfk words. Cheaper than a full WER and lets minor
+        // tokenisation variations through without flaking.
+        let lowered = t.text.to_lowercase();
+        let hit = ["country", "ask", "fellow", "americans"]
+            .iter()
+            .any(|w| lowered.contains(w));
+        assert!(
+            hit,
+            "transcript {:?} doesn't contain any expected jfk vocabulary",
+            t.text
+        );
     }
 
     /// Env-gated inference smoke: if `VOIXTIN_WHISPER_MODEL` points at a
