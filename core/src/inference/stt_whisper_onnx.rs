@@ -619,10 +619,23 @@ impl SttProvider for WhisperOnnxEngine {
         // Take a snapshot of the utterance slice — we don't want to
         // hold a borrow of `audio_buffer` across the encoder run.
         let samples: Vec<f32> = self.audio_buffer[self.start_idx..].to_vec();
-        let mel = log_mel_spectrogram(&samples, &self.mel_filters, &self.window);
+        let samples_n = samples.len();
+        let started_at = std::time::Instant::now();
 
+        let mel = log_mel_spectrogram(&samples, &self.mel_filters, &self.window);
         let (hidden, shape) = self.run_encoder(mel)?;
         let text = self.run_decoder(hidden, shape)?;
+
+        let elapsed = started_at.elapsed();
+        let audio_ms = (samples_n as f64 * 1000.0 / self.config.sample_rate as f64) as u64;
+        log::debug!(
+            "stt-onnx: {} {:.0}ms audio → {} chars in {} ms ({:?})",
+            if is_final { "final" } else { "partial" },
+            audio_ms,
+            text.chars().count(),
+            elapsed.as_millis(),
+            text.chars().take(80).collect::<String>(),
+        );
 
         Ok(Transcript::now(text, is_final))
     }

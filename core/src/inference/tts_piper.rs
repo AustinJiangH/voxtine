@@ -218,14 +218,20 @@ impl PiperTts {
     }
 
     fn run_once(&mut self, text: &str) -> Result<AudioFrame> {
+        let started_at = std::time::Instant::now();
         let phoneme_ids = self.text_to_phoneme_ids(text);
         if phoneme_ids.is_empty() {
+            log::debug!(
+                "tts-piper: {:?} → no phonemes resolved, returning empty frame",
+                preview(text)
+            );
             // Nothing to synthesise — return an empty frame rather
             // than submitting a zero-length input to the model, which
             // some Piper exports refuse.
             return Ok(AudioFrame::new_mono(Vec::new(), self.sample_rate));
         }
 
+        let phoneme_n = phoneme_ids.len();
         let len = phoneme_ids.len() as i64;
         let input_tensor = Tensor::from_array(([1_i64, len], phoneme_ids))
             .context("build Piper input tensor")?;
@@ -270,8 +276,30 @@ impl PiperTts {
                 other
             ),
         }
-        Ok(AudioFrame::new_mono(data.to_vec(), self.sample_rate))
+
+        let samples = data.to_vec();
+        let sample_n = samples.len();
+        let audio_ms = (sample_n as f64 * 1000.0 / self.sample_rate as f64) as u64;
+        log::debug!(
+            "tts-piper: {:?} ({} phonemes) → {} samples / {} ms audio in {} ms",
+            preview(text),
+            phoneme_n,
+            sample_n,
+            audio_ms,
+            started_at.elapsed().as_millis(),
+        );
+        Ok(AudioFrame::new_mono(samples, self.sample_rate))
     }
+}
+
+/// Truncate to ~40 chars for log output — TTS input sentences can be
+/// long; we only want to identify which one in the log.
+fn preview(text: &str) -> String {
+    let mut s: String = text.chars().take(40).collect();
+    if text.chars().count() > 40 {
+        s.push('…');
+    }
+    s
 }
 
 impl TtsProvider for PiperTts {

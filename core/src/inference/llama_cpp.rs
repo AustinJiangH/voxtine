@@ -510,6 +510,8 @@ fn inference_body(
     tx: &mpsc::Sender<LlmEvent>,
     abort: &AtomicBool,
 ) -> Result<FinishReason> {
+    let turn_started_at = std::time::Instant::now();
+
     // --- 1. Build + tokenise the new prompt.
     let prompt = build_prompt(model, request);
     let add_bos = if used_chat_template(model) {
@@ -522,6 +524,7 @@ fn inference_body(
         .context("tokenising prompt")?;
 
     if new_tokens.is_empty() {
+        log::debug!("llama: empty prompt tokenisation; returning EndOfStream");
         return Ok(FinishReason::EndOfStream);
     }
 
@@ -580,6 +583,15 @@ fn inference_body(
     ctx.decode(&mut batch).context("decoding prompt")?;
     stored.extend_from_slice(suffix);
 
+    let prompt_ready_at = std::time::Instant::now();
+    log::debug!(
+        "llama: prompt decoded — {} new toks (reused {} of {} via KV cache) in {} ms",
+        suffix.len(),
+        lcp,
+        new_tokens.len(),
+        prompt_ready_at.duration_since(turn_started_at).as_millis(),
+    );
+
     // --- 5. Build the sampler chain.
     let mut sampler = build_sampler(&request.sampling, config.seed);
 
@@ -591,13 +603,14 @@ fn inference_body(
     // be decoded. After step 4 we've written positions `[0, stored.len())`.
     let mut n_cur: i32 = stored.len() as i32;
     let mut emitted: usize = 0;
+    let mut first_token_at: Option<std::time::Instant> = None;
 
-    loop {
+    let finish_reason = loop {
         if abort.load(Ordering::Relaxed) {
-            return Ok(FinishReason::Aborted);
+            break FinishReason::Aborted;
         }
         if emitted >= max_tokens {
-            return Ok(FinishReason::MaxTokens);
+            break FinishReason::MaxTokens;
         }
 
         let token = sampler.sample(ctx, batch.n_tokens() - 1);
@@ -608,17 +621,20 @@ fn inference_body(
             if let Some(tail) = acc.flush() {
                 let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)));
             }
-            return Ok(FinishReason::EndOfStream);
+            break FinishReason::EndOfStream;
         }
 
         let piece = match model.token_to_piece(token, &mut decoder, false, None) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(FinishReason::Error(format!("token decode: {e}")));
+                break FinishReason::Error(format!("token decode: {e}"));
             }
         };
 
         if !piece.is_empty() {
+            if first_token_at.is_none() {
+                first_token_at = Some(std::time::Instant::now());
+            }
             if tx
                 .blocking_send(LlmEvent::Token(TokenFrame::now(piece.clone())))
                 .is_err()
@@ -627,7 +643,7 @@ fn inference_body(
                 // but haven't yet decoded it into the KV cache or
                 // pushed it to `stored`, so the context is still in a
                 // consistent state — exit cleanly.
-                return Ok(FinishReason::EndOfStream);
+                break FinishReason::EndOfStream;
             }
             if let Some(sentence) = acc.push(&piece) {
                 let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)));
@@ -644,7 +660,18 @@ fn inference_body(
         ctx.decode(&mut batch).context("decoding sampled token")?;
         stored.push(token);
         n_cur += 1;
-    }
+    };
+
+    let turn_ms = turn_started_at.elapsed().as_millis();
+    let ttft_ms = first_token_at
+        .map(|t| t.duration_since(prompt_ready_at).as_millis())
+        .map(|m| m as i64)
+        .unwrap_or(-1);
+    log::info!(
+        "llama: turn finished ({reason:?}) — {emitted} toks, ttft {ttft_ms} ms, total {turn_ms} ms",
+        reason = finish_reason,
+    );
+    Ok(finish_reason)
 }
 
 // ---------------------------------------------------------------------
