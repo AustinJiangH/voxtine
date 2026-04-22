@@ -4,6 +4,7 @@ use crate::inference::llm::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, ToolCall,
 };
 use crate::inference::stt::SttProvider;
+use crate::inference::stt_worker::{self, SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -132,6 +133,17 @@ struct Speculation {
     decision: Arc<Notify>,
 }
 
+/// Speech-end context that the pipeline holds while it waits for the
+/// worker to finish the matching `Transcribe { is_final: true }` call.
+/// At VAD-silence we already know `speech_started_at` / `speech_ended_at`
+/// and the request id, but we don't have the transcript text yet —
+/// once the result lands we plug those values into the LLM-launch path.
+struct PendingFinal {
+    request_id: u64,
+    speech_started_at: Instant,
+    speech_ended_at: Instant,
+}
+
 pub struct Pipeline<V, S, L>
 where
     V: VadProvider + Send + 'static,
@@ -139,7 +151,10 @@ where
     L: LlmProvider + Send + 'static,
 {
     vad: Arc<Mutex<V>>,
-    stt: Arc<Mutex<S>>,
+    /// Held by `Pipeline` until `run_loop` moves it into the dedicated
+    /// `SttWorker` task. After that the pipeline only ever talks to
+    /// the provider via `SttCommand`s on the worker's channel.
+    stt: Option<S>,
     llm: Arc<Mutex<L>>,
     event_tx: mpsc::Sender<PipelineEvent>,
     is_user_speaking: bool,
@@ -152,6 +167,19 @@ where
     current_turn: Option<TurnTimer>,
     tool_result_bus: Option<ToolResultBus>,
     tool_timeout: Duration,
+    /// Monotonic id stamped onto every `SttCommand::Transcribe` so the
+    /// pipeline can correlate late-arriving `SttResult`s with the
+    /// request that triggered them. (Rolls over after 2^64; you'll
+    /// notice another bug first.)
+    next_stt_request_id: u64,
+    /// True from the moment we send a `Transcribe { is_final: false }`
+    /// to the worker until the matching `SttResult` lands. While this
+    /// is set, additional partial-due triggers are dropped — keeps the
+    /// worker from queueing a backlog of stale partials.
+    partial_in_flight: bool,
+    /// Speech-end context awaiting its matching final `SttResult`.
+    /// `None` outside of a turn.
+    pending_final: Option<PendingFinal>,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -163,7 +191,7 @@ where
     pub fn new(vad: V, stt: S, llm: L, event_tx: mpsc::Sender<PipelineEvent>) -> Self {
         Self {
             vad: Arc::new(Mutex::new(vad)),
-            stt: Arc::new(Mutex::new(stt)),
+            stt: Some(stt),
             llm: Arc::new(Mutex::new(llm)),
             event_tx,
             is_user_speaking: false,
@@ -176,6 +204,9 @@ where
             current_turn: None,
             tool_result_bus: None,
             tool_timeout: Duration::from_secs(30),
+            next_stt_request_id: 0,
+            partial_in_flight: false,
+            pending_final: None,
         }
     }
 
@@ -205,74 +236,98 @@ where
         self.barge_in.clone()
     }
 
+    /// Run the pipeline until `audio_rx` closes. Spawns the dedicated
+    /// `SttWorker` task internally; the worker owns the `SttProvider`
+    /// for the rest of the pipeline's life. The select loop is `biased`
+    /// so audio frames always win against a ready STT result — we never
+    /// skip a VAD tick, even under sustained STT load.
     pub async fn run_loop(mut self, mut audio_rx: mpsc::Receiver<AudioFrame>) -> Result<()> {
-        while let Some(frame) = audio_rx.recv().await {
-            if self.process_audio(frame).await.is_err() {
-                break;
+        // 256 frames at 16 kHz / 480-sample frames is ~7.5 s of audio
+        // headroom — far more than a worst-case 800 ms Whisper-tiny
+        // inference. Result channel is small because the pipeline
+        // drains it in the same select loop and finals + partials
+        // arrive at most a few per second.
+        let stt = self
+            .stt
+            .take()
+            .expect("Pipeline::run_loop called twice on the same instance");
+        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_frame = audio_rx.recv() => {
+                    let Some(frame) = maybe_frame else { break };
+                    if self.handle_audio_frame(frame, &stt_cmd_tx).await.is_err() {
+                        break;
+                    }
+                }
+                maybe_result = stt_result_rx.recv() => {
+                    let Some(result) = maybe_result else { break };
+                    if self.handle_stt_result(result).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
+
+        // Best-effort shutdown — if the worker has already exited (or
+        // the channel filled and back-pressured for some other bug)
+        // there's nothing the pipeline can usefully do, so swallow.
+        let _ = stt_cmd_tx.send(SttCommand::Shutdown).await;
         Ok(())
     }
 
-    pub async fn process_audio(&mut self, frame: AudioFrame) -> Result<()> {
-        // Decision is computed under the VAD/STT locks, then the
-        // guards are dropped before any self-mutating work runs. This
-        // keeps the borrow checker happy when calling `&mut self`
-        // helpers like abort_speculation / start_speculation /
-        // launch_llm.
+    /// Audio-side handler: VAD + state machine + command emission.
+    /// MUST stay cheap; everything expensive runs on the worker.
+    async fn handle_audio_frame(
+        &mut self,
+        frame: AudioFrame,
+        stt_cmd_tx: &mpsc::Sender<SttCommand>,
+    ) -> Result<()> {
+        // Decision is computed under the VAD lock, then the guard is
+        // dropped before any self-mutating work runs. This keeps the
+        // borrow checker happy when calling `&mut self` helpers like
+        // abort_speculation / start_speculation.
         enum Decision {
             None,
             SpeechStarted,
             SpeechEnded {
-                text: String,
                 speech_ended_at: Instant,
-                final_at: Instant,
             },
-            Partial {
-                text: String,
-                emitted_at: Instant,
-                now: Instant,
-            },
+            PartialDue,
+        }
+
+        // Forward the audio to the worker for buffering FIRST so the
+        // utterance buffer sees every frame regardless of state-machine
+        // outcome. `try_send` would lose frames under back-pressure;
+        // we rely on the 256-deep channel to absorb worst-case jitter.
+        if stt_cmd_tx
+            .send(SttCommand::PushAudio(frame.clone()))
+            .await
+            .is_err()
+        {
+            return Err(anyhow::anyhow!("stt worker channel closed"));
         }
 
         let (decision, vad_probability) = {
             let mut vad = self.vad.lock().await;
-            let mut stt = self.stt.lock().await;
-            stt.push_audio(&frame);
             let vad_decision = vad.process(&frame)?;
             let vad_state = vad_decision.state;
 
             let d = match (self.is_user_speaking, vad_state) {
-                (false, VadState::Speech) => {
-                    stt.set_start_offset();
-                    Decision::SpeechStarted
-                }
-                (true, VadState::Silence) => {
-                    let speech_ended_at = Instant::now();
-                    let transcript = stt.transcribe(true)?;
-                    Decision::SpeechEnded {
-                        text: transcript.text,
-                        speech_ended_at,
-                        final_at: transcript.emitted_at,
-                    }
-                }
+                (false, VadState::Speech) => Decision::SpeechStarted,
+                (true, VadState::Silence) => Decision::SpeechEnded {
+                    speech_ended_at: Instant::now(),
+                },
                 (true, VadState::Speech) => {
                     let now = Instant::now();
                     let due = self
                         .last_partial_at
                         .is_none_or(|t| now.duration_since(t) >= PARTIAL_INTERVAL);
-                    if due {
+                    if due && !self.partial_in_flight {
                         self.last_partial_at = Some(now);
-                        let transcript = stt.transcribe(false)?;
-                        if !transcript.text.is_empty() {
-                            Decision::Partial {
-                                text: transcript.text,
-                                emitted_at: transcript.emitted_at,
-                                now,
-                            }
-                        } else {
-                            Decision::None
-                        }
+                        Decision::PartialDue
                     } else {
                         Decision::None
                     }
@@ -300,30 +355,30 @@ where
                 self.last_partial_at = None;
                 self.last_partial_text = None;
                 self.last_partial_changed_at = None;
+                self.partial_in_flight = false;
                 self.barge_in.trigger();
                 self.abort_speculation();
                 self.current_turn = Some(TurnTimer {
                     turn_id: 0,
                     speech_started_at: now,
                 });
+                // Tell the worker the active utterance starts here.
+                let _ = stt_cmd_tx.send(SttCommand::SetStartOffset).await;
                 self.event_tx
                     .send(PipelineEvent::SpeechStarted { at: now })
                     .await?;
             }
-            Decision::SpeechEnded {
-                text,
-                speech_ended_at,
-                final_at,
-            } => {
+            Decision::SpeechEnded { speech_ended_at } => {
                 self.is_user_speaking = false;
                 self.last_partial_at = None;
+                // Don't reset `partial_in_flight` — its result will
+                // arrive shortly and gets handled (and ignored as
+                // post-final noise) in `handle_stt_result`.
 
-                self.event_tx
-                    .send(PipelineEvent::FinalTranscript {
-                        text: text.clone(),
-                        at: final_at,
-                    })
-                    .await?;
+                // SpeechEnded fires immediately at VAD-silence,
+                // decoupled from the FinalTranscript that the worker
+                // will produce some time later. This is the deliberate
+                // behavioural change documented in the design doc.
                 self.event_tx
                     .send(PipelineEvent::SpeechEnded {
                         at: speech_ended_at,
@@ -334,46 +389,109 @@ where
                     .current_turn
                     .as_ref()
                     .map_or(speech_ended_at, |t| t.speech_started_at);
-                let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
 
-                if text.is_empty() {
-                    self.abort_speculation();
-                } else if let Some(spec) = self.speculation.take() {
-                    if spec.input_text == text {
-                        // Hit — commit. Forwarder drains + emits TurnMetrics.
-                        let turn_id = self.barge_in.reset_for_new_generation();
-                        if let Some(t) = self.current_turn.as_mut() {
-                            t.turn_id = turn_id;
-                        }
-                        *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
-                        *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
-                        // Publish `turn_id_slot` before `commit_flag` so
-                        // the forwarder (which loads commit_flag first,
-                        // then turn_id_slot) can't observe
-                        // commit=true / turn_id=0 under a weak memory
-                        // model. Release/Acquire pairs the two loads.
-                        spec.turn_id_slot.store(turn_id, Ordering::Relaxed);
-                        spec.commit_flag.store(true, Ordering::Release);
-                        spec.decision.notify_waiters();
-                    } else {
-                        // Miss — abort the speculation, run fresh.
-                        spec.abort_flag.store(true, Ordering::Release);
-                        spec.decision.notify_waiters();
-                        spawn_normal_llm_run(
-                            self.llm.clone(),
-                            text,
-                            self.event_tx.clone(),
-                            self.barge_in.clone(),
-                            speech_started_at,
-                            speech_ended_at,
-                            stt_final_latency,
-                            Some(false),
-                            self.tool_result_bus.clone(),
-                            self.tool_timeout,
-                        )
-                        .await?;
+                let request_id = self.next_request_id();
+                self.pending_final = Some(PendingFinal {
+                    request_id,
+                    speech_started_at,
+                    speech_ended_at,
+                });
+                if stt_cmd_tx
+                    .send(SttCommand::Transcribe {
+                        is_final: true,
+                        request_id,
+                        requested_at: Instant::now(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!("stt worker channel closed"));
+                }
+            }
+            Decision::PartialDue => {
+                let request_id = self.next_request_id();
+                self.partial_in_flight = true;
+                if stt_cmd_tx
+                    .send(SttCommand::Transcribe {
+                        is_final: false,
+                        request_id,
+                        requested_at: Instant::now(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(anyhow::anyhow!("stt worker channel closed"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        let id = self.next_stt_request_id;
+        self.next_stt_request_id = self.next_stt_request_id.wrapping_add(1);
+        id
+    }
+
+    /// Result-side handler: emit transcripts, drive speculation, launch
+    /// the LLM. Runs on the same task as the audio handler — both
+    /// arrive via the run_loop `select!`.
+    async fn handle_stt_result(&mut self, result: SttResult) -> Result<()> {
+        if result.is_final {
+            // Late or duplicated finals (request_id mismatch) are
+            // dropped — the most recent SpeechEnded is the only one
+            // we're expecting a final for.
+            let pending = match self.pending_final.take() {
+                Some(p) if p.request_id == result.request_id => p,
+                Some(p) => {
+                    log::warn!(
+                        "stt worker: received final result {} but pending final is {}; dropping",
+                        result.request_id,
+                        p.request_id
+                    );
+                    self.pending_final = Some(p);
+                    return Ok(());
+                }
+                None => {
+                    log::warn!(
+                        "stt worker: received unexpected final result {} with no pending final",
+                        result.request_id
+                    );
+                    return Ok(());
+                }
+            };
+
+            let text = result.text;
+            let final_at = result.emitted_at;
+            let speech_ended_at = pending.speech_ended_at;
+            let speech_started_at = pending.speech_started_at;
+
+            self.event_tx
+                .send(PipelineEvent::FinalTranscript {
+                    text: text.clone(),
+                    at: final_at,
+                })
+                .await?;
+
+            let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
+
+            if text.is_empty() || result.failed {
+                self.abort_speculation();
+            } else if let Some(spec) = self.speculation.take() {
+                if spec.input_text == text {
+                    let turn_id = self.barge_in.reset_for_new_generation();
+                    if let Some(t) = self.current_turn.as_mut() {
+                        t.turn_id = turn_id;
                     }
+                    *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
+                    *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
+                    spec.turn_id_slot.store(turn_id, Ordering::Relaxed);
+                    spec.commit_flag.store(true, Ordering::Release);
+                    spec.decision.notify_waiters();
                 } else {
+                    spec.abort_flag.store(true, Ordering::Release);
+                    spec.decision.notify_waiters();
                     spawn_normal_llm_run(
                         self.llm.clone(),
                         text,
@@ -382,44 +500,71 @@ where
                         speech_started_at,
                         speech_ended_at,
                         stt_final_latency,
-                        None,
+                        Some(false),
                         self.tool_result_bus.clone(),
                         self.tool_timeout,
                     )
                     .await?;
                 }
+            } else {
+                spawn_normal_llm_run(
+                    self.llm.clone(),
+                    text,
+                    self.event_tx.clone(),
+                    self.barge_in.clone(),
+                    speech_started_at,
+                    speech_ended_at,
+                    stt_final_latency,
+                    None,
+                    self.tool_result_bus.clone(),
+                    self.tool_timeout,
+                )
+                .await?;
             }
-            Decision::Partial {
-                text,
-                emitted_at,
-                now,
-            } => {
-                let changed = self.last_partial_text.as_deref().is_none_or(|t| t != text);
-                if changed {
-                    self.last_partial_text = Some(text.clone());
-                    self.last_partial_changed_at = Some(now);
-                    if let Some(ref spec) = self.speculation {
-                        if spec.input_text != text {
-                            self.abort_speculation();
-                        }
+        } else {
+            // Partial. Always clear the in-flight flag, even on failure
+            // / empty text — otherwise no further partials would ever
+            // be issued.
+            self.partial_in_flight = false;
+            if result.failed || result.text.is_empty() {
+                return Ok(());
+            }
+
+            // Stale partials that arrive after SpeechEnded are no
+            // longer useful — `last_partial_at` is reset in the
+            // SpeechEnded branch, so we just gate on `is_user_speaking`
+            // remaining true. (We still cleared the in-flight flag.)
+            if !self.is_user_speaking {
+                return Ok(());
+            }
+
+            let text = result.text;
+            let now = Instant::now();
+            let changed = self.last_partial_text.as_deref().is_none_or(|t| t != text);
+            if changed {
+                self.last_partial_text = Some(text.clone());
+                self.last_partial_changed_at = Some(now);
+                if let Some(ref spec) = self.speculation {
+                    if spec.input_text != text {
+                        self.abort_speculation();
                     }
                 }
+            }
 
-                self.event_tx
-                    .send(PipelineEvent::PartialTranscript {
-                        text: text.clone(),
-                        at: emitted_at,
-                    })
-                    .await?;
+            self.event_tx
+                .send(PipelineEvent::PartialTranscript {
+                    text: text.clone(),
+                    at: result.emitted_at,
+                })
+                .await?;
 
-                if self.speculation_enabled
-                    && self.speculation.is_none()
-                    && self
-                        .last_partial_changed_at
-                        .is_some_and(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
-                {
-                    self.start_speculation(text).await?;
-                }
+            if self.speculation_enabled
+                && self.speculation.is_none()
+                && self
+                    .last_partial_changed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
+            {
+                self.start_speculation(text).await?;
             }
         }
 
@@ -1166,19 +1311,6 @@ mod tests {
         out
     }
 
-    /// Receive the next event that isn't a `SpeechProbability`. The
-    /// per-frame probability stream interleaves with everything else
-    /// and would clutter the assertions in tests written before it
-    /// existed.
-    async fn recv_non_probability(rx: &mut mpsc::Receiver<PipelineEvent>) -> Option<PipelineEvent> {
-        loop {
-            match rx.recv().await? {
-                PipelineEvent::SpeechProbability { .. } => {}
-                other => return Some(other),
-            }
-        }
-    }
-
     /// VAD-call counter wrapped around an arbitrary inner VAD provider.
     /// Used by the STT-blocking regression test to measure how many
     /// times `process()` ran while STT inference was busy.
@@ -1420,38 +1552,98 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// Helpers shared by tests that drive a pipeline via the public
+    /// `run_loop` (the only supported entry post-refactor — the audio
+    /// path is no longer reachable synchronously). Returns the VAD
+    /// handle so the test can flip its mock state mid-run, plus the
+    /// audio sender and the JoinHandle for clean teardown.
+    fn drive<V, S, L>(
+        pipeline: Pipeline<V, S, L>,
+    ) -> (
+        Arc<Mutex<V>>,
+        mpsc::Sender<AudioFrame>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        V: VadProvider + Send + 'static,
+        S: SttProvider + Send + 'static,
+        L: LlmProvider + Send + 'static,
+    {
+        let vad_handle = pipeline.vad.clone();
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
+        let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok().unwrap_or(()) });
+        (vad_handle, audio_tx, pump)
+    }
+
+    /// Wait until at least one event matching `pred` arrives or the
+    /// deadline expires. Returns `true` on success. Used post-refactor
+    /// because `recv_non_probability` blindly consumed events without
+    /// the option to filter on intermediate types.
+    async fn await_event<F>(
+        rx: &mut mpsc::Receiver<PipelineEvent>,
+        timeout: Duration,
+        mut pred: F,
+    ) -> bool
+    where
+        F: FnMut(&PipelineEvent) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ev)) => {
+                    if pred(&ev) {
+                        return true;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_pipeline_full_cycle() {
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(64);
         let vad = ToggleMockVad { is_speech: false };
-        let mut pipeline = Pipeline::new(vad, MockStt, MockLlm, tx).with_speculation(false);
+        let pipeline = Pipeline::new(vad, MockStt, MockLlm, tx).with_speculation(false);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
 
         {
-            let mut vad = pipeline.vad.lock().await;
-            vad.is_speech = true;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::SpeechStarted { .. }
-        ));
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await,
+            "expected SpeechStarted"
+        );
 
         {
-            let mut vad = pipeline.vad.lock().await;
-            vad.is_speech = false;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
 
-        match recv_non_probability(&mut rx).await.unwrap() {
-            PipelineEvent::FinalTranscript { text, .. } => assert_eq!(text, "Hello machine"),
-            other => panic!("Expected FinalTranscript, got {other:?}"),
-        }
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::SpeechEnded { .. }
-        ));
-
-        let rest = drain(&mut rx, Duration::from_millis(100)).await;
+        // Collect the rest. With the worker, the order is now
+        // SpeechEnded -> FinalTranscript -> LlmToken / Finished /
+        // TurnMetrics. We don't care about the exact ordering between
+        // FinalTranscript and SpeechEnded vs LLM events here — only
+        // that all the expected event types fire.
+        let rest = drain(&mut rx, Duration::from_millis(500)).await;
+        let has_speech_ended = rest
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::SpeechEnded { .. }));
+        let final_text = rest.iter().find_map(|e| match e {
+            PipelineEvent::FinalTranscript { text, .. } => Some(text.clone()),
+            _ => None,
+        });
         let has_token = rest
             .iter()
             .any(|e| matches!(e, PipelineEvent::LlmToken { text, .. } if text == "Hi"));
@@ -1461,29 +1653,51 @@ mod tests {
         let has_metrics = rest
             .iter()
             .any(|e| matches!(e, PipelineEvent::TurnMetrics(_)));
-        assert!(has_token);
-        assert!(has_finished);
-        assert!(has_metrics);
+
+        assert!(has_speech_ended, "expected SpeechEnded in {rest:?}");
+        assert_eq!(
+            final_text.as_deref(),
+            Some("Hello machine"),
+            "expected FinalTranscript with mock text in {rest:?}"
+        );
+        assert!(has_token, "expected LlmToken `Hi` in {rest:?}");
+        assert!(has_finished, "expected LlmFinished in {rest:?}");
+        assert!(has_metrics, "expected TurnMetrics in {rest:?}");
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn turn_metrics_records_ttft_and_totals() {
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(64);
         let vad = ToggleMockVad { is_speech: false };
-        let mut pipeline = Pipeline::new(vad, MockStt, MockLlm, tx).with_speculation(false);
+        let pipeline = Pipeline::new(vad, MockStt, MockLlm, tx).with_speculation(false);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
 
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = true;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
+        // Wait for SpeechStarted before flipping back to silence so
+        // the state machine actually sees the (true, Speech) -> (true,
+        // Silence) transition (otherwise the second frame can land
+        // before the first has updated `is_user_speaking`).
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await
+        );
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = false;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
 
-        let events = drain(&mut rx, Duration::from_millis(200)).await;
+        let events = drain(&mut rx, Duration::from_millis(500)).await;
         let metrics = events
             .into_iter()
             .find_map(|e| match e {
@@ -1499,6 +1713,9 @@ mod tests {
             metrics.speculation_hit.is_none(),
             "no speculation was attempted (disabled)"
         );
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
     }
 
     #[tokio::test]
@@ -1538,44 +1755,59 @@ mod tests {
             }
         }
 
-        let (tx, mut rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(128);
         let vad = ToggleMockVad { is_speech: false };
-        let mut pipeline = Pipeline::new(vad, MockStt, SlowLlm, tx).with_speculation(false);
+        let pipeline = Pipeline::new(vad, MockStt, SlowLlm, tx).with_speculation(false);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
 
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = true;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::SpeechStarted { .. }
-        ));
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await
+        );
 
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = false;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::FinalTranscript { .. }
-        ));
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::SpeechEnded { .. }
-        ));
+        audio_tx.send(frame(512)).await.unwrap();
+        // Wait for the FinalTranscript that the worker emits — until
+        // it arrives the LLM hasn't been launched yet.
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::FinalTranscript { .. }
+            ))
+            .await
+        );
 
-        let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
+        // Let SlowLlm emit a few tokens before we barge in so the
+        // pre-barge stream has actually started.
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = true;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await
+        );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
-        let mut saw_speech_started = false;
+        // Now drain for a window long enough for the SlowLlm to have
+        // emitted more tokens / Finished if barge-in hadn't worked.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
         let mut tokens_after_barge = 0;
         let mut metrics_after_barge = 0;
         loop {
@@ -1584,64 +1816,76 @@ mod tests {
                 break;
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Some(PipelineEvent::SpeechStarted { .. })) => saw_speech_started = true,
-                Ok(Some(PipelineEvent::LlmToken { .. })) if saw_speech_started => {
-                    tokens_after_barge += 1;
-                }
-                Ok(Some(PipelineEvent::TurnMetrics(_))) if saw_speech_started => {
-                    metrics_after_barge += 1;
-                }
+                Ok(Some(PipelineEvent::LlmToken { .. })) => tokens_after_barge += 1,
+                Ok(Some(PipelineEvent::TurnMetrics(_))) => metrics_after_barge += 1,
                 Ok(Some(_)) => {}
                 _ => break,
             }
         }
-        assert!(saw_speech_started);
-        assert_eq!(tokens_after_barge, 0);
-        assert_eq!(metrics_after_barge, 0);
+        assert_eq!(tokens_after_barge, 0, "no tokens may flow after barge-in");
+        assert_eq!(
+            metrics_after_barge, 0,
+            "no metrics may fire for the aborted turn"
+        );
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
     }
 
-    /// Manually drives `process_audio` in (true, Speech) repeatedly with
-    /// elapsed time between calls to simulate a stable partial, then
-    /// transitions to (true, Silence) with the same text as final.
-    /// Speculation should hit; `TurnMetrics.speculation_hit` = Some(true).
-    #[tokio::test]
+    /// Drives the pipeline through SpeechStarted, two stable partials
+    /// across the speculation-stability window, then a final whose
+    /// text matches the speculated partial. Speculation should commit;
+    /// `TurnMetrics.speculation_hit` = Some(true).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn speculation_hit_commits_and_drains_buffered_tokens() {
-        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
         let vad = ToggleMockVad { is_speech: false };
         let stt = FixedStt {
             text: "open the pod bay doors".to_string(),
         };
-        let mut pipeline = Pipeline::new(vad, stt, MockLlm, tx);
+        let pipeline = Pipeline::new(vad, stt, MockLlm, tx);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
 
-        // Enter speech state.
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = true;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
-        // Drain SpeechStarted.
-        assert!(matches!(
-            recv_non_probability(&mut rx).await.unwrap(),
-            PipelineEvent::SpeechStarted { .. }
-        ));
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await
+        );
 
-        // Produce partial transcripts with enough wall-clock elapsed
-        // between them to cross the speculation stability threshold.
-        pipeline.process_audio(frame(512)).await.unwrap();
+        // First partial — wait for it to surface so
+        // `last_partial_changed_at` is set.
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(&mut rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::PartialTranscript { .. }
+            ))
+            .await
+        );
+
+        // Sleep past the stability window, then send a second partial
+        // (same text). On its arrival the pipeline should kick off
+        // speculation.
         tokio::time::sleep(SPECULATION_STABILITY + Duration::from_millis(50)).await;
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
+        // Wait for the second partial to ensure speculation kicked off.
+        let _ = drain(&mut rx, Duration::from_millis(150)).await;
 
-        // Drain whatever partials have been emitted.
-        let _ = drain(&mut rx, Duration::from_millis(50)).await;
-
-        // Now end speech. Final transcript matches the speculated text.
+        // End speech.
         {
-            let mut v = pipeline.vad.lock().await;
-            v.is_speech = false;
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
         }
-        pipeline.process_audio(frame(512)).await.unwrap();
+        audio_tx.send(frame(512)).await.unwrap();
 
-        let rest = drain(&mut rx, Duration::from_millis(300)).await;
+        let rest = drain(&mut rx, Duration::from_millis(500)).await;
         let metrics = rest
             .iter()
             .find_map(|e| match e {
@@ -1664,5 +1908,8 @@ mod tests {
             token_texts.contains(&"Hi"),
             "buffered speculation tokens should be drained to event stream, got {token_texts:?}"
         );
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
     }
 }
