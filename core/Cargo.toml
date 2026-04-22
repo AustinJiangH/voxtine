@@ -64,8 +64,7 @@ cpal = "0.15"
 # whisper.cpp backend (gated behind `stt-whisper-cpp`). Optional to keep
 # ggml out of the default binary so `llm-llama-cpp` links cleanly.
 whisper-rs = { version = "0.16.0", optional = true }
-ort = "2.0.0-rc.12" # Silero VAD + (skeleton) Whisper ONNX
-mistralrs = "0.8.1"
+ort = "2.0.0-rc.12" # Silero VAD + Whisper ONNX
 async-trait = "0.1"
 # llama.cpp backend (gated behind `llm-llama-cpp`). `default-features = false`
 # avoids pulling OpenMP + Android stdcxx on Windows/MSVC; the `sampler` feature
