@@ -80,6 +80,7 @@ pub struct Resampler {
     ///     (needed as left-context for the next output's FIR window),
     ///   * any new samples whose output hasn't yet been produced (because
     ///     `next_input_idx + taps_per_phase > pending.len()`).
+    ///
     /// After each call we drop the prefix that's fully behind
     /// `next_input_idx - (taps_per_phase - 1)`.
     pending: Vec<f32>,
@@ -137,7 +138,7 @@ impl Resampler {
         // number of taps, and to an odd count so the delay is an
         // integer number of input samples (symmetric linear-phase
         // filter centred on a sample, not between two).
-        let taps_per_phase = ((target_total_taps + up - 1) / up).max(8);
+        let taps_per_phase = target_total_taps.div_ceil(up).max(8);
         let taps_per_phase = if taps_per_phase % 2 == 0 {
             taps_per_phase + 1
         } else {
@@ -205,10 +206,12 @@ impl Resampler {
             let start = self.next_input_idx;
             let phase_slice = &self.phases[self.phase_idx * self.taps_per_phase
                 ..(self.phase_idx + 1) * self.taps_per_phase];
-            let mut acc = 0.0f32;
-            for t in 0..self.taps_per_phase {
-                acc += phase_slice[t] * self.pending[start + t];
-            }
+            let window = &self.pending[start..start + self.taps_per_phase];
+            let acc: f32 = phase_slice
+                .iter()
+                .zip(window.iter())
+                .map(|(c, s)| c * s)
+                .sum();
             out.push(acc);
 
             // Advance the output pointer. `phase_idx + down` on the
@@ -288,7 +291,7 @@ fn reduce_fraction(n: usize, d: usize) -> (usize, usize) {
 /// `result[phase * (n/up) + tap]`. Phase `p` holds coefficients
 /// `filter[tap * up + p]` — the standard polyphase decomposition.
 fn build_polyphase_fir(n: usize, up: usize, cutoff_normalised: f32) -> Vec<f32> {
-    assert!(n % up == 0, "filter length must be divisible by up");
+    assert!(n.is_multiple_of(up), "filter length must be divisible by up");
     let taps_per_phase = n / up;
     let mut taps = vec![0.0f32; n];
     let centre = (n - 1) as f32 / 2.0;
@@ -352,7 +355,7 @@ pub struct ResamplingAudioSource<S: AudioSource> {
     forwarder: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl<S: AudioSource + Send> ResamplingAudioSource<S> {
+impl<S: AudioSource> ResamplingAudioSource<S> {
     /// Wrap `inner` in an adapter that re-emits its frames at `target_rate`.
     pub fn new(inner: S, target_rate: u32) -> Self {
         Self {
@@ -377,7 +380,7 @@ impl<S: AudioSource + Send> ResamplingAudioSource<S> {
     }
 }
 
-impl<S: AudioSource + Send> AudioSource for ResamplingAudioSource<S> {
+impl<S: AudioSource> AudioSource for ResamplingAudioSource<S> {
     fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()> {
         let input_rate = self.inner.sample_rate();
         let target_rate = self.target_rate;

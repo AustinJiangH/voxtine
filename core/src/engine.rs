@@ -11,7 +11,7 @@
 use crate::audio::vad::VadProvider;
 use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, BargeInController, CpalAudioSource,
-    CpalPlaybackSink, Flushable, PlaybackConfig,
+    CpalPlaybackSink, Flushable, PlaybackConfig, ResamplingAudioSource,
 };
 use crate::event::EngineEvent;
 use crate::inference::llm::{LlmProvider, ToolCall};
@@ -112,6 +112,13 @@ where
     /// `cpal::Stream`. These drop when `RunningEngine` drops.
     keep_alive: Vec<Box<dyn Any>>,
     tool_timeout: Duration,
+    /// Sample rate the pipeline (VAD, STT) expects to receive. Defaults
+    /// to 16 kHz — the Silero / Whisper sweet spot. When set and the
+    /// configured `AudioSource` reports a different native rate, the
+    /// source is auto-wrapped in a [`ResamplingAudioSource`]. A value of
+    /// `None` leaves the source untouched (caller guarantees the rates
+    /// match — e.g. a test harness injecting 16 kHz directly).
+    target_capture_rate: Option<u32>,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -131,7 +138,20 @@ where
             sink: None,
             keep_alive: Vec::new(),
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            target_capture_rate: Some(16_000),
         }
+    }
+
+    /// Set the sample rate at which the pipeline receives audio.
+    /// Defaults to 16 kHz (VAD/STT native rate). If the installed
+    /// [`AudioSource`] reports a different rate, the source is
+    /// auto-wrapped in a [`ResamplingAudioSource`] at `run()` time.
+    /// Pass `None` to disable auto-wrapping — useful for tests that
+    /// deliberately want the pipeline to see exactly what the source
+    /// emits.
+    pub fn with_target_capture_rate(mut self, rate: Option<u32>) -> Self {
+        self.target_capture_rate = rate;
+        self
     }
 
     /// How long the LLM forwarder waits for tool-call results before
@@ -183,7 +203,7 @@ where
 
     /// Build and start the engine.
     pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
-        let mut source = self.source.ok_or_else(|| {
+        let raw_source = self.source.ok_or_else(|| {
             anyhow!(
                 "EngineBuilder requires an audio source — call cpal_defaults() or with_source()"
             )
@@ -191,6 +211,23 @@ where
         let sink = self.sink.ok_or_else(|| {
             anyhow!("EngineBuilder requires an audio sink — call cpal_defaults() or with_sink()")
         })?;
+
+        // Auto-wrap the source in a ResamplingAudioSource when the
+        // configured target rate differs from the native rate. This
+        // keeps downstream stages (VAD/STT) ignorant of the device's
+        // quirks — the common case (48 kHz laptop mic → 16 kHz
+        // Whisper) just works.
+        let mut source: Box<dyn AudioSource> = match self.target_capture_rate {
+            Some(target) if raw_source.sample_rate() != target => {
+                log::info!(
+                    "engine: wrapping audio source {} Hz -> {} Hz (ResamplingAudioSource)",
+                    raw_source.sample_rate(),
+                    target,
+                );
+                Box::new(ResamplingAudioSource::new(BoxedSource(raw_source), target))
+            }
+            _ => raw_source,
+        };
 
         log::info!(
             "engine: capture {} Hz | playback {} Hz × {} ch",
@@ -366,6 +403,28 @@ where
 struct SynthRequest {
     text: String,
     turn_id: u64,
+}
+
+/// Adapter: make `Box<dyn AudioSource>` itself satisfy `AudioSource` so
+/// it can be used as the `S` parameter of `ResamplingAudioSource<S>`.
+/// `ResamplingAudioSource` takes its inner source by generic to
+/// preserve zero-overhead passthrough in the no-wrap case, so we need
+/// a concrete type here. Trivially forwards every method to the box.
+struct BoxedSource(Box<dyn AudioSource>);
+
+impl AudioSource for BoxedSource {
+    fn start(&mut self, tx: mpsc::Sender<crate::media::AudioFrame>) -> Result<()> {
+        self.0.start(tx)
+    }
+    fn stop(&mut self) -> Result<()> {
+        self.0.stop()
+    }
+    fn is_capturing(&self) -> bool {
+        self.0.is_capturing()
+    }
+    fn sample_rate(&self) -> u32 {
+        self.0.sample_rate()
+    }
 }
 
 /// Internal state of a running engine. Produced by both
