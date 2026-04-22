@@ -142,15 +142,22 @@ where
         }
     }
 
-    /// Set the sample rate at which the pipeline receives audio.
+    /// Set the sample rate at which the pipeline should receive audio.
     /// Defaults to 16 kHz (VAD/STT native rate). If the installed
     /// [`AudioSource`] reports a different rate, the source is
     /// auto-wrapped in a [`ResamplingAudioSource`] at `run()` time.
-    /// Pass `None` to disable auto-wrapping — useful for tests that
-    /// deliberately want the pipeline to see exactly what the source
-    /// emits.
-    pub fn with_target_capture_rate(mut self, rate: Option<u32>) -> Self {
-        self.target_capture_rate = rate;
+    pub fn with_target_capture_rate(mut self, rate: u32) -> Self {
+        self.target_capture_rate = Some(rate);
+        self
+    }
+
+    /// Disable the capture-side resampler. The pipeline receives
+    /// frames at whatever rate the [`AudioSource`] emits. Useful for
+    /// tests that deliberately want to see the source's native frames,
+    /// or for callers whose source already emits at the rate VAD/STT
+    /// want.
+    pub fn without_capture_resampling(mut self) -> Self {
+        self.target_capture_rate = None;
         self
     }
 
