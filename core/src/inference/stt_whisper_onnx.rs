@@ -349,13 +349,20 @@ impl WhisperTokens {
             .token_to_id("<|notimestamps|>")
             .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|notimestamps|>"))?;
 
-        // Detect multilingual vs `.en`: multilingual exports include
-        // language + task tokens in the vocab. We probe `<|en|>` as the
-        // canonical multilingual marker (every multilingual export has
-        // it; no `.en` export does). When absent, this is a `.en` model
-        // and BOTH the language token and `<|transcribe|>` must be
-        // omitted from the decoder prefix.
-        let is_multilingual = tok.token_to_id("<|en|>").is_some();
+        // Detect multilingual vs `.en`. The HuggingFace / Xenova / onnx-
+        // community ONNX exports of `.en` models include `<|en|>` and
+        // `<|transcribe|>` in their tokenizer vocab even though the
+        // underlying model wasn't trained with them in the prompt — so
+        // probing `<|en|>` is NOT a reliable multilingual marker. The
+        // unique multilingual-only token is `<|nospeech|>`: it's used
+        // during multilingual training to mark non-speech segments,
+        // and every `.en` Whisper export omits it.
+        //
+        // (For maximum robustness this could read `is_multilingual`
+        // from `generation_config.json`, but that requires plumbing a
+        // separate file load through the engine constructor — the
+        // tokenizer probe is simpler and equivalent in practice.)
+        let is_multilingual = tok.token_to_id("<|nospeech|>").is_some();
         let (language, transcribe) = if is_multilingual {
             let lang = tok
                 .token_to_id(&format!("<|{language}|>"))
@@ -665,15 +672,13 @@ impl WhisperOnnxEngine {
                     best = i as u32;
                 }
             }
+
             if best == eot {
                 break;
             }
             ids.push(best);
         }
 
-        // Strip the prompt before detokenizing so we don't re-emit
-        // the special tokens as text. The tokenizer's
-        // `skip_special_tokens=true` handles stray specials too.
         let prompt_len = self.tokens.prompt_ids().len();
         let output_ids: Vec<u32> = ids.into_iter().skip(prompt_len).collect();
         let text = self
