@@ -1107,18 +1107,43 @@ mod tests {
         );
     }
 
-    /// Env-gated inference smoke: if `VOIXTIN_WHISPER_MODEL` points at a
-    /// Whisper ONNX model dir, load it and run a transcription through.
-    /// If `VOIXTIN_WHISPER_CLIP` *also* points at a 16-kHz mono WAV we
-    /// assert the transcript is non-empty; otherwise we just assert
-    /// that pushing silence doesn't panic.
+    /// Env-gated inference smoke + diagnostic A/B harness.
+    ///
+    /// If `VOIXTIN_WHISPER_MODEL` is set, loads the model from there
+    /// (otherwise falls back to the bundled `models/whisper-tiny.en/`).
+    /// If `VOIXTIN_WHISPER_CLIP` points at a 16-kHz mono WAV, transcribes
+    /// it and prints the result to stderr (no assertion — we want to
+    /// see what the model produces, not gate the test on it). Without
+    /// the clip env var we just push silence and assert no panic.
+    ///
+    /// Use case: drop one of the `VOIXTIN_STT_DUMP_DIR` dumped WAVs
+    /// in here to confirm whether the live audio is what's confusing
+    /// Whisper, or whether the live pipeline is doing something
+    /// upstream of `transcribe` that breaks the result.
+    ///
+    /// ```bash
+    /// VOIXTIN_WHISPER_CLIP=/tmp/voixtin-debug/stt_final_*.wav \
+    ///   cargo test -p voixtin-core --features stt-whisper-onnx \
+    ///   env_gated_inference_smoke -- --nocapture
+    /// ```
     #[test]
     fn env_gated_inference_smoke() {
-        let Some(model) = std::env::var_os("VOIXTIN_WHISPER_MODEL") else {
-            return;
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = match std::env::var_os("VOIXTIN_WHISPER_MODEL") {
+            Some(p) => PathBuf::from(p),
+            None => manifest
+                .parent()
+                .unwrap()
+                .join("models")
+                .join("whisper-tiny.en"),
         };
+        if !model_dir.join("encoder_model.onnx").exists() {
+            eprintln!("skipping env_gated_inference_smoke: {model_dir:?} not present");
+            return;
+        }
+
         let cfg = SttConfig {
-            model_path: model.to_string_lossy().into_owned(),
+            model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
             use_gpu: false,
             initial_prompt: None,
@@ -1126,23 +1151,30 @@ mod tests {
         let mut engine =
             WhisperOnnxEngine::new(cfg).expect("engine constructs with a real model path");
 
-        if let Some(clip_path) = std::env::var_os("VOIXTIN_WHISPER_CLIP") {
-            // Minimal WAV reader: we skip the 44-byte header and read
-            // 16-bit PCM mono. Any real format pain surfaces as a
-            // non-empty-but-garbled transcript, which is fine for a
-            // smoke test — we only assert non-empty.
-            let bytes = std::fs::read(&clip_path).expect("read clip");
-            assert!(bytes.len() > 44, "WAV too small");
-            let samples: Vec<f32> = bytes[44..]
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
+        if let Some(clip_path_os) = std::env::var_os("VOIXTIN_WHISPER_CLIP") {
+            // Use the real WAV reader (handles LIST chunks etc.) — the
+            // earlier `bytes[44..]` shortcut was wrong for WAVs whose
+            // header isn't exactly 44 bytes (e.g. with a LIST/INFO
+            // chunk between fmt and data).
+            let clip_path = PathBuf::from(clip_path_os);
+            let (samples, sr) = read_wav_pcm16_mono(&clip_path);
+            assert_eq!(sr, 16_000, "clip must be 16 kHz mono PCM16");
+            eprintln!(
+                "env_gated_inference_smoke: clip={:?} samples={} ({} ms)",
+                clip_path,
+                samples.len(),
+                (samples.len() as f64 * 1000.0 / sr as f64) as u64
+            );
             let frame = AudioFrame::new_mono(samples, 16_000);
             engine.push_audio(&frame);
             let t = engine.transcribe(true).expect("transcribe ok");
-            assert!(
-                !t.text.is_empty(),
-                "expected a non-empty transcript for a real speech clip"
+            // Diagnostic — print, don't assert. The whole point of
+            // this harness is to find out whether Whisper produces
+            // ANY text from this specific audio.
+            eprintln!(
+                "env_gated_inference_smoke: transcript ({} chars): {:?}",
+                t.text.chars().count(),
+                t.text
             );
         } else {
             let silence = AudioFrame::new_mono(vec![0.0f32; 16_000], 16_000);
