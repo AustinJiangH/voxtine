@@ -1069,10 +1069,11 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::vad::VadDecision;
     use crate::inference::llm::LlmEvent;
     use crate::inference::stt::Transcript;
     use crate::media::TokenFrame;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn frame(n: usize) -> AudioFrame {
         AudioFrame::new_mono(vec![0.0; n], 16_000)
@@ -1176,6 +1177,247 @@ mod tests {
                 other => return Some(other),
             }
         }
+    }
+
+    /// VAD-call counter wrapped around an arbitrary inner VAD provider.
+    /// Used by the STT-blocking regression test to measure how many
+    /// times `process()` ran while STT inference was busy.
+    struct CountingVad<V: VadProvider> {
+        inner: V,
+        count: Arc<AtomicUsize>,
+    }
+    impl<V: VadProvider> VadProvider for CountingVad<V> {
+        fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision> {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            self.inner.process(frame)
+        }
+    }
+
+    /// STT mock whose `transcribe` blocks `delay` on a real OS thread.
+    /// Mirrors the cost of a synchronous Whisper-tiny call (200–800 ms
+    /// per partial). Counts every transcribe invocation so we can assert
+    /// late-partial dropping behaviour.
+    struct SlowStt {
+        delay: Duration,
+        transcribe_calls: Arc<AtomicUsize>,
+        partial_calls: Arc<AtomicUsize>,
+        text: String,
+    }
+    impl SttProvider for SlowStt {
+        fn push_audio(&mut self, _frame: &AudioFrame) {}
+        fn clear_buffer(&mut self) {}
+        fn set_start_offset(&mut self) {}
+        fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
+            self.transcribe_calls.fetch_add(1, Ordering::Relaxed);
+            if !is_final {
+                self.partial_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            // Use thread-blocking sleep so a synchronous caller (the
+            // pre-refactor pipeline) is provably blocked, and the worker
+            // post-refactor is provably running on `spawn_blocking`.
+            std::thread::sleep(self.delay);
+            Ok(Transcript::now(self.text.clone(), is_final))
+        }
+    }
+
+    /// Regression test for the architecture defect that the async-STT
+    /// worker fixes: a synchronous `stt.transcribe(...)` call inside the
+    /// audio-receive task starves VAD of frames, which then never sees
+    /// speech-end and the LLM never runs. Pre-refactor, with a 250 ms
+    /// transcribe blocking the loop, VAD `process()` gets called only
+    /// a handful of times across 2 s of input. Post-refactor, with STT
+    /// off the audio path, VAD runs at the audio cadence (~30/s).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stt_inference_must_not_stall_audio_loop() {
+        let vad_count = Arc::new(AtomicUsize::new(0));
+        let inner_vad = ToggleMockVad { is_speech: true };
+        let vad = CountingVad {
+            inner: inner_vad,
+            count: vad_count.clone(),
+        };
+        let stt = SlowStt {
+            delay: Duration::from_millis(500),
+            transcribe_calls: Arc::new(AtomicUsize::new(0)),
+            partial_calls: Arc::new(AtomicUsize::new(0)),
+            text: "hi".into(),
+        };
+
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(512);
+        let pipeline = Pipeline::new(vad, stt, MockLlm, tx).with_speculation(false);
+
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(256);
+        let pump = tokio::spawn(async move {
+            pipeline.run_loop(audio_rx).await.ok();
+        });
+
+        // Drain events on a background task so the channel doesn't fill
+        // up and back-pressure the pipeline.
+        let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        // Pump 60 frames of ~30 ms apart. Total wall-clock ≈ 1.8 s.
+        for _ in 0..60 {
+            audio_tx
+                .send(AudioFrame::new_mono(vec![0.0; 480], 16_000))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let observed = vad_count.load(Ordering::Relaxed);
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+        drain_task.abort();
+
+        assert!(
+            observed >= 50,
+            "VAD must process audio at the audio cadence — got only {observed} \
+             calls across 60 frames at 30 ms intervals. STT inference is \
+             blocking the audio loop (regression!)."
+        );
+    }
+
+    /// `SpeechEnded` MUST fire immediately at VAD-silence, decoupled
+    /// from `FinalTranscript` which arrives after the worker finishes
+    /// transcription. Post-refactor we expect SpeechEnded < FinalTranscript.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speech_ended_fires_before_final_transcript() {
+        let vad_count = Arc::new(AtomicUsize::new(0));
+        let inner_vad = ToggleMockVad { is_speech: false };
+        let vad = CountingVad {
+            inner: inner_vad,
+            count: vad_count,
+        };
+        let stt = SlowStt {
+            delay: Duration::from_millis(300),
+            transcribe_calls: Arc::new(AtomicUsize::new(0)),
+            partial_calls: Arc::new(AtomicUsize::new(0)),
+            text: "hello".into(),
+        };
+
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(vad, stt, MockLlm, tx).with_speculation(false);
+        // Stash a handle to flip VAD state from outside.
+        let vad_handle = pipeline.vad.clone();
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
+        let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok() });
+
+        // Frame 1: enter speech.
+        {
+            let mut g = vad_handle.lock().await;
+            g.inner.is_speech = true;
+        }
+        audio_tx
+            .send(AudioFrame::new_mono(vec![0.0; 512], 16_000))
+            .await
+            .unwrap();
+
+        // Wait for SpeechStarted.
+        let mut saw_started = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while !saw_started && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            {
+                if matches!(ev, PipelineEvent::SpeechStarted { .. }) {
+                    saw_started = true;
+                }
+            }
+        }
+        assert!(saw_started, "did not observe SpeechStarted");
+
+        // Frame 2: silence.
+        {
+            let mut g = vad_handle.lock().await;
+            g.inner.is_speech = false;
+        }
+        audio_tx
+            .send(AudioFrame::new_mono(vec![0.0; 512], 16_000))
+            .await
+            .unwrap();
+
+        // Now collect events for up to a second and assert that
+        // SpeechEnded arrives BEFORE FinalTranscript.
+        let mut speech_ended_at: Option<Instant> = None;
+        let mut final_at: Option<Instant> = None;
+        let collect_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while (speech_ended_at.is_none() || final_at.is_none())
+            && tokio::time::Instant::now() < collect_deadline
+        {
+            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                Ok(Some(PipelineEvent::SpeechEnded { .. })) => {
+                    speech_ended_at = Some(Instant::now());
+                }
+                Ok(Some(PipelineEvent::FinalTranscript { .. })) => {
+                    final_at = Some(Instant::now());
+                }
+                Ok(Some(_)) => {}
+                _ => {}
+            }
+        }
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+
+        let se = speech_ended_at.expect("SpeechEnded never fired");
+        let ft = final_at.expect("FinalTranscript never fired");
+        assert!(
+            se <= ft,
+            "SpeechEnded must arrive at-or-before FinalTranscript \
+             (worker decouples them); got SpeechEnded later"
+        );
+    }
+
+    /// While a partial transcribe is in flight, additional partial-due
+    /// triggers must NOT enqueue more partial Transcribe commands —
+    /// they'd stack up and starve the worker. Finals are exempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn late_partials_are_dropped_while_one_in_flight() {
+        let partial_calls = Arc::new(AtomicUsize::new(0));
+        let stt = SlowStt {
+            delay: Duration::from_millis(800),
+            transcribe_calls: Arc::new(AtomicUsize::new(0)),
+            partial_calls: partial_calls.clone(),
+            text: "hi".into(),
+        };
+        let vad_count = Arc::new(AtomicUsize::new(0));
+        let vad = CountingVad {
+            inner: ToggleMockVad { is_speech: true },
+            count: vad_count,
+        };
+
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
+        let pipeline = Pipeline::new(vad, stt, MockLlm, tx).with_speculation(false);
+
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
+        let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok() });
+
+        // Drain events without blocking the pipeline.
+        let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        // Pump 30 frames at a 30 ms cadence — about 900 ms wall clock,
+        // a hair longer than one in-flight transcribe (800 ms). With
+        // late-partial dropping we should see at most ~2 partial calls
+        // (one immediate, possibly one more after the first completes).
+        // Without dropping we'd stack ~4-5 partials in 900 ms.
+        for _ in 0..30 {
+            audio_tx
+                .send(AudioFrame::new_mono(vec![0.0; 480], 16_000))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let observed = partial_calls.load(Ordering::Relaxed);
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), pump).await;
+        drain_task.abort();
+
+        assert!(
+            observed <= 3,
+            "late partials must be dropped while one is in flight; got {observed} \
+             partial transcribe calls in ~900 ms (one in-flight is 800 ms)"
+        );
     }
 
     #[tokio::test]
