@@ -79,15 +79,21 @@ pub struct VadEngine {
     lstm_state: Vec<f32>,
     consecutive_speech_frames: u32,
     silence_ms_accum: u32,
-    /// Rolling max probability over the last ~1 s window. Emitted at
-    /// info-level on each flush so operators can see "what's my mic
-    /// telling Silero right now" without enabling debug logging.
-    /// Dead code without this bookkeeping: the pipeline only signals
-    /// state transitions, so a quiet mic that never crosses
+    /// Rolling max probability since the last heartbeat. Emitted at
+    /// info-level once per `HEARTBEAT_INTERVAL` so operators can see
+    /// "what's my mic telling Silero right now" without enabling
+    /// debug logging. Without this, a quiet mic that never crosses
     /// `start_threshold` looks identical to no audio at all.
     window_max_prob: f32,
-    window_frames: u32,
+    /// Wall-clock time of the last heartbeat emission. Time-based
+    /// throttle (not frame-count) because callers can be either CPAL
+    /// (~10 ms per AudioFrame) or batch-driven (one big frame per
+    /// utterance) and a count threshold would be wildly wrong for
+    /// either extreme.
+    last_heartbeat_at: std::time::Instant,
 }
+
+const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
 impl VadEngine {
     pub fn new(config: VadConfig) -> Result<Self> {
@@ -103,7 +109,7 @@ impl VadEngine {
             consecutive_speech_frames: 0,
             silence_ms_accum: 0,
             window_max_prob: 0.0,
-            window_frames: 0,
+            last_heartbeat_at: std::time::Instant::now(),
         })
     }
 
@@ -193,21 +199,21 @@ impl VadProvider for VadEngine {
         }
         let prob = self.score_frame(&frame.samples)?;
 
-        // Info-level heartbeat: max prob over a ~1-second rolling
-        // window. Lets operators see whether the mic is actually
-        // feeding Silero anything above 0 without the noise of a
-        // per-frame trace log. Target ~1 s at 32 ms/frame ≈ 31 frames.
+        // Time-based heartbeat: emit at most once per HEARTBEAT_INTERVAL
+        // so the log doesn't drown the rest of the engine output when a
+        // chatty source (CPAL ~10 ms/callback, resampler bridge frames,
+        // etc.) drives the VAD many times per second.
         self.window_max_prob = self.window_max_prob.max(prob);
-        self.window_frames += 1;
-        if self.window_frames >= 31 {
-            log::info!(
-                "silero: last ~1s max_prob={:.3} state={:?} (start_thresh={:.2})",
-                self.window_max_prob,
-                self.state,
-                self.config.start_threshold
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_heartbeat_at) >= HEARTBEAT_INTERVAL {
+            tracing::info!(
+                max_prob = format!("{:.3}", self.window_max_prob),
+                state = ?self.state,
+                start_thresh = format!("{:.2}", self.config.start_threshold),
+                "silero: heartbeat"
             );
             self.window_max_prob = 0.0;
-            self.window_frames = 0;
+            self.last_heartbeat_at = now;
         }
 
         Ok(VadDecision::new(self.update_state(prob), prob))

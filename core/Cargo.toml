@@ -58,6 +58,12 @@ required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper"]
 tokio.workspace = true
 anyhow.workspace = true
 log.workspace = true
+# `tracing` gives us structured events — `tracing::info!(turn = 3,
+# tokens = 42, "llm turn finished")` renders with colored keys under
+# `tracing-subscriber` (dev-dep, used by examples). `log::` call-sites
+# elsewhere keep working: tracing-subscriber bridges them via its
+# default `tracing-log` feature.
+tracing.workspace = true
 # `serde_json` is only needed by the Piper voice-config parser, so
 # it's optional and gated by `tts-piper`. (`tokenizers` transitively
 # pulls it when `stt-whisper-onnx` is enabled — which is the default
@@ -91,6 +97,11 @@ rustfft = { version = "6", optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true
+# The demo uses tracing-subscriber for colored structured output;
+# library + test code that doesn't set up a subscriber still gets the
+# default (no-op) behavior. Kept dev-only so the release library
+# doesn't ship subscriber code that production consumers never call.
+tracing-subscriber.workspace = true
 # `serial_test` serialises tests that mutate process-wide env so they
 # don't trample each other under `cargo test`'s default thread pool.
 serial_test = "3"

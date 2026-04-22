@@ -270,7 +270,23 @@ fn choose_tts(piper_voice: &Path) -> TtsChoice {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Colored, structured output via tracing-subscriber. Bridges
+    // `log::` calls (existing code) AND `tracing::` events (new
+    // heartbeats with key=value fields) through the same fmt layer.
+    //
+    // Filter honours `RUST_LOG` exactly like env_logger did. Default
+    // is `info`. Examples:
+    //   RUST_LOG=debug cargo demo           — every stage's timings
+    //   RUST_LOG=voixtin_core=debug cargo demo
+    //   RUST_LOG=info,voixtin_core::audio::vad=debug cargo demo
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false) // drop "voixtin_core::inference::llama_cpp:" noise
+        .compact()
+        .init();
 
     let paths = ModelPaths::resolve().context("resolving model paths")?;
     paths.validate()?;

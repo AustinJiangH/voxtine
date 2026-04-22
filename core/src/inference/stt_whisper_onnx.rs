@@ -628,13 +628,13 @@ impl SttProvider for WhisperOnnxEngine {
 
         let elapsed = started_at.elapsed();
         let audio_ms = (samples_n as f64 * 1000.0 / self.config.sample_rate as f64) as u64;
-        log::debug!(
-            "stt-onnx: {} {:.0}ms audio → {} chars in {} ms ({:?})",
-            if is_final { "final" } else { "partial" },
-            audio_ms,
-            text.chars().count(),
-            elapsed.as_millis(),
-            text.chars().take(80).collect::<String>(),
+        tracing::debug!(
+            kind = if is_final { "final" } else { "partial" },
+            audio_ms = audio_ms,
+            chars = text.chars().count(),
+            ms = elapsed.as_millis() as u64,
+            preview = text.chars().take(80).collect::<String>().as_str(),
+            "stt-onnx: transcribe"
         );
 
         Ok(Transcript::now(text, is_final))

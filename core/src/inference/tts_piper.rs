@@ -221,9 +221,9 @@ impl PiperTts {
         let started_at = std::time::Instant::now();
         let phoneme_ids = self.text_to_phoneme_ids(text);
         if phoneme_ids.is_empty() {
-            log::debug!(
-                "tts-piper: {:?} → no phonemes resolved, returning empty frame",
-                preview(text)
+            tracing::debug!(
+                preview = preview(text).as_str(),
+                "tts-piper: no phonemes resolved, returning empty frame"
             );
             // Nothing to synthesise — return an empty frame rather
             // than submitting a zero-length input to the model, which
@@ -280,13 +280,13 @@ impl PiperTts {
         let samples = data.to_vec();
         let sample_n = samples.len();
         let audio_ms = (sample_n as f64 * 1000.0 / self.sample_rate as f64) as u64;
-        log::debug!(
-            "tts-piper: {:?} ({} phonemes) → {} samples / {} ms audio in {} ms",
-            preview(text),
-            phoneme_n,
-            sample_n,
-            audio_ms,
-            started_at.elapsed().as_millis(),
+        tracing::debug!(
+            preview = preview(text).as_str(),
+            phonemes = phoneme_n,
+            samples = sample_n,
+            audio_ms = audio_ms,
+            ms = started_at.elapsed().as_millis() as u64,
+            "tts-piper: synthesized"
         );
         Ok(AudioFrame::new_mono(samples, self.sample_rate))
     }

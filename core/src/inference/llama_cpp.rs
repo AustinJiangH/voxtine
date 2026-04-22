@@ -524,7 +524,7 @@ fn inference_body(
         .context("tokenising prompt")?;
 
     if new_tokens.is_empty() {
-        log::debug!("llama: empty prompt tokenisation; returning EndOfStream");
+        tracing::debug!("llama: empty prompt tokenisation; returning EndOfStream");
         return Ok(FinishReason::EndOfStream);
     }
 
@@ -584,12 +584,12 @@ fn inference_body(
     stored.extend_from_slice(suffix);
 
     let prompt_ready_at = std::time::Instant::now();
-    log::debug!(
-        "llama: prompt decoded — {} new toks (reused {} of {} via KV cache) in {} ms",
-        suffix.len(),
-        lcp,
-        new_tokens.len(),
-        prompt_ready_at.duration_since(turn_started_at).as_millis(),
+    tracing::debug!(
+        prompt_new = suffix.len(),
+        prompt_reused = lcp,
+        prompt_total = new_tokens.len(),
+        ms = prompt_ready_at.duration_since(turn_started_at).as_millis() as u64,
+        "llama: prompt decoded"
     );
 
     // --- 5. Build the sampler chain.
@@ -662,14 +662,15 @@ fn inference_body(
         n_cur += 1;
     };
 
-    let turn_ms = turn_started_at.elapsed().as_millis();
+    let turn_ms = turn_started_at.elapsed().as_millis() as u64;
     let ttft_ms = first_token_at
-        .map(|t| t.duration_since(prompt_ready_at).as_millis())
-        .map(|m| m as i64)
-        .unwrap_or(-1);
-    log::info!(
-        "llama: turn finished ({reason:?}) — {emitted} toks, ttft {ttft_ms} ms, total {turn_ms} ms",
-        reason = finish_reason,
+        .map(|t| t.duration_since(prompt_ready_at).as_millis() as u64);
+    tracing::info!(
+        tokens = emitted,
+        ttft_ms = ttft_ms.map_or(-1_i64, |v| v as i64),
+        total_ms = turn_ms,
+        reason = ?finish_reason,
+        "llama: turn finished"
     );
     Ok(finish_reason)
 }
