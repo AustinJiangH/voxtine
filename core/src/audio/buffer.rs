@@ -55,7 +55,7 @@ impl RingBuffer {
 
     /// Get the current number of samples in the buffer
     pub fn len(&self) -> usize {
-        self.buffer.lock().map(|b| b.len()).unwrap_or(0)
+        self.buffer.lock().map_or(0, |b| b.len())
     }
 
     /// Check if the buffer is empty

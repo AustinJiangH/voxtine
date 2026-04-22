@@ -1,7 +1,7 @@
 //! End-to-end mic demo, wired through `EngineBuilder`.
 //!
 //! Run with:
-//!   cargo run --example mic_demo -p voixtin-core
+//!   `cargo run --example mic_demo -p voixtin-core`
 //!
 //! Tip: wear headphones. The mic will otherwise pick up the sine tone
 //! from your speakers and retrigger the VAD in a tight loop.
@@ -66,12 +66,10 @@ impl AgentHandler for DemoHandler {
     fn on_turn_metrics(&mut self, m: &TurnMetrics) {
         let ttft = m
             .llm_ttft
-            .map(|d| format!("{} ms", d.as_millis()))
-            .unwrap_or_else(|| "—".into());
+            .map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()));
         let first_sent = m
             .llm_first_sentence
-            .map(|d| format!("{} ms", d.as_millis()))
-            .unwrap_or_else(|| "—".into());
+            .map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()));
         eprintln!(
             "[metrics] turn {} | ttft {} | first sentence {} | llm total {} ms",
             m.turn_id,

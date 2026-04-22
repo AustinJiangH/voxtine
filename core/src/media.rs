@@ -57,8 +57,8 @@ impl AudioFrame {
 
     /// Approximate wall-clock duration of this frame.
     pub fn duration(&self) -> Duration {
-        let frames = (self.samples.len() as u64) / (self.channels.max(1) as u64);
-        let ms = frames.saturating_mul(1000) / (self.sample_rate.max(1) as u64);
+        let frames = (self.samples.len() as u64) / u64::from(self.channels.max(1));
+        let ms = frames.saturating_mul(1000) / u64::from(self.sample_rate.max(1));
         Duration::from_millis(ms)
     }
 
@@ -94,13 +94,13 @@ mod tests {
     #[test]
     fn duration_of_16k_mono() {
         let f = AudioFrame::new_mono(vec![0.0; 16_000], 16_000);
-        assert_eq!(f.duration(), Duration::from_millis(1000));
+        assert_eq!(f.duration(), Duration::from_secs(1));
     }
 
     #[test]
     fn duration_of_stereo_is_per_channel() {
         let f = AudioFrame::new(vec![0.0; 32_000], 16_000, 2);
-        assert_eq!(f.duration(), Duration::from_millis(1000));
+        assert_eq!(f.duration(), Duration::from_secs(1));
         assert_eq!(f.frames_per_channel(), 16_000);
     }
 

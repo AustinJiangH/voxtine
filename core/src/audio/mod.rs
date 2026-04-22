@@ -74,10 +74,7 @@ impl AudioLevel {
         let sum: f32 = samples.iter().map(|&s| s * s).sum();
         let rms = (sum / samples.len() as f32).sqrt();
 
-        let peak = samples
-            .iter()
-            .map(|&s| s.abs())
-            .fold(0.0f32, |a, b| a.max(b));
+        let peak = samples.iter().map(|&s| s.abs()).fold(0.0f32, f32::max);
 
         let db = if rms > 0.0 { 20.0 * rms.log10() } else { -96.0 };
 

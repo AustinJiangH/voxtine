@@ -65,10 +65,7 @@ impl AudioProcessor {
             return;
         }
 
-        let max_abs = samples
-            .iter()
-            .map(|s| s.abs())
-            .fold(0.0f32, |a, b| a.max(b));
+        let max_abs = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
 
         if max_abs > 1.0 {
             for sample in samples.iter_mut() {
@@ -248,8 +245,10 @@ mod tests {
 
     #[test]
     fn test_audio_processor_normalize() {
-        let mut config = AudioProcessorConfig::default();
-        config.normalize = true;
+        let config = AudioProcessorConfig {
+            normalize: true,
+            ..Default::default()
+        };
 
         let processor = AudioProcessor::new(config);
         processor.push(&[2.0, -2.0, 1.0, -1.0]);

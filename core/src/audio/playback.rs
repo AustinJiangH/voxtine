@@ -135,7 +135,7 @@ impl PlaybackHandle {
     }
 
     pub fn pending_samples(&self) -> usize {
-        self.buf.lock().map(|b| b.len()).unwrap_or(0)
+        self.buf.lock().map_or(0, |b| b.len())
     }
 }
 
@@ -185,7 +185,7 @@ impl CpalPlaybackSink {
         let supported = device
             .default_output_config()
             .context("Failed to get default output config")?;
-        log::info!("Default output config: {:?}", supported);
+        log::info!("Default output config: {supported:?}");
 
         let sample_rate = supported.sample_rate().0;
         let channels = supported.channels();
@@ -198,7 +198,7 @@ impl CpalPlaybackSink {
         };
 
         let handle = PlaybackHandle::new(sample_rate, channels);
-        let err_fn = |err| log::error!("Playback stream error: {}", err);
+        let err_fn = |err| log::error!("Playback stream error: {err}");
 
         let stream = match sample_format {
             SampleFormat::F32 => {
@@ -228,16 +228,12 @@ impl CpalPlaybackSink {
                     None,
                 )
             }
-            other => anyhow::bail!("Unsupported output sample format: {:?}", other),
+            other => anyhow::bail!("Unsupported output sample format: {other:?}"),
         }
         .context("Failed to build output stream")?;
 
         stream.play()?;
-        log::info!(
-            "Audio playback started ({} Hz, {} channel(s))",
-            sample_rate,
-            channels
-        );
+        log::info!("Audio playback started ({sample_rate} Hz, {channels} channel(s))",);
 
         Ok(Self {
             _device: device,
@@ -275,7 +271,7 @@ fn fill_i16(data: &mut [i16], buf: &Arc<Mutex<VecDeque<f32>>>) {
     if let Ok(mut buf) = buf.lock() {
         for out in data.iter_mut() {
             let s = buf.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-            *out = (s * i16::MAX as f32) as i16;
+            *out = (s * f32::from(i16::MAX)) as i16;
         }
     } else {
         data.fill(0);
@@ -286,7 +282,7 @@ fn fill_u16(data: &mut [u16], buf: &Arc<Mutex<VecDeque<f32>>>) {
     if let Ok(mut buf) = buf.lock() {
         for out in data.iter_mut() {
             let s = buf.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-            *out = (((s + 1.0) * 0.5) * u16::MAX as f32) as u16;
+            *out = (((s + 1.0) * 0.5) * f32::from(u16::MAX)) as u16;
         }
     } else {
         data.fill(u16::MAX / 2);

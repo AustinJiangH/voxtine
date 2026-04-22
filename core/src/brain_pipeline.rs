@@ -10,7 +10,7 @@
 //! Downstream event shape is identical to `Pipeline` so broadcast
 //! subscribers and the engine's event consumer are mode-agnostic:
 //! `SpeechStarted` / `SpeechProbability` / partial/final transcripts /
-//! `LlmToken` (from the SentenceAccumulator) / `LlmSentence` /
+//! `LlmToken` (from the `SentenceAccumulator`) / `LlmSentence` /
 //! `LlmFinished` / `TurnMetrics`.
 
 use crate::audio::barge_in::BargeInController;
@@ -118,8 +118,7 @@ where
                     let now = Instant::now();
                     let due = self
                         .last_partial_at
-                        .map(|t| now.duration_since(t) >= PARTIAL_INTERVAL)
-                        .unwrap_or(true);
+                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_INTERVAL);
                     if due {
                         self.last_partial_at = Some(now);
                         let transcript = stt.transcribe(false)?;
@@ -184,8 +183,7 @@ where
                 let speech_started_at = self
                     .current_turn
                     .as_ref()
-                    .map(|t| t.speech_started_at)
-                    .unwrap_or(speech_ended_at);
+                    .map_or(speech_ended_at, |t| t.speech_started_at);
                 let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
 
                 if !text.is_empty() {

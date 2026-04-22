@@ -71,7 +71,7 @@ pub enum EngineEvent {
     /// and re-launch generation with the result appended as
     /// `Message::tool(...)`. Engine-side dispatch is not yet wired —
     /// see the [LLM Backend Protocol] design doc for the planned
-    /// AgentContext extension that closes the loop.
+    /// `AgentContext` extension that closes the loop.
     LlmToolCall {
         call: ToolCall,
         at: Instant,

@@ -46,7 +46,7 @@ pub struct TurnMetrics {
     /// Time-to-first-token: `SpeechEnded` → first token from the LLM.
     /// For speculation hits this can be `Duration::ZERO` — the token
     /// was produced during the user's silence, so it's available at
-    /// SpeechEnded.
+    /// `SpeechEnded`.
     pub llm_ttft: Option<Duration>,
     pub llm_first_sentence: Option<Duration>,
     pub llm_total: Duration,
@@ -96,7 +96,7 @@ pub enum PipelineEvent {
     /// agent handler) are expected to dispatch the tool and re-launch
     /// generation with the result appended as `Message::tool(...)`.
     /// The pipeline does NOT auto-dispatch — that's a future
-    /// AgentContext extension.
+    /// `AgentContext` extension.
     LlmToolCall {
         call: ToolCall,
         at: Instant,
@@ -190,10 +190,10 @@ where
     /// Enable tool-call dispatch. The forwarder for a normal turn
     /// will, on `LlmEvent::Finished { reason: ToolCall }` with
     /// outstanding pending calls, await `ToolResultSubmission`s on
-    /// `bus` (filtering by turn_id), build a continuation
+    /// `bus` (filtering by `turn_id`), build a continuation
     /// `GenerationRequest` with the assistant's partial text and the
     /// tool results appended, and re-launch the LLM with the same
-    /// turn_id. Speculation forwarders don't do this — a tool call
+    /// `turn_id`. Speculation forwarders don't do this — a tool call
     /// during speculation finalises the turn and falls back.
     pub fn with_tool_dispatch(mut self, bus: ToolResultBus, timeout: Duration) -> Self {
         self.tool_result_bus = Some(bus);
@@ -260,8 +260,7 @@ where
                     let now = Instant::now();
                     let due = self
                         .last_partial_at
-                        .map(|t| now.duration_since(t) >= PARTIAL_INTERVAL)
-                        .unwrap_or(true);
+                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_INTERVAL);
                     if due {
                         self.last_partial_at = Some(now);
                         let transcript = stt.transcribe(false)?;
@@ -334,8 +333,7 @@ where
                 let speech_started_at = self
                     .current_turn
                     .as_ref()
-                    .map(|t| t.speech_started_at)
-                    .unwrap_or(speech_ended_at);
+                    .map_or(speech_ended_at, |t| t.speech_started_at);
                 let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
 
                 if text.is_empty() {
@@ -391,11 +389,7 @@ where
                 emitted_at,
                 now,
             } => {
-                let changed = self
-                    .last_partial_text
-                    .as_deref()
-                    .map(|t| t != text)
-                    .unwrap_or(true);
+                let changed = self.last_partial_text.as_deref().is_none_or(|t| t != text);
                 if changed {
                     self.last_partial_text = Some(text.clone());
                     self.last_partial_changed_at = Some(now);
@@ -417,8 +411,7 @@ where
                     && self.speculation.is_none()
                     && self
                         .last_partial_changed_at
-                        .map(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
-                        .unwrap_or(false)
+                        .is_some_and(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
                 {
                     self.start_speculation(text).await?;
                 }
@@ -439,8 +432,7 @@ where
         let speech_started_at = self
             .current_turn
             .as_ref()
-            .map(|t| t.speech_started_at)
-            .unwrap_or_else(Instant::now);
+            .map_or_else(Instant::now, |t| t.speech_started_at);
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let commit_flag = Arc::new(AtomicBool::new(false));
@@ -526,7 +518,9 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     // so submissions that fire in response to a ToolCall event reach
     // a subscriber that already exists. (broadcast::send only delivers
     // to subscribers existing at send time.)
-    let mut tool_sub = tool_result_bus.as_ref().map(|b| b.subscribe());
+    let mut tool_sub = tool_result_bus
+        .as_ref()
+        .map(tokio::sync::broadcast::Sender::subscribe);
 
     tokio::spawn(async move {
         let mut current_request = initial_request;
@@ -791,7 +785,7 @@ struct SpeculationForwarderArgs {
 }
 
 /// The forwarder has two phases: Buffering (before commit/abort) and
-/// Passthrough (after commit). In Buffering it appends every LlmEvent
+/// Passthrough (after commit). In Buffering it appends every `LlmEvent`
 /// to a shared Vec. On the commit signal it drains the buffer and
 /// switches to Passthrough, emitting subsequent events directly.
 /// If the LLM finishes while still Buffering, the task waits on the
@@ -817,7 +811,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
         let mut committed = false;
         loop {
             tokio::select! {
-                _ = decision.notified() => {
+                () = decision.notified() => {
                     // Wake on commit OR abort — re-check flags at the
                     // top of the loop.
                     if abort_flag.load(Ordering::Relaxed) {
@@ -1157,7 +1151,7 @@ mod tests {
     async fn recv_non_probability(rx: &mut mpsc::Receiver<PipelineEvent>) -> Option<PipelineEvent> {
         loop {
             match rx.recv().await? {
-                PipelineEvent::SpeechProbability { .. } => continue,
+                PipelineEvent::SpeechProbability { .. } => {}
                 other => return Some(other),
             }
         }
@@ -1187,7 +1181,7 @@ mod tests {
 
         match recv_non_probability(&mut rx).await.unwrap() {
             PipelineEvent::FinalTranscript { text, .. } => assert_eq!(text, "Hello machine"),
-            other => panic!("Expected FinalTranscript, got {:?}", other),
+            other => panic!("Expected FinalTranscript, got {other:?}"),
         }
         assert!(matches!(
             recv_non_probability(&mut rx).await.unwrap(),
@@ -1343,10 +1337,10 @@ mod tests {
         assert_eq!(metrics_after_barge, 0);
     }
 
-    /// Manually drives process_audio in (true, Speech) repeatedly with
+    /// Manually drives `process_audio` in (true, Speech) repeatedly with
     /// elapsed time between calls to simulate a stable partial, then
     /// transitions to (true, Silence) with the same text as final.
-    /// Speculation should hit; TurnMetrics.speculation_hit = Some(true).
+    /// Speculation should hit; `TurnMetrics.speculation_hit` = Some(true).
     #[tokio::test]
     async fn speculation_hit_commits_and_drains_buffered_tokens() {
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
@@ -1405,8 +1399,7 @@ mod tests {
             .collect();
         assert!(
             token_texts.contains(&"Hi"),
-            "buffered speculation tokens should be drained to event stream, got {:?}",
-            token_texts
+            "buffered speculation tokens should be drained to event stream, got {token_texts:?}"
         );
     }
 }

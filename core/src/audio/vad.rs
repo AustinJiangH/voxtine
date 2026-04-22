@@ -3,7 +3,7 @@
 //! Silero v5 expects 16 kHz mono PCM in 512-sample frames. Each `process()`
 //! call ingests one chunk, runs ONNX inference, applies hysteresis, and
 //! returns the current `VadState` (Silence/Speech). Transition detection
-//! (SpeechStarted / SpeechEnded events) is performed by the pipeline by
+//! (`SpeechStarted` / `SpeechEnded` events) is performed by the pipeline by
 //! comparing successive states.
 //!
 //! Inputs to the ONNX graph:
@@ -100,14 +100,14 @@ impl VadEngine {
     /// Run one Silero frame and return the speech probability in [0, 1].
     /// Mutates `lstm_state` to carry recurrent state forward.
     fn score_frame(&mut self, samples: &[f32]) -> Result<f32> {
-        let frame: Vec<f32> = if samples.len() == SILERO_FRAME_SAMPLES {
-            samples.to_vec()
-        } else if samples.len() > SILERO_FRAME_SAMPLES {
-            samples[..SILERO_FRAME_SAMPLES].to_vec()
-        } else {
-            let mut padded = samples.to_vec();
-            padded.resize(SILERO_FRAME_SAMPLES, 0.0);
-            padded
+        let frame: Vec<f32> = match samples.len().cmp(&SILERO_FRAME_SAMPLES) {
+            std::cmp::Ordering::Equal => samples.to_vec(),
+            std::cmp::Ordering::Greater => samples[..SILERO_FRAME_SAMPLES].to_vec(),
+            std::cmp::Ordering::Less => {
+                let mut padded = samples.to_vec();
+                padded.resize(SILERO_FRAME_SAMPLES, 0.0);
+                padded
+            }
         };
 
         // Tensor::from_array accepts a (shape, Vec<T>) tuple — no ndarray needed.
@@ -115,7 +115,7 @@ impl VadEngine {
             .context("build input tensor")?;
         let state_tensor = Tensor::from_array(([2_i64, 1, 128], self.lstm_state.clone()))
             .context("build state tensor")?;
-        let sr_tensor = Tensor::from_array(([1_i64], vec![self.config.sample_rate as i64]))
+        let sr_tensor = Tensor::from_array(([1_i64], vec![i64::from(self.config.sample_rate)]))
             .context("build sr tensor")?;
 
         let outputs = self.session.run(ort::inputs![

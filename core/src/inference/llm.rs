@@ -250,7 +250,7 @@ impl SentenceAccumulator {
 
     pub fn push(&mut self, token: &str) -> Option<String> {
         self.buf.push_str(token);
-        if let Some(idx) = self.buf.rfind(|c: char| matches!(c, '.' | '!' | '?')) {
+        if let Some(idx) = self.buf.rfind(['.', '!', '?']) {
             let cut = idx + 1;
             let sentence: String = self.buf.drain(..cut).collect();
             let trimmed = sentence.trim().to_string();
@@ -297,6 +297,7 @@ impl MistralEngine {
 
 impl LlmProvider for MistralEngine {
     fn capabilities(&self) -> Capabilities {
+        #[allow(clippy::used_underscore_binding)]
         Capabilities {
             backend: "mock",
             model_name: "mistral-mock".into(),

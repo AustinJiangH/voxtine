@@ -1,7 +1,7 @@
 //! CPAL-backed audio capture and the generic `AudioSource` trait.
 //!
 //! `AudioSource` is the plug-point for any audio ingress: a microphone
-//! via CPAL, a WebSocket stream from Twilio's ConversationRelay, a WAV
+//! via CPAL, a WebSocket stream from Twilio's `ConversationRelay`, a WAV
 //! file replayed for tests, a synthetic generator. Implementations push
 //! `AudioFrame`s into an mpsc sender that the engine owns.
 
@@ -68,7 +68,7 @@ impl CpalAudioSource {
         let supported = device
             .default_input_config()
             .context("Failed to get default input config")?;
-        log::info!("Default input config: {:?}", supported);
+        log::info!("Default input config: {supported:?}");
 
         Ok(Self {
             device,
@@ -112,7 +112,7 @@ impl CpalAudioSource {
             .context("frame_tx must be set before building stream")?;
         let sample_rate = self.supported.sample_rate().0;
         let channels = self.supported.channels() as usize;
-        let err_fn = |err| log::error!("Audio stream error: {}", err);
+        let err_fn = |err| log::error!("Audio stream error: {err}");
 
         let stream = match self.supported.sample_format() {
             SampleFormat::I16 => self.device.build_input_stream(
@@ -120,7 +120,7 @@ impl CpalAudioSource {
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if is_capturing.load(Ordering::Relaxed) {
                         let samples =
-                            downmix_to_mono(data, channels, |s| s as f32 / i16::MAX as f32);
+                            downmix_to_mono(data, channels, |s| f32::from(s) / f32::from(i16::MAX));
                         let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
                 },
@@ -143,7 +143,7 @@ impl CpalAudioSource {
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
                     if is_capturing.load(Ordering::Relaxed) {
                         let samples = downmix_to_mono(data, channels, |s| {
-                            (s as i32 - 32_768) as f32 / 32_768.0
+                            (i32::from(s) - 32_768) as f32 / 32_768.0
                         });
                         let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
@@ -151,7 +151,7 @@ impl CpalAudioSource {
                 err_fn,
                 None,
             ),
-            other => anyhow::bail!("Unsupported sample format: {:?}", other),
+            other => anyhow::bail!("Unsupported sample format: {other:?}"),
         };
 
         stream.context("Failed to build audio stream")
@@ -218,7 +218,7 @@ mod tests {
         let devices = CpalAudioSource::list_devices();
         match devices {
             Ok(list) => log::info!("Found {} audio devices", list.len()),
-            Err(e) => log::warn!("Failed to list audio devices: {}", e),
+            Err(e) => log::warn!("Failed to list audio devices: {e}"),
         }
     }
 

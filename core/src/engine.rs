@@ -3,7 +3,7 @@
 //! The four inference stages (VAD / STT / LLM / TTS) are generic
 //! parameters. Audio I/O — the capture source and playback sink — flows
 //! through `Box<dyn AudioSource>` and `Arc<dyn AudioSink>`, so the same
-//! engine drives a CPAL mic/speakers pair today, a Twilio ConversationRelay
+//! engine drives a CPAL mic/speakers pair today, a Twilio `ConversationRelay`
 //! pair tomorrow, and a pair of test harness stubs in CI. The convenience
 //! `cpal_defaults()` wires up the CPAL pair and handles the keep-alive
 //! dance for the playback stream.
@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 
 /// Capacity of the event broadcast channel. Subscribers that fall
 /// further behind than this drop intermediate events with `Lagged` —
-/// fine for high-rate signals (SpeechProbability) where only the
+/// fine for high-rate signals (`SpeechProbability`) where only the
 /// latest value matters; consumers that need every event should keep
 /// up or use a dedicated mpsc bridge.
 const EVENT_BROADCAST_CAPACITY: usize = 256;
@@ -315,6 +315,7 @@ where
                 // shape they always did. Probability stream isn't
                 // surfaced through AgentHandler — frontends that want
                 // it should subscribe to the broadcast.
+                #[allow(clippy::match_same_arms)]
                 match &ev {
                     PipelineEvent::SpeechProbability { .. } => {}
                     PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),
@@ -696,8 +697,8 @@ mod tests {
         engine.shutdown().expect("clean shutdown");
     }
 
-    /// Stateful mock: first call emits a ToolCall + Finished{ToolCall};
-    /// subsequent calls emit normal text + Finished{EndOfStream}. Lets
+    /// Stateful mock: first call emits a `ToolCall` + `Finished{ToolCall}`;
+    /// subsequent calls emit normal text + `Finished{EndOfStream}`. Lets
     /// the dispatch round-trip be exercised end-to-end.
     struct ToolThenAnswerLlm {
         call_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -762,8 +763,8 @@ mod tests {
         use std::sync::Mutex as StdMutex;
 
         /// Handler that, on each tool call, submits a canned result via
-        /// the AgentContext. Simulates a real handler doing async work
-        /// — tokio::spawn so the submission isn't strictly inline.
+        /// the `AgentContext`. Simulates a real handler doing async work
+        /// — `tokio::spawn` so the submission isn't strictly inline.
         struct EchoToolHandler {
             seen: Arc<StdMutex<Vec<(u64, String)>>>,
         }
@@ -851,8 +852,7 @@ mod tests {
                 final_reason,
                 Some(crate::inference::llm::FinishReason::EndOfStream)
             ),
-            "final Finished should be EndOfStream, got {:?}",
-            final_reason
+            "final Finished should be EndOfStream, got {final_reason:?}"
         );
         assert!(
             matches!(
@@ -923,8 +923,7 @@ mod tests {
                 error_finish,
                 Some(crate::inference::llm::FinishReason::Error(_))
             ),
-            "expected Finished{{Error}} on tool timeout, got {:?}",
-            error_finish
+            "expected Finished{{Error}} on tool timeout, got {error_finish:?}"
         );
         engine.shutdown().expect("clean shutdown");
     }
@@ -970,7 +969,7 @@ mod tests {
             probabilities.len()
         );
         for p in &probabilities {
-            assert!((0.0..=1.0).contains(p), "probability out of range: {}", p);
+            assert!((0.0..=1.0).contains(p), "probability out of range: {p}");
         }
 
         engine.shutdown().expect("clean shutdown");
@@ -1030,7 +1029,7 @@ mod tests {
         }
         assert_eq!(started, 1, "expected exactly one TtsSynthesisStarted");
         assert_eq!(completed, 1, "expected exactly one TtsSentenceCompleted");
-        assert!(chunks >= 3, "expected ≥3 chunk events, got {}", chunks);
+        assert!(chunks >= 3, "expected ≥3 chunk events, got {chunks}");
 
         engine.shutdown().expect("clean shutdown");
     }
@@ -1067,15 +1066,9 @@ mod tests {
                 break;
             }
             tokio::select! {
-                ev = a.recv() => match ev {
-                    Ok(_) => a_count += 1,
-                    Err(_) => {}
-                },
-                ev = b.recv() => match ev {
-                    Ok(_) => b_count += 1,
-                    Err(_) => {}
-                },
-                _ = tokio::time::sleep(remaining) => break,
+                ev = a.recv() => if ev.is_ok() { a_count += 1; },
+                ev = b.recv() => if ev.is_ok() { b_count += 1; },
+                () = tokio::time::sleep(remaining) => break,
             }
         }
         // Both subscribers should have received the same number of

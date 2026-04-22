@@ -3,7 +3,7 @@
 //! Parallel to `engine::EngineBuilder` but wires a `Brain` into the
 //! `BrainPipeline` instead of an `LlmProvider` into the main
 //! `Pipeline`. Shares the audio I/O, event broadcast, TTS worker, and
-//! AgentHandler dispatch machinery — the only divergence is what
+//! `AgentHandler` dispatch machinery — the only divergence is what
 //! drives response generation.
 
 use crate::audio::vad::VadProvider;
@@ -186,6 +186,7 @@ where
                         break;
                     }
                 }
+                #[allow(clippy::match_same_arms)]
                 match &ev {
                     PipelineEvent::SpeechProbability { .. } => {}
                     PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),

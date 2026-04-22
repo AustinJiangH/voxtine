@@ -192,7 +192,7 @@ mod tests {
         assert!(!audio.samples.is_empty());
         assert_eq!(audio.sample_rate, 16_000);
         for s in audio.samples.iter() {
-            assert!((-0.5..=0.5).contains(s), "sample out of range: {}", s);
+            assert!((-0.5..=0.5).contains(s), "sample out of range: {s}");
         }
     }
 

@@ -240,7 +240,7 @@ mod tests {
         brain.respond("hi".into(), tx, abort).unwrap();
 
         let mut chunks = 0;
-        while let Some(_) = rx.recv().await {
+        while rx.recv().await.is_some() {
             chunks += 1;
         }
         // MistralEngine checks abort per-token and exits; some chunks
@@ -248,8 +248,7 @@ mod tests {
         // stream ends cleanly rather than runs to the full 9 tokens.
         assert!(
             chunks < 9,
-            "abort should truncate the output (got {})",
-            chunks
+            "abort should truncate the output (got {chunks})"
         );
     }
 
