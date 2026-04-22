@@ -16,7 +16,7 @@ pub use buffer::{AudioBuffer, RingBuffer};
 pub use driver::{AudioDriverConfig, AudioSource, CpalAudioSource};
 pub use playback::{AudioSink, CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
 pub use processor::{AudioProcessor, AudioProcessorConfig};
-pub use resampler::Resampler;
+pub use resampler::{Resampler, ResamplingAudioSource};
 pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};
 
 /// Audio format specifications

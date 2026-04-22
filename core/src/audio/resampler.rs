@@ -37,7 +37,10 @@
 //! A final `flush()` drains whatever tail the carry holds by feeding
 //! enough zeros to push the last real input through the filter.
 
+use crate::audio::driver::AudioSource;
+use crate::media::AudioFrame;
 use anyhow::{bail, Result};
+use tokio::sync::mpsc;
 
 /// Streaming fractional-rate resampler for mono `f32` PCM.
 ///
@@ -317,6 +320,162 @@ fn build_polyphase_fir(n: usize, up: usize, cutoff_normalised: f32) -> Vec<f32> 
     phases
 }
 
+/// `AudioSource` adapter that resamples the inner source's frames on
+/// the fly.
+///
+/// The engine queries `sample_rate()` once up-front to learn what rate
+/// downstream stages (VAD, STT) will see. We report `target_rate`,
+/// wrap the `inner.start(tx)` hand-off so the inner source writes into
+/// a private mpsc, and spawn a forwarder task that runs the
+/// [`Resampler`] on every incoming frame before re-emitting it at the
+/// target rate.
+///
+/// When the inner source's native rate already matches `target_rate`,
+/// [`ResamplingAudioSource::wrap_if_needed`] returns the inner source
+/// un-wrapped so the hot path is identical to pre-adapter.
+///
+/// # Why mpsc-bridged
+///
+/// CPAL delivers frames from its own callback thread, so the raw
+/// inner-source sender must stay `Send`. We can't do the resampling
+/// inline in the CPAL callback without marshalling the `Resampler`
+/// state into that thread; easier to put it on a tokio task where
+/// it's local and the callback just dumps into a channel.
+///
+/// Frames arrive timestamped with `Instant::now()` from the inner
+/// source; we preserve the timestamp of the first sample in each
+/// incoming buffer and re-apply it to the resampled frame so the
+/// latency spine stays honest.
+pub struct ResamplingAudioSource<S: AudioSource> {
+    inner: S,
+    target_rate: u32,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<S: AudioSource + Send> ResamplingAudioSource<S> {
+    /// Wrap `inner` in an adapter that re-emits its frames at `target_rate`.
+    pub fn new(inner: S, target_rate: u32) -> Self {
+        Self {
+            inner,
+            target_rate,
+            forwarder: None,
+        }
+    }
+
+    /// Convenience constructor: if `inner.sample_rate() == target_rate`,
+    /// returns the inner source boxed as-is (zero overhead); otherwise
+    /// wraps in a `ResamplingAudioSource`.
+    pub fn wrap_if_needed(inner: S, target_rate: u32) -> Box<dyn AudioSource>
+    where
+        S: 'static,
+    {
+        if inner.sample_rate() == target_rate {
+            Box::new(inner)
+        } else {
+            Box::new(Self::new(inner, target_rate))
+        }
+    }
+}
+
+impl<S: AudioSource + Send> AudioSource for ResamplingAudioSource<S> {
+    fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()> {
+        let input_rate = self.inner.sample_rate();
+        let target_rate = self.target_rate;
+
+        // Passthrough path: skip the resampler + forwarder task
+        // altogether. The inner source writes directly to the engine's
+        // channel.
+        if input_rate == target_rate {
+            return self.inner.start(tx);
+        }
+
+        let mut resampler = Resampler::new(input_rate, target_rate)?;
+
+        // Private channel between the inner source and our forwarder.
+        // Capacity mirrors the engine's audio_rx (64); short enough to
+        // apply back-pressure if the forwarder stalls.
+        let (inner_tx, mut inner_rx) = mpsc::channel::<AudioFrame>(64);
+
+        // Spawn before starting so the receiver is live when the
+        // inner source begins producing frames.
+        let forwarder = tokio::spawn(async move {
+            while let Some(frame) = inner_rx.recv().await {
+                if frame.channels > 1 {
+                    // Core assumption: frames entering the pipeline are
+                    // mono. Capture drivers downmix. Log loudly if an
+                    // adapter-level frame slipped through multi-channel
+                    // and skip resampling (forwarding verbatim would be
+                    // worse — it'd ruin the sample rate assumption).
+                    log::warn!(
+                        "resampler adapter: dropping {} ch frame (expected mono)",
+                        frame.channels
+                    );
+                    continue;
+                }
+                if frame.sample_rate != input_rate {
+                    log::warn!(
+                        "resampler adapter: frame rate {} != expected {}; passing through",
+                        frame.sample_rate,
+                        input_rate
+                    );
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let ts = frame.timestamp;
+                let resampled = resampler.process(&frame.samples);
+                if resampled.is_empty() {
+                    continue;
+                }
+                let mut out_frame = AudioFrame::new_mono(resampled, target_rate);
+                // Preserve the original wall-clock mark so latency
+                // metrics keep measuring mic-to-outcome, not
+                // mic+forwarder-to-outcome.
+                out_frame.timestamp = ts;
+                if tx.send(out_frame).await.is_err() {
+                    break;
+                }
+            }
+            // Channel closed → inner source stopped. Drain the FIR tail
+            // so the last real samples make it through. Best-effort:
+            // if the engine receiver is already gone, the send fails
+            // and we exit.
+            let tail = resampler.flush();
+            if !tail.is_empty() {
+                let _ = tx.send(AudioFrame::new_mono(tail, target_rate)).await;
+            }
+        });
+
+        self.forwarder = Some(forwarder);
+        self.inner.start(inner_tx)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        let r = self.inner.stop();
+        if let Some(h) = self.forwarder.take() {
+            // Dropping our copy of `inner_tx` happens implicitly when
+            // `inner.stop()` drops the source's held sender — the
+            // forwarder task observes the closed channel and finishes
+            // on its own. Abort as a belt-and-braces measure so a
+            // misbehaving inner source can't leak the task.
+            h.abort();
+        }
+        r
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.inner.is_capturing()
+    }
+
+    /// The adapter advertises the target rate, not the inner native
+    /// rate. This is the whole point of wrapping.
+    fn sample_rate(&self) -> u32 {
+        self.target_rate
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +649,107 @@ mod tests {
         assert_eq!(reduce_fraction(16_000, 44_100), (160, 441));
         assert_eq!(reduce_fraction(48_000, 16_000), (3, 1));
         assert_eq!(reduce_fraction(16_000, 16_000), (1, 1));
+    }
+
+    // ------------------------------------------------------------------
+    // ResamplingAudioSource adapter tests
+    // ------------------------------------------------------------------
+
+    use crate::audio::test_support::ChannelSource;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adapter_advertises_target_rate_not_inner_rate() {
+        let (inner, _feed) = ChannelSource::new(48_000);
+        let wrapped = ResamplingAudioSource::new(inner, 16_000);
+        assert_eq!(wrapped.sample_rate(), 16_000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wrap_if_needed_returns_inner_when_rates_match() {
+        let (inner, _feed) = ChannelSource::new(16_000);
+        let wrapped = ResamplingAudioSource::wrap_if_needed(inner, 16_000);
+        assert_eq!(wrapped.sample_rate(), 16_000);
+        // No way to observe "is an adapter?" directly without
+        // downcasting, but we can at least confirm the sample_rate path
+        // behaves as if unchanged and the object constructs without
+        // spawning a task (no tokio runtime issues in the non-async
+        // drop path).
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adapter_resamples_48k_input_to_16k_output_frames() {
+        let (inner, feed) = ChannelSource::new(48_000);
+        let mut wrapped = ResamplingAudioSource::new(inner, 16_000);
+
+        let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
+        wrapped.start(tx).unwrap();
+
+        // Push a 480-sample (10 ms) 1 kHz sine at 48 kHz.
+        let samples = sine(1000.0, 48_000, 4_800);
+        feed.push(AudioFrame::new_mono(samples, 48_000))
+            .await
+            .unwrap();
+
+        // Collect frames until we see the resampled output. Allow a
+        // couple of polls in case the forwarder takes a tick to run.
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Some(f)) => {
+                    received.push(f);
+                    // 4800 inputs @ 48k → ~1600 outputs @ 16k. Once
+                    // we've got most of it, stop.
+                    let total: usize = received.iter().map(|f| f.samples.len()).sum();
+                    if total >= 1_500 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        assert!(
+            !received.is_empty(),
+            "adapter produced no frames for 48→16 conversion"
+        );
+        for f in &received {
+            assert_eq!(
+                f.sample_rate, 16_000,
+                "adapter must re-emit frames at target rate"
+            );
+            assert_eq!(f.channels, 1);
+        }
+        let total: usize = received.iter().map(|f| f.samples.len()).sum();
+        // 4800 @ 48k in → ~1600 @ 16k out.
+        assert!(
+            (total as i64 - 1_600).abs() < 50,
+            "expected ~1600 output samples, got {total}"
+        );
+
+        wrapped.stop().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adapter_passthrough_when_rates_match_preserves_frame() {
+        let (inner, feed) = ChannelSource::new(16_000);
+        let mut wrapped = ResamplingAudioSource::new(inner, 16_000);
+
+        let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
+        wrapped.start(tx).unwrap();
+
+        let orig = AudioFrame::new_mono(vec![0.1, 0.2, 0.3], 16_000);
+        feed.push(orig.clone()).await.unwrap();
+
+        let got = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            .await
+            .expect("frame")
+            .expect("frame");
+        assert_eq!(got.sample_rate, 16_000);
+        assert_eq!(&*got.samples, &[0.1, 0.2, 0.3]);
+        // Same timestamp (it's the literal clone in passthrough).
+        assert_eq!(got.timestamp, orig.timestamp);
+
+        wrapped.stop().unwrap();
     }
 }
