@@ -22,9 +22,19 @@
 //! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
 //! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
 //! | `VOIXTIN_DEMO_TTS`      | `piper` if voice file exists, else `sine`       |
+//! | `VOIXTIN_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
+//! | `VOIXTIN_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
 //!
 //! Per-file env vars may hold either an absolute path (used as-is)
 //! or a relative path (joined under the resolved models root).
+//!
+//! If the demo prints `silero: last ~1s max_prob=0.05` style lines
+//! without ever firing `[pipeline] speech started`, your mic is too
+//! quiet for Silero's default 0.8 start threshold. Drop it:
+//!
+//! ```bash
+//! VOIXTIN_VAD_START=0.4 cargo demo
+//! ```
 //!
 //! Download targets (HuggingFace / GitHub direct):
 //!
@@ -133,6 +143,19 @@ impl ModelPaths {
                  docstring for download sources.",
                 missing.join("\n")
             );
+        }
+    }
+}
+
+/// Parse a float from an env var; `None` if unset, empty, or unparseable
+/// (with a one-line warning in the last case so typos surface).
+fn parse_env_f32(var: &str) -> Option<f32> {
+    let raw = env::var(var).ok()?;
+    match raw.trim().parse::<f32>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("[warn] {var}={raw:?} is not a number; ignoring");
+            None
         }
     }
 }
@@ -257,6 +280,8 @@ async fn main() -> Result<()> {
     let vad = VadChoice::Silero {
         model: paths.vad_file.to_string_lossy().into_owned(),
         sample_rate: 16_000,
+        start_threshold: parse_env_f32("VOIXTIN_VAD_START"),
+        end_threshold: parse_env_f32("VOIXTIN_VAD_END"),
     };
     let stt = SttChoice::WhisperOnnx {
         model: paths.whisper_dir.to_string_lossy().into_owned(),

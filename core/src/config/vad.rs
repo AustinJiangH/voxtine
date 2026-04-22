@@ -36,6 +36,12 @@ pub enum VadChoice {
         /// paths pass through.
         model: String,
         sample_rate: u32,
+        /// Speech-start probability threshold. `None` → 0.8 (Silero
+        /// upstream default). Lower it (e.g. 0.5) if the mic is quiet
+        /// and the probability never crosses the default.
+        start_threshold: Option<f32>,
+        /// Speech-end probability threshold. `None` → 0.3.
+        end_threshold: Option<f32>,
     },
 }
 
@@ -48,13 +54,18 @@ impl VadChoice {
             } => Ok(VadBackend::Energy(
                 EnergyVad::new(*sample_rate).with_threshold(*threshold),
             )),
-            VadChoice::Silero { model, sample_rate } => {
+            VadChoice::Silero {
+                model,
+                sample_rate,
+                start_threshold,
+                end_threshold,
+            } => {
                 let path = resolver.resolve(model)?;
                 let engine = VadEngine::new(VadConfig {
                     model_path: path.to_string_lossy().into_owned(),
                     sample_rate: *sample_rate,
-                    start_threshold: 0.8,
-                    end_threshold: 0.3,
+                    start_threshold: start_threshold.unwrap_or(0.8),
+                    end_threshold: end_threshold.unwrap_or(0.3),
                     min_silence_duration_ms: 400,
                     min_speech_frames: 2,
                 })?;
@@ -93,6 +104,8 @@ mod tests {
         let choice = VadChoice::Silero {
             model: "nonexistent.onnx".into(),
             sample_rate: 16_000,
+            start_threshold: None,
+            end_threshold: None,
         };
         let resolver = ModelResolver::empty();
         assert!(choice.build(&resolver).is_err());

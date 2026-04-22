@@ -79,6 +79,14 @@ pub struct VadEngine {
     lstm_state: Vec<f32>,
     consecutive_speech_frames: u32,
     silence_ms_accum: u32,
+    /// Rolling max probability over the last ~1 s window. Emitted at
+    /// info-level on each flush so operators can see "what's my mic
+    /// telling Silero right now" without enabling debug logging.
+    /// Dead code without this bookkeeping: the pipeline only signals
+    /// state transitions, so a quiet mic that never crosses
+    /// `start_threshold` looks identical to no audio at all.
+    window_max_prob: f32,
+    window_frames: u32,
 }
 
 impl VadEngine {
@@ -94,6 +102,8 @@ impl VadEngine {
             lstm_state: vec![0.0; 2 * 1 * 128],
             consecutive_speech_frames: 0,
             silence_ms_accum: 0,
+            window_max_prob: 0.0,
+            window_frames: 0,
         })
     }
 
@@ -182,6 +192,24 @@ impl VadProvider for VadEngine {
             );
         }
         let prob = self.score_frame(&frame.samples)?;
+
+        // Info-level heartbeat: max prob over a ~1-second rolling
+        // window. Lets operators see whether the mic is actually
+        // feeding Silero anything above 0 without the noise of a
+        // per-frame trace log. Target ~1 s at 32 ms/frame ≈ 31 frames.
+        self.window_max_prob = self.window_max_prob.max(prob);
+        self.window_frames += 1;
+        if self.window_frames >= 31 {
+            log::info!(
+                "silero: last ~1s max_prob={:.3} state={:?} (start_thresh={:.2})",
+                self.window_max_prob,
+                self.state,
+                self.config.start_threshold
+            );
+            self.window_max_prob = 0.0;
+            self.window_frames = 0;
+        }
+
         Ok(VadDecision::new(self.update_state(prob), prob))
     }
 }
