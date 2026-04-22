@@ -44,7 +44,35 @@ impl Default for VadConfig {
 }
 
 /// Window size Silero v5 expects at 16 kHz.
+///
+/// Kept for back-compat with external callers; new code should call
+/// [`silero_chunk_samples`] which adapts to sample rate. Silero v5
+/// only supports two rates (8 kHz, 16 kHz) with FIXED chunk sizes:
+/// 256 samples at 8 kHz, 512 at 16 kHz.
 pub const SILERO_FRAME_SAMPLES: usize = 512;
+
+/// Chunk size Silero v5 expects for `sample_rate`. `512` at 16 kHz,
+/// `256` at 8 kHz. Other rates are not supported by Silero v5 — we
+/// fall back to the 16 kHz value (assuming the caller has resampled).
+pub fn silero_chunk_samples(sample_rate: u32) -> usize {
+    match sample_rate {
+        8_000 => 256,
+        _ => 512,
+    }
+}
+
+/// Context size Silero v5 prepends to each chunk. `64` at 16 kHz,
+/// `32` at 8 kHz. The context is the LAST `N` samples of the previous
+/// chunk; on first call it's zeros. Without this prefix, v5 outputs
+/// systematically depressed probabilities (peak ~0.3 for clean speech
+/// instead of 0.9+) — the model was trained expecting the context.
+/// See <https://github.com/snakers4/silero-vad/discussions/471>.
+pub fn silero_context_samples(sample_rate: u32) -> usize {
+    match sample_rate {
+        8_000 => 32,
+        _ => 64,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VadState {
@@ -77,6 +105,13 @@ pub struct VadEngine {
     state: VadState,
     /// Silero LSTM state (h, c) flattened: [2, 1, 128] = 256 floats.
     lstm_state: Vec<f32>,
+    /// Silero v5 context buffer — the last `silero_context_samples()`
+    /// samples of the previous chunk's input, prepended to the next
+    /// chunk before inference. Initialised to zeros for the first
+    /// call. v5 was trained expecting this prefix; omitting it is
+    /// what produces the "peak prob ~0.3 for clean speech" symptom
+    /// that prompted this fix.
+    context: Vec<f32>,
     consecutive_speech_frames: u32,
     silence_ms_accum: u32,
     /// Rolling max probability since the last heartbeat. Emitted at
@@ -101,11 +136,13 @@ impl VadEngine {
             .commit_from_file(&config.model_path)
             .context("Failed to load VAD model")?;
 
+        let context_len = silero_context_samples(config.sample_rate);
         Ok(Self {
             session,
             config,
             state: VadState::Silence,
             lstm_state: vec![0.0; 2 * 1 * 128],
+            context: vec![0.0; context_len],
             consecutive_speech_frames: 0,
             silence_ms_accum: 0,
             window_max_prob: 0.0,
@@ -114,20 +151,45 @@ impl VadEngine {
     }
 
     /// Run one Silero frame and return the speech probability in [0, 1].
-    /// Mutates `lstm_state` to carry recurrent state forward.
+    /// Mutates `lstm_state` and `context` to carry recurrent + context
+    /// state forward into the next call.
+    ///
+    /// Silero v5 input layout (16 kHz):
+    ///   `[ctx_64 | chunk_512]` → tensor shape `[1, 576]`
+    /// Silero v5 input layout (8 kHz):
+    ///   `[ctx_32 | chunk_256]` → tensor shape `[1, 288]`
     fn score_frame(&mut self, samples: &[f32]) -> Result<f32> {
-        let frame: Vec<f32> = match samples.len().cmp(&SILERO_FRAME_SAMPLES) {
+        let chunk_n = silero_chunk_samples(self.config.sample_rate);
+        let ctx_n = silero_context_samples(self.config.sample_rate);
+
+        // 1. Normalise the input chunk to exactly `chunk_n` samples.
+        let chunk: Vec<f32> = match samples.len().cmp(&chunk_n) {
             std::cmp::Ordering::Equal => samples.to_vec(),
-            std::cmp::Ordering::Greater => samples[..SILERO_FRAME_SAMPLES].to_vec(),
+            std::cmp::Ordering::Greater => samples[..chunk_n].to_vec(),
             std::cmp::Ordering::Less => {
                 let mut padded = samples.to_vec();
-                padded.resize(SILERO_FRAME_SAMPLES, 0.0);
+                padded.resize(chunk_n, 0.0);
                 padded
             }
         };
 
-        // Tensor::from_array accepts a (shape, Vec<T>) tuple — no ndarray needed.
-        let input_tensor = Tensor::from_array(([1_i64, SILERO_FRAME_SAMPLES as i64], frame))
+        // 2. Build the model input as `[context | chunk]`. On the
+        //    very first call `context` is all zeros; subsequent calls
+        //    carry the last `ctx_n` samples of the previous concat.
+        debug_assert_eq!(self.context.len(), ctx_n);
+        let total_n = ctx_n + chunk_n;
+        let mut full_input: Vec<f32> = Vec::with_capacity(total_n);
+        full_input.extend_from_slice(&self.context);
+        full_input.extend_from_slice(&chunk);
+
+        // 3. Save the new context BEFORE handing the buffer to ORT
+        //    (cheap clone of `ctx_n` floats; avoids holding onto the
+        //    tensor's owned buffer afterwards).
+        self.context
+            .copy_from_slice(&full_input[total_n - ctx_n..]);
+
+        // 4. Run the model.
+        let input_tensor = Tensor::from_array(([1_i64, total_n as i64], full_input))
             .context("build input tensor")?;
         let state_tensor = Tensor::from_array(([2_i64, 1, 128], self.lstm_state.clone()))
             .context("build state tensor")?;
@@ -140,8 +202,6 @@ impl VadEngine {
             "sr" => sr_tensor,
         ])?;
 
-        // `output` is the speech probability; `stateN` is the new recurrent state.
-        // try_extract_tensor returns (shape, &[T]).
         let (_, prob_slice) = outputs["output"].try_extract_tensor::<f32>()?;
         let prob = prob_slice.first().copied().unwrap_or(0.0);
 
@@ -155,7 +215,8 @@ impl VadEngine {
     }
 
     fn frame_duration_ms(&self) -> u32 {
-        (SILERO_FRAME_SAMPLES as u32 * 1000) / self.config.sample_rate
+        (silero_chunk_samples(self.config.sample_rate) as u32 * 1000)
+            / self.config.sample_rate
     }
 
     fn update_state(&mut self, prob: f32) -> VadState {
@@ -348,6 +409,22 @@ mod tests {
     }
 
     #[test]
+    fn silero_chunk_and_context_sizes() {
+        // Silero v5 spec: 16 kHz → 512+64, 8 kHz → 256+32. The pair of
+        // helpers must agree per the published model contract; getting
+        // these wrong is what produced the "peak prob ~0.3 for clean
+        // speech" symptom that motivated the v5 context fix.
+        assert_eq!(silero_chunk_samples(16_000), 512);
+        assert_eq!(silero_context_samples(16_000), 64);
+        assert_eq!(silero_chunk_samples(8_000), 256);
+        assert_eq!(silero_context_samples(8_000), 32);
+        // Unsupported rates fall back to the 16 kHz pairing on the
+        // assumption the caller has resampled.
+        assert_eq!(silero_chunk_samples(48_000), 512);
+        assert_eq!(silero_context_samples(48_000), 64);
+    }
+
+    #[test]
     fn energy_vad_silent_stays_silent() {
         let mut vad = EnergyVad::new(16_000);
         assert_eq!(
@@ -410,7 +487,8 @@ mod tests {
     }
     impl VadEngineNoSession {
         fn frame_ms(&self) -> u32 {
-            (SILERO_FRAME_SAMPLES as u32 * 1000) / self.config.sample_rate
+            (silero_chunk_samples(self.config.sample_rate) as u32 * 1000)
+                / self.config.sample_rate
         }
         fn update(&mut self, prob: f32) -> VadState {
             let frame_ms = self.frame_ms();
