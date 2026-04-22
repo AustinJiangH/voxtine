@@ -36,10 +36,12 @@ pub enum SttBackend {
     #[cfg(feature = "stt-whisper-cpp")]
     WhisperCpp(WhisperEngine),
     /// Whisper on the ONNX Runtime. Gated behind `stt-whisper-onnx`.
-    /// Currently a skeleton — see
-    /// [`crate::inference::stt_whisper_onnx`].
+    /// Boxed because `WhisperOnnxEngine` carries two `ort::Session`s
+    /// plus a tokenizer plus cached filterbank/window buffers — the
+    /// inline size would dominate every `SttBackend` (`Mock`
+    /// especially), so we heap-allocate it.
     #[cfg(feature = "stt-whisper-onnx")]
-    WhisperOnnx(WhisperOnnxEngine),
+    WhisperOnnx(Box<WhisperOnnxEngine>),
 }
 
 impl SttProvider for SttBackend {
@@ -101,13 +103,15 @@ pub enum SttChoice {
         initial_prompt: Option<String>,
     },
     /// Whisper on ONNX Runtime. Gated behind `stt-whisper-onnx`.
-    /// Currently a skeleton; `initial_prompt` is parsed but ignored
-    /// until the decoder loop lands.
+    /// Resolves to a directory containing the encoder + decoder ONNX
+    /// files and `tokenizer.json`. `initial_prompt` doubles as a
+    /// language hint: a leading `lang=xx` (e.g. `"lang=en please"`)
+    /// selects the Whisper language token; otherwise defaults to
+    /// English.
     #[cfg(feature = "stt-whisper-onnx")]
     WhisperOnnx {
         /// Model key passed through [`ModelResolver`] to find the ONNX
-        /// file(s). A real implementation resolves to a directory
-        /// containing the encoder + decoder splits.
+        /// directory.
         model: String,
         sample_rate: u32,
         /// Accepted for forward compatibility — ORT device selection
@@ -149,22 +153,14 @@ impl SttChoice {
                 use_gpu,
                 initial_prompt,
             } => {
-                // Route the model name through the resolver for parity
-                // with the whisper.cpp branch, but don't fail on an
-                // unresolved path: the skeleton doesn't load a model
-                // yet and erroring here would gate every default test
-                // on a real ONNX file.
-                let resolved = resolver
-                    .resolve(model)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| model.clone());
+                let resolved = resolver.resolve(model)?;
                 let engine = WhisperOnnxEngine::new(SttConfig {
-                    model_path: resolved,
+                    model_path: resolved.to_string_lossy().into_owned(),
                     sample_rate: *sample_rate,
                     use_gpu: *use_gpu,
                     initial_prompt: initial_prompt.clone(),
                 })?;
-                Ok(SttBackend::WhisperOnnx(engine))
+                Ok(SttBackend::WhisperOnnx(Box::new(engine)))
             }
         }
     }

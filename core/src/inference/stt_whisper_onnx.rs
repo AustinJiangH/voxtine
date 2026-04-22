@@ -342,12 +342,19 @@ impl WhisperOnnxEngine {
                     dir
                 )
             })?;
+        // Prefer the non-merged decoder. The merged export requires
+        // correctly-shaped `past_key_values.*` tensors + a bool
+        // `use_cache_branch` input; plumbing KV-cache reuse is tracked
+        // as a follow-up optimisation. Until then the non-merged
+        // decoder is the reliable path. `decoder_model_merged.onnx`
+        // is kept as a last-resort fallback for model directories
+        // that ship only the merged variant.
         let decoder_path = resolve_first_existing(
             dir,
             &[
-                "decoder_model_merged.onnx",
                 "decoder_model.onnx",
                 "decoder.onnx",
+                "decoder_model_merged.onnx",
             ],
         )
         .ok_or_else(|| {
@@ -500,9 +507,11 @@ impl WhisperOnnxEngine {
 
             if has_use_cache_branch {
                 // `false` -> run the non-cached branch of the merged
-                // decoder. This path feeds the full prefix on every
-                // step, so the cache branch isn't meaningful.
-                let v = Tensor::from_array(([1_i64], vec![0_u8])).context("build use_cache_branch")?;
+                // decoder. HF's merged Whisper export types this input
+                // as `tensor(bool)`; feeding a `u8` triggers an ORT
+                // dtype-mismatch error at runtime.
+                let v = Tensor::from_array(([1_i64], vec![false]))
+                    .context("build use_cache_branch")?;
                 inputs.push(("use_cache_branch".into(), v.into()));
             }
 
