@@ -4,19 +4,37 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-# Default: only the canned-token mock LLM is linked. Real backends
-# opt in via their own features. See [[2026-04-21 LLM Backend
-# Selection]] in the design docs for the per-platform strategy.
-default = ["llm-mock"]
+# Default: canned-token mock LLM + ONNX-backed Whisper STT. The
+# whisper.cpp backend is opt-in (see `stt-whisper-cpp`) because it
+# statically links ggml, which collides with `llama-cpp-2`'s copy
+# of ggml at link time on MSVC.
+default = ["llm-mock", "stt-whisper-onnx"]
 
 # LLM backends. Each gates both the corresponding `LlmChoice` variant
 # in `config::llm` and (eventually) the dep that implements it. Today
-# only `llm-mock` activates anything; the others are placeholders so
-# downstream consumers can start depending on the feature names.
+# only `llm-mock` and `llm-llama-cpp` activate anything; the others are
+# placeholders so downstream consumers can start depending on the
+# feature names.
 llm-mock = []
 llm-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs"]
 llm-mlx = []
 llm-openvino = []
+
+# STT backends.
+#
+# * `stt-whisper-onnx` — default. Uses `ort` (already in the dep tree
+#   for Silero VAD) so no new C++ toolchain requirements. Ships today
+#   as a skeleton that wires a Whisper-ONNX model path through the
+#   pipeline and returns empty transcripts; real encoder/decoder plumbing
+#   is deferred (see `inference::stt_whisper_onnx`). Safe to combine
+#   with `llm-llama-cpp` — the two share the same ONNX Runtime, no
+#   static ggml.
+# * `stt-whisper-cpp` — opt-in. The legacy `whisper-rs` path. Pulls in
+#   a private copy of ggml; **cannot coexist with `llm-llama-cpp`** in
+#   the same binary without link errors. Kept available for users who
+#   only need STT and accept the tradeoff.
+stt-whisper-onnx = []
+stt-whisper-cpp = ["dep:whisper-rs"]
 
 [dependencies]
 tokio.workspace = true
@@ -26,8 +44,10 @@ serde_json.workspace = true
 log.workspace = true
 
 cpal = "0.15"
-whisper-rs = "0.16.0"
-ort = "2.0.0-rc.12" # Silero VAD
+# whisper.cpp backend (gated behind `stt-whisper-cpp`). Optional to keep
+# ggml out of the default binary so `llm-llama-cpp` links cleanly.
+whisper-rs = { version = "0.16.0", optional = true }
+ort = "2.0.0-rc.12" # Silero VAD + (skeleton) Whisper ONNX
 mistralrs = "0.8.1"
 async-trait = "0.1"
 # llama.cpp backend (gated behind `llm-llama-cpp`). `default-features = false`

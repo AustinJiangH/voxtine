@@ -3,4 +3,8 @@ pub mod brain;
 pub mod llama_cpp;
 pub mod llm;
 pub mod stt;
+#[cfg(feature = "stt-whisper-cpp")]
+pub mod stt_whisper_cpp;
+#[cfg(feature = "stt-whisper-onnx")]
+pub mod stt_whisper_onnx;
 pub mod tts;
