@@ -39,14 +39,6 @@
 //!
 //! # Caveats
 //!
-//! - **Sample-rate mismatch.** The capture device runs at its native
-//!   rate (48 kHz on most laptops). Whisper expects 16 kHz. Core
-//!   doesn't yet resample between capture and STT, so Whisper sees
-//!   pitched-up, time-compressed samples and produces near-gibberish
-//!   transcripts. This demo is valuable to prove the plumbing closes
-//!   end-to-end (VAD → STT → LLM → TTS → playback); usable
-//!   transcription is gated on a follow-up branch that adds a
-//!   resampler in `crate::audio`.
 //! - **Ukrainian Piper voice.** `uk_UA-ukrainian_tts-medium` is the
 //!   only `phoneme_type: "text"` voice in the Piper catalog — the
 //!   common English ones are `phoneme_type: "espeak"`, which needs
@@ -313,10 +305,6 @@ async fn main() -> Result<()> {
 
     eprintln!("engine running — speak into the default mic. Ctrl-C to exit.");
     eprintln!("(tip: wear headphones — no AEC yet)");
-    eprintln!(
-        "(note: transcripts may be gibberish until the capture→STT resampler \
-         branch lands — the mic runs at 48 kHz but Whisper wants 16 kHz)"
-    );
 
     engine.wait().await
 }
