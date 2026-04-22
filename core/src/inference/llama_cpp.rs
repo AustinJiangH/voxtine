@@ -4,8 +4,44 @@
 //! Compiled into the binary when the `llm-llama-cpp` Cargo feature is
 //! enabled. Provides a real `LlmProvider` on top of the shared
 //! `LlamaBackend` singleton: loads a GGUF model, runs inference on a
-//! blocking thread (via `tokio::task::spawn_blocking`), streams decoded
-//! tokens back over an `mpsc::Sender<LlmEvent>`.
+//! dedicated worker thread that owns the persistent `LlamaContext`,
+//! streams decoded tokens back over an `mpsc::Sender<LlmEvent>`.
+//!
+//! ## Architecture
+//!
+//! `llama-cpp-2` 0.1.144 does **not** mark `LlamaContext` as `Send`
+//! (the struct holds a raw `NonNull<llama_context>` with no
+//! `unsafe impl Send`), so the context must live on a single thread
+//! for its entire lifetime. Historically the code worked around this
+//! by building + dropping the context inside `spawn_blocking` on every
+//! turn — which means re-decoding every token of conversation history
+//! each time, blowing up turn-2 time-to-first-token.
+//!
+//! This module instead spawns one dedicated OS worker thread per
+//! engine. The thread owns the `Arc<LlamaModel>` + a long-lived
+//! `LlamaContext` and services generate requests over a `std::mpsc`
+//! channel. On each request the worker:
+//!
+//! 1. Tokenises the new full prompt (chat-template-aware).
+//! 2. Computes the longest common prefix vs. the tokens it has
+//!    already decoded into the KV cache.
+//! 3. Truncates the KV cache past the divergence point (if any) via
+//!    `clear_kv_cache_seq`, and decodes only the suffix.
+//! 4. Runs the sampling loop, appending each sampled token to its
+//!    "stored" token list so the next request can extend the cache.
+//!
+//! On a multi-turn chat where the user just appends "…and then what?"
+//! the suffix is the few new user tokens + the assistant-primer tail
+//! of the chat template — everything else stays in the KV cache.
+//!
+//! ## Batch sizing
+//!
+//! `n_batch` is fixed at context construction in llama-cpp-2 (there's
+//! no "reconfigure an existing context" API). We pick a large-enough
+//! batch up front — `max(DEFAULT_N_BATCH, n_ctx)` — and fail loudly
+//! with an `Error` finish reason if a prompt suffix ever exceeds it.
+//! For `n_ctx <= DEFAULT_N_BATCH` this is strictly enough because the
+//! KV cache itself is bounded by `n_ctx`.
 //!
 //! Scope for V1 (per [[2026-04-21 LLM Backend Selection]]):
 //! * temperature / top-p / top-k / repetition-penalty sampling
@@ -25,17 +61,20 @@ use crate::inference::llm::{
     SamplingParams, SentenceAccumulator,
 };
 use crate::media::TokenFrame;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
+use std::thread;
 use tokio::sync::mpsc;
 
 /// Process-wide llama.cpp backend handle.
@@ -96,6 +135,12 @@ pub struct LlamaCppConfig {
 /// system RNG each run".
 pub const DEFAULT_SEED: u32 = 0xFFFF_FFFF;
 
+/// Default `n_batch` / `n_ubatch`. Must be at least as large as the
+/// largest prompt suffix we ever decode in one go. For `n_ctx <= this`
+/// the inequality holds trivially; if a caller picks a larger `n_ctx`
+/// we bump `n_batch` to match so long prompts still work.
+const DEFAULT_N_BATCH: u32 = 2048;
+
 impl Default for LlamaCppConfig {
     fn default() -> Self {
         Self {
@@ -108,82 +153,101 @@ impl Default for LlamaCppConfig {
     }
 }
 
-/// Real llama.cpp-backed `LlmProvider`. Holds the loaded model plus
-/// the config needed to build per-request contexts.
+// ---------------------------------------------------------------------
+// Worker-thread protocol
+// ---------------------------------------------------------------------
+
+/// A generation command sent to the worker. `Reset` drops the stored
+/// token list + clears the KV cache; `Shutdown` breaks the worker loop
+/// and lets the thread exit cleanly on engine drop.
+enum WorkerCmd {
+    Generate {
+        request: GenerationRequest,
+        tx: mpsc::Sender<LlmEvent>,
+        abort: Arc<AtomicBool>,
+    },
+    Reset,
+    Shutdown,
+}
+
+/// Real llama.cpp-backed `LlmProvider`. Holds a handle to the worker
+/// thread that owns the persistent `LlamaContext`.
 pub struct LlamaCppEngine {
-    model: Arc<LlamaModel>,
-    config: LlamaCppConfig,
-    /// Cached display name pulled out of the GGUF (fallback: file
-    /// stem). Exposed via `capabilities().model_name`.
-    model_name: String,
-    /// `cuda` / `metal` / `vulkan` / `cpu` — "best guess" for the
-    /// Capabilities device string. Uses the backend's
-    /// `supports_gpu_offload` + the user's requested `n_gpu_layers`.
-    device: String,
+    /// Channel to the worker thread. Dropping the engine closes this
+    /// channel; the worker observes the hang-up on its next recv and
+    /// exits.
+    cmd_tx: std_mpsc::Sender<WorkerCmd>,
+    /// Worker-thread join handle. Held so we can join on `Drop` for a
+    /// clean shutdown instead of leaking the OS thread.
+    worker: Option<thread::JoinHandle<()>>,
+    /// Cached capabilities. Populated once at engine construction so
+    /// `capabilities()` doesn't need to cross the thread boundary.
+    capabilities: Capabilities,
 }
 
 impl LlamaCppEngine {
-    /// Load `config.model_path` and prepare for streaming inference.
-    /// Does NOT allocate a per-generation context — that's built per
-    /// call inside the blocking worker thread.
+    /// Load `config.model_path`, spawn the worker thread that owns the
+    /// persistent context, and return a handle the pipeline can talk
+    /// to. Blocks until the worker has finished building the context
+    /// (so a failure here surfaces at construction, not mid-stream).
     pub fn new(config: LlamaCppConfig) -> Result<Self> {
-        let backend_mu = backend()?;
-        let backend_guard = backend_mu.lock().expect("backend mutex poisoned");
+        // Load the model on the calling thread so load errors surface
+        // here (rather than getting buried in the worker). The model
+        // is `Send + Sync` so we can hand it to the worker once loaded.
+        let (model, capabilities) = load_model(&config)?;
+        let model = Arc::new(model);
 
-        let model_params =
-            LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
 
-        let model =
-            LlamaModel::load_from_file(&backend_guard, &config.model_path, &model_params)
-                .with_context(|| {
-                    format!(
-                        "loading GGUF model from {}",
-                        config.model_path.display()
-                    )
-                })?;
-
-        // Try a few common metadata keys; fall back to the file stem
-        // so `capabilities()` always has something human-readable.
-        let model_name = model
-            .meta_val_str("general.name")
-            .or_else(|_| model.meta_val_str("general.basename"))
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                config
-                    .model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_owned)
+        let worker_model = Arc::clone(&model);
+        let worker_config = config.clone();
+        let worker = thread::Builder::new()
+            .name("voixtin-llama-cpp".into())
+            .spawn(move || {
+                worker_main(worker_model, worker_config, cmd_rx, ready_tx);
             })
-            .unwrap_or_else(|| "llama.cpp".to_owned());
+            .context("spawning llama.cpp worker thread")?;
 
-        let device = if config.n_gpu_layers > 0 && backend_guard.supports_gpu_offload() {
-            "GPU".to_owned()
-        } else {
-            "CPU".to_owned()
-        };
-
-        drop(backend_guard);
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // Worker failed to build the context — join it and
+                // bubble the error.
+                let _ = worker.join();
+                return Err(anyhow!("llama.cpp worker init failed: {e}"));
+            }
+            Err(_) => {
+                // Channel closed without sending — worker panicked
+                // before handshake.
+                let _ = worker.join();
+                return Err(anyhow!("llama.cpp worker panicked during init"));
+            }
+        }
 
         Ok(Self {
-            model: Arc::new(model),
-            config,
-            model_name,
-            device,
+            cmd_tx,
+            worker: Some(worker),
+            capabilities,
         })
+    }
+}
+
+impl Drop for LlamaCppEngine {
+    fn drop(&mut self) {
+        // Best-effort: ask the worker to exit, then join. If the
+        // channel is already closed (e.g. worker crashed) just join
+        // and move on.
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl LlmProvider for LlamaCppEngine {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            backend: "llama.cpp",
-            model_name: self.model_name.clone(),
-            context_length: self.config.n_ctx as usize,
-            device: self.device.clone(),
-            supports_tools: false, // V1 doesn't parse tool-call tokens.
-        }
+        self.capabilities.clone()
     }
 
     fn generate_stream(
@@ -192,81 +256,111 @@ impl LlmProvider for LlamaCppEngine {
         tx: mpsc::Sender<LlmEvent>,
         abort_signal: Arc<AtomicBool>,
     ) -> Result<()> {
-        let model = Arc::clone(&self.model);
-        let config = self.config.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let reason = run_inference(&model, &config, &request, &tx, &abort_signal);
-            // Best-effort finish event. If the receiver has hung up
-            // the send simply drops.
-            let _ = tx.blocking_send(LlmEvent::Finished { reason });
-        });
-
+        self.cmd_tx
+            .send(WorkerCmd::Generate {
+                request,
+                tx,
+                abort: abort_signal,
+            })
+            .map_err(|_| anyhow!("llama.cpp worker thread has exited"))?;
         Ok(())
     }
-}
 
-// ---------------------------------------------------------------------
-// Blocking inference loop. Returns the FinishReason the caller should
-// publish. Any recoverable backend error maps to `FinishReason::Error`
-// — we never bubble panics out of the spawn_blocking worker.
-// ---------------------------------------------------------------------
-
-fn run_inference(
-    model: &LlamaModel,
-    config: &LlamaCppConfig,
-    request: &GenerationRequest,
-    tx: &mpsc::Sender<LlmEvent>,
-    abort: &AtomicBool,
-) -> FinishReason {
-    match inference_body(model, config, request, tx, abort) {
-        Ok(r) => r,
-        Err(e) => FinishReason::Error(format!("{e:#}")),
+    fn reset_conversation(&mut self) {
+        // Best-effort: if the worker is gone the next generate_stream
+        // will surface the real error. Nothing here warrants a panic.
+        let _ = self.cmd_tx.send(WorkerCmd::Reset);
     }
 }
 
-fn inference_body(
-    model: &LlamaModel,
-    config: &LlamaCppConfig,
-    request: &GenerationRequest,
-    tx: &mpsc::Sender<LlmEvent>,
-    abort: &AtomicBool,
-) -> Result<FinishReason> {
-    // --- 1. Build the prompt string.
-    let prompt = build_prompt(model, request);
+// ---------------------------------------------------------------------
+// Model loading (runs on the caller's thread, before the worker spawns)
+// ---------------------------------------------------------------------
 
-    // --- 2. Tokenise with BOS iff the chat template didn't already
-    // produce one. llama.cpp's `apply_chat_template` always emits the
-    // template's own specials, so AddBos::Never is the right call when
-    // we used the template; for the plain-text fallback AddBos::Always
-    // is safer.
-    let add_bos = if used_chat_template(model) {
-        AddBos::Never
+fn load_model(config: &LlamaCppConfig) -> Result<(LlamaModel, Capabilities)> {
+    let backend_mu = backend()?;
+    let backend_guard = backend_mu.lock().expect("backend mutex poisoned");
+
+    let model_params =
+        LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
+
+    let model =
+        LlamaModel::load_from_file(&backend_guard, &config.model_path, &model_params)
+            .with_context(|| {
+                format!(
+                    "loading GGUF model from {}",
+                    config.model_path.display()
+                )
+            })?;
+
+    // Try a few common metadata keys; fall back to the file stem
+    // so `capabilities()` always has something human-readable.
+    let model_name = model
+        .meta_val_str("general.name")
+        .or_else(|_| model.meta_val_str("general.basename"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            config
+                .model_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "llama.cpp".to_owned());
+
+    let device = if config.n_gpu_layers > 0 && backend_guard.supports_gpu_offload() {
+        "GPU".to_owned()
     } else {
-        AddBos::Always
+        "CPU".to_owned()
     };
-    let tokens = model
-        .str_to_token(&prompt, add_bos)
-        .context("tokenising prompt")?;
 
-    let prompt_len = tokens.len();
-    if prompt_len == 0 {
-        return Ok(FinishReason::EndOfStream);
-    }
+    drop(backend_guard);
 
-    // --- 3. Construct a fresh per-generation context. We rebuild per
-    // call because we're not yet wiring KV-cache continuity (that
-    // lands in `feat/llm-kv-cache-continuity`).
-    //
-    // `n_batch` and `n_ubatch` must be at least `prompt_len`, otherwise
-    // `ctx.decode` rejects the submission (the context caps a single
-    // decode at `n_batch`, regardless of how big the `LlamaBatch`
-    // buffer is). Growing the context's batch size up front is simpler
-    // than chunking the prompt across multiple decodes and avoids
-    // splitting the KV write.
-    const DEFAULT_N_BATCH: u32 = 2048;
-    let n_batch = (prompt_len as u32).max(DEFAULT_N_BATCH);
-    let backend_guard = backend()?.lock().expect("backend mutex poisoned");
+    let capabilities = Capabilities {
+        backend: "llama.cpp",
+        model_name,
+        context_length: config.n_ctx as usize,
+        device,
+        supports_tools: false, // V1 doesn't parse tool-call tokens.
+    };
+
+    Ok((model, capabilities))
+}
+
+// ---------------------------------------------------------------------
+// Worker thread
+// ---------------------------------------------------------------------
+
+/// Worker-thread entry point. Builds the persistent `LlamaContext`
+/// (borrowing from `model`, both of which live on this thread's stack
+/// for the full lifetime of the worker), signals readiness, then
+/// services commands until the channel closes or `Shutdown` arrives.
+fn worker_main(
+    model: Arc<LlamaModel>,
+    config: LlamaCppConfig,
+    cmd_rx: std_mpsc::Receiver<WorkerCmd>,
+    ready_tx: std_mpsc::SyncSender<Result<(), String>>,
+) {
+    // Build the context. `n_batch` must be large enough to fit every
+    // prompt-suffix we'll ever decode in one go. With KV reuse, the
+    // suffix is bounded by `n_ctx`, so `max(DEFAULT_N_BATCH, n_ctx)`
+    // is always sufficient. `n_ctx == 0` is "use the model default";
+    // in that case we still start from `DEFAULT_N_BATCH`, and llama.cpp
+    // internally caps `n_batch` against the real `n_ctx` anyway.
+    let n_batch = config.n_ctx.max(DEFAULT_N_BATCH);
+
+    let backend_guard = match backend().and_then(|m| {
+        m.lock()
+            .map_err(|_| anyhow!("backend mutex poisoned"))
+    }) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("{e:#}")));
+            return;
+        }
+    };
+
     let mut ctx_params = LlamaContextParams::default()
         .with_n_batch(n_batch)
         .with_n_ubatch(n_batch);
@@ -278,26 +372,149 @@ fn inference_body(
             .with_n_threads(config.threads)
             .with_n_threads_batch(config.threads);
     }
-    let mut ctx = model
-        .new_context(&backend_guard, ctx_params)
-        .context("allocating llama context")?;
+
+    let ctx_result = model.new_context(&backend_guard, ctx_params);
     drop(backend_guard);
 
-    // --- 4. Ingest the prompt tokens. Only the last token needs
-    // logits enabled (that's the one we sample from).
-    let mut batch = LlamaBatch::new(n_batch as usize, 1);
-    let last_idx = prompt_len - 1;
-    for (pos, tok) in tokens.iter().enumerate() {
+    let mut ctx = match ctx_result {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("allocating llama context: {e}")));
+            return;
+        }
+    };
+
+    if ready_tx.send(Ok(())).is_err() {
+        // Engine was dropped before init finished — nothing to serve.
+        return;
+    }
+
+    // Tokens currently represented in the KV cache, in order. Starts
+    // empty; grows as we decode prompt + sampled tokens; shrinks on
+    // KV truncation or `Reset`.
+    let mut stored: Vec<LlamaToken> = Vec::new();
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCmd::Generate { request, tx, abort } => {
+                let reason =
+                    run_inference(&model, &config, &mut ctx, &mut stored, &request, &tx, &abort);
+                // Best-effort finish event. If the receiver has hung up
+                // the send simply drops.
+                let _ = tx.blocking_send(LlmEvent::Finished { reason });
+            }
+            WorkerCmd::Reset => {
+                ctx.clear_kv_cache();
+                stored.clear();
+            }
+            WorkerCmd::Shutdown => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Inference body
+//
+// Returns the `FinishReason` the caller should publish. Any backend
+// error maps to `FinishReason::Error` so a single bad turn never
+// poisons the worker (we never bubble panics out of the worker loop,
+// either — `run_inference` catches anyhow errors; llama-cpp-2 itself
+// doesn't panic on normal failure paths).
+// ---------------------------------------------------------------------
+
+fn run_inference(
+    model: &LlamaModel,
+    config: &LlamaCppConfig,
+    ctx: &mut LlamaContext<'_>,
+    stored: &mut Vec<LlamaToken>,
+    request: &GenerationRequest,
+    tx: &mpsc::Sender<LlmEvent>,
+    abort: &AtomicBool,
+) -> FinishReason {
+    match inference_body(model, config, ctx, stored, request, tx, abort) {
+        Ok(r) => r,
+        Err(e) => FinishReason::Error(format!("{e:#}")),
+    }
+}
+
+fn inference_body(
+    model: &LlamaModel,
+    config: &LlamaCppConfig,
+    ctx: &mut LlamaContext<'_>,
+    stored: &mut Vec<LlamaToken>,
+    request: &GenerationRequest,
+    tx: &mpsc::Sender<LlmEvent>,
+    abort: &AtomicBool,
+) -> Result<FinishReason> {
+    // --- 1. Build + tokenise the new prompt.
+    let prompt = build_prompt(model, request);
+    let add_bos = if used_chat_template(model) {
+        AddBos::Never
+    } else {
+        AddBos::Always
+    };
+    let new_tokens = model
+        .str_to_token(&prompt, add_bos)
+        .context("tokenising prompt")?;
+
+    if new_tokens.is_empty() {
+        return Ok(FinishReason::EndOfStream);
+    }
+
+    // --- 2. Find the longest prefix shared with what's already in the
+    // KV cache. Anything past `lcp` in `stored` is stale and must be
+    // evicted before we decode the new suffix.
+    let lcp = longest_common_prefix(stored, &new_tokens);
+
+    // --- 3. Evict stale KV entries (if any) and re-sync `stored`.
+    if lcp < stored.len() {
+        // `clear_kv_cache_seq(Some(0), Some(lcp as u32), None)` removes
+        // positions `[lcp, +inf)` from sequence 0 — the only sequence
+        // we ever write to.
+        ctx.clear_kv_cache_seq(Some(0), Some(lcp as u32), None)
+            .map_err(|e| anyhow!("truncating KV cache to {lcp}: {e}"))?;
+        stored.truncate(lcp);
+    }
+
+    // --- 4. Decode the new suffix. If `lcp == new_tokens.len()` the
+    // suffix is empty — the whole prompt is already cached. We still
+    // need logits on the last cached token to sample from, which we
+    // get by decoding a zero-length "batch" of nothing... except
+    // llama-cpp-2 won't let us. Instead, roll back one token and
+    // re-decode it with logits requested. (Common for turn 2 when
+    // the caller hands us the exact same prompt, which is rare but
+    // worth handling cleanly.)
+    let suffix_start = if lcp == new_tokens.len() && lcp > 0 {
+        let rollback = lcp - 1;
+        ctx.clear_kv_cache_seq(Some(0), Some(rollback as u32), None)
+            .map_err(|e| anyhow!("truncating KV cache for logits rollback: {e}"))?;
+        stored.truncate(rollback);
+        rollback
+    } else {
+        lcp
+    };
+    let suffix = &new_tokens[suffix_start..];
+
+    let n_batch_cap = ctx.n_batch() as usize;
+    if suffix.len() > n_batch_cap {
+        return Ok(FinishReason::Error(format!(
+            "prompt suffix ({} tokens) exceeds n_batch ({}); increase LlamaCppConfig.n_ctx or \
+             reset_conversation before a larger prompt",
+            suffix.len(),
+            n_batch_cap,
+        )));
+    }
+
+    let mut batch = LlamaBatch::new(n_batch_cap.max(1), 1);
+    let last_suffix_idx = suffix.len() - 1;
+    for (i, tok) in suffix.iter().enumerate() {
+        let pos = (suffix_start + i) as i32;
         batch
-            .add(
-                *tok,
-                pos as i32,
-                &[0],
-                pos == last_idx, /* request logits on last */
-            )
+            .add(*tok, pos, &[0], i == last_suffix_idx)
             .context("adding prompt token to batch")?;
     }
     ctx.decode(&mut batch).context("decoding prompt")?;
+    stored.extend_from_slice(suffix);
 
     // --- 5. Build the sampler chain.
     let mut sampler = build_sampler(&request.sampling, config.seed);
@@ -306,7 +523,9 @@ fn inference_body(
     let max_tokens = request.max_tokens.unwrap_or(usize::MAX);
     let mut acc = SentenceAccumulator::new();
     let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut n_cur: i32 = prompt_len as i32;
+    // `n_cur` is the absolute KV-cache position of the NEXT token to
+    // be decoded. After step 4 we've written positions `[0, stored.len())`.
+    let mut n_cur: i32 = stored.len() as i32;
     let mut emitted: usize = 0;
 
     loop {
@@ -317,7 +536,7 @@ fn inference_body(
             return Ok(FinishReason::MaxTokens);
         }
 
-        let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+        let token = sampler.sample(ctx, batch.n_tokens() - 1);
         sampler.accept(token);
 
         if model.is_eog_token(token) {
@@ -340,7 +559,10 @@ fn inference_body(
                 .blocking_send(LlmEvent::Token(TokenFrame::now(piece.clone())))
                 .is_err()
             {
-                // Consumer hung up — nothing more to do.
+                // Consumer hung up. We've `sampler.accept`ed the token
+                // but haven't yet decoded it into the KV cache or
+                // pushed it to `stored`, so the context is still in a
+                // consistent state — exit cleanly.
                 return Ok(FinishReason::EndOfStream);
             }
             if let Some(sentence) = acc.push(&piece) {
@@ -349,14 +571,26 @@ fn inference_body(
         }
         emitted += 1;
 
-        // Re-feed the sampled token to grow the KV-cache.
+        // Re-feed the sampled token to grow the KV-cache, then record
+        // it in `stored` so the next request can re-use it.
         batch.clear();
         batch
             .add(token, n_cur, &[0], true)
             .context("adding sampled token to batch")?;
         ctx.decode(&mut batch).context("decoding sampled token")?;
+        stored.push(token);
         n_cur += 1;
     }
+}
+
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+
+/// Longest common prefix length between two slices of `PartialEq` items.
+/// Hoisted so it can be unit-tested without a model.
+fn longest_common_prefix<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 fn build_sampler(sampling: &SamplingParams, seed: u32) -> LlamaSampler {
@@ -503,6 +737,46 @@ mod tests {
         assert_eq!(role_str(Role::User), "user");
         assert_eq!(role_str(Role::Assistant), "assistant");
         assert_eq!(role_str(Role::Tool), "tool");
+    }
+
+    // ------------------------------------------------------------
+    // `longest_common_prefix` — the KV-reuse pivot. Keep this well
+    // covered because an off-by-one here silently corrupts cached
+    // context and yields gibberish on turn 2.
+    // ------------------------------------------------------------
+
+    #[test]
+    fn lcp_empty_slices() {
+        let a: [i32; 0] = [];
+        let b: [i32; 0] = [];
+        assert_eq!(longest_common_prefix(&a, &b), 0);
+    }
+
+    #[test]
+    fn lcp_one_empty() {
+        assert_eq!(longest_common_prefix::<i32>(&[], &[1, 2, 3]), 0);
+        assert_eq!(longest_common_prefix::<i32>(&[1, 2, 3], &[]), 0);
+    }
+
+    #[test]
+    fn lcp_identical() {
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1, 2, 3]), 3);
+    }
+
+    #[test]
+    fn lcp_strict_extension() {
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1, 2, 3, 4, 5]), 3);
+        assert_eq!(longest_common_prefix(&[1, 2, 3, 4, 5], &[1, 2, 3]), 3);
+    }
+
+    #[test]
+    fn lcp_divergence_midway() {
+        assert_eq!(longest_common_prefix(&[1, 2, 3, 4], &[1, 2, 9, 4]), 2);
+    }
+
+    #[test]
+    fn lcp_no_common_prefix() {
+        assert_eq!(longest_common_prefix(&[7, 2, 3], &[1, 2, 3]), 0);
     }
 
     // ------------------------------------------------------------
@@ -655,15 +929,56 @@ mod tests {
         assert!(choice.build(&ModelResolver::empty()).is_err());
     }
 
-    // Full inference smoke test. Skipped when VOIXTIN_LLAMA_MODEL is
-    // not set; a CI machine without a model file still passes. When
-    // set, it exercises the end-to-end token + sentence + finish
-    // path against a real GGUF.
+    // --------------------------------------------------------------
+    // Full inference smoke tests. Skipped when VOIXTIN_LLAMA_MODEL
+    // is not set; a CI machine without a model file still passes.
+    // When set, they exercise the end-to-end token + sentence +
+    // finish path against a real GGUF.
+    // --------------------------------------------------------------
+
+    fn llama_model_env() -> Option<String> {
+        std::env::var("VOIXTIN_LLAMA_MODEL").ok()
+    }
+
+    async fn run_turn(
+        engine: &mut LlamaCppEngine,
+        req: GenerationRequest,
+    ) -> (std::time::Duration, String, FinishReason) {
+        let (tx, mut rx) = mpsc::channel::<LlmEvent>(64);
+        let abort = Arc::new(AtomicBool::new(false));
+        let start = std::time::Instant::now();
+        engine.generate_stream(req, tx, abort).unwrap();
+
+        let mut first_token_at: Option<std::time::Duration> = None;
+        let mut text = String::new();
+        let mut finish = FinishReason::Error("no finish event".into());
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmEvent::Token(t) => {
+                    if first_token_at.is_none() {
+                        first_token_at = Some(start.elapsed());
+                    }
+                    text.push_str(&t.text);
+                }
+                LlmEvent::Finished { reason } => {
+                    finish = reason;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (
+            first_token_at.unwrap_or_else(|| start.elapsed()),
+            text,
+            finish,
+        )
+    }
+
     #[tokio::test]
     async fn smoke_generate_with_real_model() {
-        let path = match std::env::var("VOIXTIN_LLAMA_MODEL") {
-            Ok(p) => p,
-            Err(_) => return, // No model → nothing to validate.
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
         };
 
         let cfg = LlamaCppConfig {
@@ -704,5 +1019,135 @@ mod tests {
         // Suppress the unused-import lint when LlmBackend isn't used
         // below (the helper just keeps the `use` block honest).
         let _ = std::mem::size_of::<LlmBackend>();
+    }
+
+    /// Second turn that strictly extends the first should hit the KV
+    /// cache and reach first-token materially faster than turn 1. The
+    /// ratio is loose (0.7×) to tolerate wall-clock variance on
+    /// shared CI hardware.
+    #[tokio::test]
+    async fn kv_continuity_speeds_up_turn_two() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 2048,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        // Build a long-ish first prompt so re-tokenising it would be
+        // measurable. A couple hundred tokens of filler is enough.
+        let long_context = "Context: ".to_string()
+            + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
+
+        let turn1 = GenerationRequest {
+            messages: vec![Message::user(long_context.clone() + "\nWhat is 2+2?")],
+            system_prompt: Some("You answer in one short sentence.".into()),
+            sampling: SamplingParams::default(),
+            max_tokens: Some(16),
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let (ttft1, _text1, _finish1) = run_turn(&mut engine, turn1.clone()).await;
+
+        // Turn 2 appends an assistant reply + a new, short user turn.
+        // The first (len(turn1_prompt) - few) tokens of the tokenised
+        // prompt match turn 1's trailing state, so KV reuse should
+        // skip almost all of turn 1's prompt work.
+        let mut messages = turn1.messages.clone();
+        messages.push(Message::assistant("The answer is 4."));
+        messages.push(Message::user("Thanks!"));
+        let turn2 = GenerationRequest {
+            messages,
+            system_prompt: turn1.system_prompt.clone(),
+            sampling: turn1.sampling.clone(),
+            max_tokens: Some(16),
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let (ttft2, _text2, _finish2) = run_turn(&mut engine, turn2).await;
+
+        // Loose inequality so wall-clock jitter doesn't flake.
+        assert!(
+            ttft2.as_secs_f32() < 0.7 * ttft1.as_secs_f32(),
+            "turn 2 ttft ({ttft2:?}) should be materially faster than turn 1 ({ttft1:?}) \
+             thanks to KV reuse"
+        );
+    }
+
+    /// Diverging turn 2 must still work (exercises the truncation path).
+    #[tokio::test]
+    async fn kv_continuity_handles_divergence() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 2048,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        let turn1 =
+            GenerationRequest::from_user("Name a colour.").with_max_tokens(8);
+        let (_t1, _text1, finish1) = run_turn(&mut engine, turn1).await;
+        assert!(matches!(
+            finish1,
+            FinishReason::EndOfStream | FinishReason::MaxTokens
+        ));
+
+        // Completely different conversation — no shared prefix past
+        // whatever the chat template's system/BOS tokens are. KV
+        // truncation path must handle this cleanly and still produce
+        // output.
+        let turn2 =
+            GenerationRequest::from_user("Solve: what is 7+5?").with_max_tokens(8);
+        let (_t2, text2, finish2) = run_turn(&mut engine, turn2).await;
+        assert!(matches!(
+            finish2,
+            FinishReason::EndOfStream | FinishReason::MaxTokens
+        ));
+        assert!(!text2.is_empty(), "expected some output on divergent turn");
+    }
+
+    /// `reset_conversation` must clear the stored token list so turn 2
+    /// after a reset decodes from scratch. We can only assert this
+    /// indirectly — generation must still work, and the "strict
+    /// extension" path in the previous test is disabled by the reset.
+    #[tokio::test]
+    async fn reset_conversation_allows_fresh_turn() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 1024,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        let (_t1, _text1, _finish1) =
+            run_turn(&mut engine, GenerationRequest::from_user("Hi there!").with_max_tokens(8))
+                .await;
+        engine.reset_conversation();
+        let (_t2, text2, finish2) =
+            run_turn(&mut engine, GenerationRequest::from_user("Hi there!").with_max_tokens(8))
+                .await;
+        assert!(matches!(
+            finish2,
+            FinishReason::EndOfStream | FinishReason::MaxTokens
+        ));
+        assert!(!text2.is_empty());
     }
 }
