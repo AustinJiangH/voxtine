@@ -204,19 +204,18 @@ mod tests {
 
     #[cfg(feature = "stt-whisper-onnx")]
     #[test]
-    fn whisper_onnx_choice_builds_even_without_model_in_skeleton_mode() {
-        // Skeleton accepts any path; real impl will mirror the
-        // whisper-cpp behaviour above (hard fail on missing file).
+    fn whisper_onnx_choice_errors_without_model() {
+        // With the real encoder/decoder wired up we now match the
+        // whisper-cpp path: missing model directory -> hard error at
+        // engine construction, rather than silently returning empty
+        // transcripts. (Was previously a skeleton-mode no-op.)
         let choice = SttChoice::WhisperOnnx {
-            model: "nonexistent-skeleton.onnx".into(),
+            model: "nonexistent-onnx-dir".into(),
             sample_rate: 16_000,
             use_gpu: false,
             initial_prompt: None,
         };
-        let mut backend = choice.build(&ModelResolver::empty()).unwrap();
-        let t = backend.transcribe(true).unwrap();
-        assert_eq!(t.text, "");
-        assert!(t.is_final);
+        assert!(choice.build(&ModelResolver::empty()).is_err());
     }
 
     #[cfg(feature = "stt-whisper-onnx")]
