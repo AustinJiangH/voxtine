@@ -7,6 +7,14 @@
 //! A real backend (Piper, Kokoro) will replace `SineToneTts`. The
 //! `SineToneTts` implementation exists so the end-to-end pipeline can be
 //! exercised and heard without any model files.
+//!
+//! Backends shipped today:
+//!
+//! * `SineToneTts` / `ChunkedSineTts` — always available, no model.
+//! * `PiperTts` (module [`super::tts_piper`]) — gated behind the
+//!   `tts-piper` Cargo feature. Runs a Piper (`rhasspy/piper`) ONNX
+//!   voice through `ort`, supports voices whose config declares
+//!   `phoneme_type == "text"`.
 
 use crate::media::AudioFrame;
 use anyhow::Result;
