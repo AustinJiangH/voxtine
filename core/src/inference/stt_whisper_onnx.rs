@@ -628,9 +628,15 @@ impl SttProvider for WhisperOnnxEngine {
 
         let elapsed = started_at.elapsed();
         let audio_ms = (samples_n as f64 * 1000.0 / self.config.sample_rate as f64) as u64;
-        tracing::debug!(
+        // INFO level (temporarily) so this always shows regardless of
+        // RUST_LOG filter configuration. Diagnostic for the
+        // empty-final-transcript case the talking_demo is hitting.
+        tracing::info!(
             kind = if is_final { "final" } else { "partial" },
             audio_ms = audio_ms,
+            samples = samples_n,
+            start_idx = self.start_idx,
+            buffer_len = self.audio_buffer.len(),
             chars = text.chars().count(),
             ms = elapsed.as_millis() as u64,
             preview = text.chars().take(80).collect::<String>().as_str(),
