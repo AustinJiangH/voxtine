@@ -14,7 +14,7 @@ default = ["llm-mock"]
 # only `llm-mock` activates anything; the others are placeholders so
 # downstream consumers can start depending on the feature names.
 llm-mock = []
-llm-llama-cpp = []
+llm-llama-cpp = ["dep:llama-cpp-2"]
 llm-mlx = []
 llm-openvino = []
 
@@ -30,6 +30,11 @@ whisper-rs = "0.16.0"
 ort = "2.0.0-rc.12" # Silero VAD
 mistralrs = "0.8.1"
 async-trait = "0.1"
+# llama.cpp backend (gated behind `llm-llama-cpp`). `default-features = false`
+# avoids pulling OpenMP + Android stdcxx on Windows/MSVC; the `sampler` feature
+# exposes the high-level `LlamaSampler` chain builder we use for
+# temperature / top-k / top-p / repeat-penalty.
+llama-cpp-2 = { version = "0.1.144", optional = true, default-features = false, features = ["sampler"] }
 
 [dev-dependencies]
 env_logger.workspace = true
