@@ -29,6 +29,7 @@ pub trait AudioSource: 'static {
     fn sample_rate(&self) -> u32;
 }
 
+#[derive(Debug, Clone)]
 pub struct AudioDriverConfig {
     pub sample_rate: u32,
     pub channels: u16,

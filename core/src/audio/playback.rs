@@ -37,6 +37,7 @@ pub trait AudioSink: Flushable + Send + Sync + 'static {
     fn channels(&self) -> u16;
 }
 
+#[derive(Debug, Clone)]
 pub struct PlaybackConfig {
     pub sample_rate: u32,
     pub channels: u16,

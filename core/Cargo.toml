@@ -3,6 +3,21 @@ name = "voixtin-core"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Default: only the canned-token mock LLM is linked. Real backends
+# opt in via their own features. See [[2026-04-21 LLM Backend
+# Selection]] in the design docs for the per-platform strategy.
+default = ["llm-mock"]
+
+# LLM backends. Each gates both the corresponding `LlmChoice` variant
+# in `config::llm` and (eventually) the dep that implements it. Today
+# only `llm-mock` activates anything; the others are placeholders so
+# downstream consumers can start depending on the feature names.
+llm-mock = []
+llm-llama-cpp = []
+llm-mlx = []
+llm-openvino = []
+
 [dependencies]
 tokio.workspace = true
 anyhow.workspace = true

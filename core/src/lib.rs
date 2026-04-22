@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod brain_engine;
 pub mod brain_pipeline;
+pub mod config;
 pub mod engine;
 pub mod event;
 pub mod inference;

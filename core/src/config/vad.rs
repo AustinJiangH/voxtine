@@ -1,0 +1,100 @@
+//! VAD backend selection.
+
+use crate::audio::vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider};
+use crate::config::resolver::ModelResolver;
+use crate::media::AudioFrame;
+use anyhow::Result;
+
+/// Concrete VAD backend. Dispatches to whichever variant was selected.
+/// Implements `VadProvider`, so `EngineBuilder<VadBackend, …>` works.
+pub enum VadBackend {
+    Energy(EnergyVad),
+    Silero(VadEngine),
+}
+
+impl VadProvider for VadBackend {
+    fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision> {
+        match self {
+            VadBackend::Energy(v) => v.process(frame),
+            VadBackend::Silero(v) => v.process(frame),
+        }
+    }
+}
+
+/// Declarative VAD choice — what the user wants. Call `.build(&resolver)`
+/// to materialise it into a `VadBackend`.
+#[derive(Debug, Clone)]
+pub enum VadChoice {
+    /// RMS-threshold fallback. No model file required.
+    Energy {
+        sample_rate: u32,
+        threshold: f32,
+    },
+    /// Silero v5 via ONNX.
+    Silero {
+        /// Model name or path. Resolved via `ModelResolver`; absolute
+        /// paths pass through.
+        model: String,
+        sample_rate: u32,
+    },
+}
+
+impl VadChoice {
+    pub fn build(&self, resolver: &ModelResolver) -> Result<VadBackend> {
+        match self {
+            VadChoice::Energy {
+                sample_rate,
+                threshold,
+            } => Ok(VadBackend::Energy(
+                EnergyVad::new(*sample_rate).with_threshold(*threshold),
+            )),
+            VadChoice::Silero { model, sample_rate } => {
+                let path = resolver.resolve(model)?;
+                let engine = VadEngine::new(VadConfig {
+                    model_path: path.to_string_lossy().into_owned(),
+                    sample_rate: *sample_rate,
+                    start_threshold: 0.8,
+                    end_threshold: 0.3,
+                    min_silence_duration_ms: 400,
+                    min_speech_frames: 2,
+                })?;
+                Ok(VadBackend::Silero(engine))
+            }
+        }
+    }
+}
+
+impl Default for VadChoice {
+    fn default() -> Self {
+        VadChoice::Energy {
+            sample_rate: 16_000,
+            threshold: 0.02,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn energy_choice_builds_energy_backend() {
+        let choice = VadChoice::Energy {
+            sample_rate: 16_000,
+            threshold: 0.05,
+        };
+        let resolver = ModelResolver::empty();
+        let backend = choice.build(&resolver).unwrap();
+        assert!(matches!(backend, VadBackend::Energy(_)));
+    }
+
+    #[test]
+    fn silero_choice_errors_without_model_file() {
+        let choice = VadChoice::Silero {
+            model: "nonexistent.onnx".into(),
+            sample_rate: 16_000,
+        };
+        let resolver = ModelResolver::empty();
+        assert!(choice.build(&resolver).is_err());
+    }
+}

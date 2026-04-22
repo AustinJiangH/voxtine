@@ -28,98 +28,30 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use voixtin_core::audio::vad::{EnergyVad, VadDecision, VadProvider};
 use voixtin_core::brain_engine::BrainEngineBuilder;
+use voixtin_core::config::{
+    LlmBackend, LlmChoice, ModelResolver, SttBackend, SttChoice, TtsBackend, TtsChoice, VadBackend,
+    VadChoice,
+};
 use voixtin_core::engine::{EngineBuilder, NoOpHandler};
 use voixtin_core::inference::brain::Brain;
-use voixtin_core::inference::llm::{
-    Capabilities, GenerationRequest, LlmConfig, LlmEvent, LlmProvider, MistralEngine,
-};
-use voixtin_core::inference::stt::{SttProvider, Transcript};
-use voixtin_core::inference::tts::{SineToneTts, TtsProvider};
-use voixtin_core::media::AudioFrame;
 
 // ---------------------------------------------------------------------
-// Provider backend enums — V1 only knows mocks. Real backends add
-// variants as they ship.
+// Python wrapper classes. Each holds an `Option<Backend>` (from
+// `voixtin_core::config`). `VoiceSession` takes ownership by calling
+// `borrow_mut()` on the Py<Wrapper> and `.take()`ing the inner field.
 // ---------------------------------------------------------------------
 
-enum VadBackend {
-    Energy(EnergyVad),
-}
-impl VadProvider for VadBackend {
-    fn process(&mut self, frame: &AudioFrame) -> Result<VadDecision> {
-        match self {
-            VadBackend::Energy(v) => v.process(frame),
-        }
-    }
+/// Empty resolver — Python-constructed mocks never resolve a path, so
+/// this is safe. Real backends (MLX, Whisper, Piper, etc.) will want
+/// their own `PyModelResolver` wrapper and pass it through.
+fn empty_resolver() -> ModelResolver {
+    ModelResolver::empty()
 }
 
-enum SttBackend {
-    Mock { text: String },
+fn build_err<T>(r: Result<T>) -> PyResult<T> {
+    r.map_err(|e| PyRuntimeError::new_err(format!("{e}")))
 }
-impl SttProvider for SttBackend {
-    fn push_audio(&mut self, _: &AudioFrame) {}
-    fn clear_buffer(&mut self) {}
-    fn set_start_offset(&mut self) {}
-    fn transcribe(&mut self, is_final: bool) -> Result<Transcript> {
-        match self {
-            SttBackend::Mock { text } => Ok(Transcript::now(text.clone(), is_final)),
-        }
-    }
-}
-
-enum LlmBackend {
-    Mock(MistralEngine),
-}
-impl LlmProvider for LlmBackend {
-    fn capabilities(&self) -> Capabilities {
-        match self {
-            LlmBackend::Mock(m) => m.capabilities(),
-        }
-    }
-    fn generate_stream(
-        &mut self,
-        request: GenerationRequest,
-        tx: mpsc::Sender<LlmEvent>,
-        abort: Arc<AtomicBool>,
-    ) -> Result<()> {
-        match self {
-            LlmBackend::Mock(m) => m.generate_stream(request, tx, abort),
-        }
-    }
-}
-
-enum TtsBackend {
-    Sine(SineToneTts),
-}
-impl TtsProvider for TtsBackend {
-    fn sample_rate(&self) -> u32 {
-        match self {
-            TtsBackend::Sine(t) => t.sample_rate(),
-        }
-    }
-    fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
-        match self {
-            TtsBackend::Sine(t) => t.synthesize(text),
-        }
-    }
-    fn synthesize_stream(
-        &mut self,
-        text: &str,
-        emit: &mut dyn FnMut(AudioFrame) -> bool,
-    ) -> Result<()> {
-        match self {
-            TtsBackend::Sine(t) => t.synthesize_stream(text, emit),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Python wrapper classes. Each holds an `Option<Backend>`. VoiceSession
-// takes ownership by locking `borrow_mut()` on the Py<Wrapper> and
-// calling `.inner.take()`.
-// ---------------------------------------------------------------------
 
 #[pyclass(name = "EnergyVAD")]
 pub struct PyEnergyVad {
@@ -130,12 +62,17 @@ pub struct PyEnergyVad {
 impl PyEnergyVad {
     #[new]
     #[pyo3(signature = (sample_rate = 16_000, threshold = 0.02))]
-    fn new(sample_rate: u32, threshold: f32) -> Self {
-        Self {
-            inner: Some(VadBackend::Energy(
-                EnergyVad::new(sample_rate).with_threshold(threshold),
-            )),
-        }
+    fn new(sample_rate: u32, threshold: f32) -> PyResult<Self> {
+        let backend = build_err(
+            VadChoice::Energy {
+                sample_rate,
+                threshold,
+            }
+            .build(&empty_resolver()),
+        )?;
+        Ok(Self {
+            inner: Some(backend),
+        })
     }
 }
 
@@ -148,10 +85,11 @@ pub struct PyMockStt {
 impl PyMockStt {
     #[new]
     #[pyo3(signature = (text = String::from("hello")))]
-    fn new(text: String) -> Self {
-        Self {
-            inner: Some(SttBackend::Mock { text }),
-        }
+    fn new(text: String) -> PyResult<Self> {
+        let backend = build_err(SttChoice::Mock { text }.build(&empty_resolver()))?;
+        Ok(Self {
+            inner: Some(backend),
+        })
     }
 }
 
@@ -163,16 +101,11 @@ pub struct PyMockLlm {
 #[pymethods]
 impl PyMockLlm {
     #[new]
-    #[pyo3(signature = (n_ctx = 4096, use_gpu = false))]
-    fn new(n_ctx: u32, use_gpu: bool) -> PyResult<Self> {
-        let engine = MistralEngine::new(LlmConfig {
-            model_path: String::new(),
-            n_ctx,
-            use_gpu,
-        })
-        .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
+    #[pyo3(signature = (n_ctx = 4096))]
+    fn new(n_ctx: u32) -> PyResult<Self> {
+        let backend = build_err(LlmChoice::Mock { n_ctx }.build(&empty_resolver()))?;
         Ok(Self {
-            inner: Some(LlmBackend::Mock(engine)),
+            inner: Some(backend),
         })
     }
 }
@@ -186,10 +119,11 @@ pub struct PySineTts {
 impl PySineTts {
     #[new]
     #[pyo3(signature = (sample_rate = 16_000))]
-    fn new(sample_rate: u32) -> Self {
-        Self {
-            inner: Some(TtsBackend::Sine(SineToneTts::new(sample_rate))),
-        }
+    fn new(sample_rate: u32) -> PyResult<Self> {
+        let backend = build_err(TtsChoice::Sine { sample_rate }.build(&empty_resolver()))?;
+        Ok(Self {
+            inner: Some(backend),
+        })
     }
 }
 
@@ -318,9 +252,13 @@ impl VoiceSession {
                 "VoiceSession accepts either llm= or brain=, not both",
             ));
         }
-        let vad = vad.unwrap_or_else(|| {
-            Py::new(py, PyEnergyVad::new(16_000, 0.02)).expect("construct default VAD")
-        });
+        let vad = match vad {
+            Some(v) => v,
+            None => {
+                let default = PyEnergyVad::new(16_000, 0.02)?;
+                Py::new(py, default)?
+            }
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
