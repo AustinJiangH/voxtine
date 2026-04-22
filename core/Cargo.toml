@@ -23,17 +23,16 @@ llm-openvino = []
 # STT backends.
 #
 # * `stt-whisper-onnx` — default. Uses `ort` (already in the dep tree
-#   for Silero VAD) so no new C++ toolchain requirements. Ships today
-#   as a skeleton that wires a Whisper-ONNX model path through the
-#   pipeline and returns empty transcripts; real encoder/decoder plumbing
-#   is deferred (see `inference::stt_whisper_onnx`). Safe to combine
-#   with `llm-llama-cpp` — the two share the same ONNX Runtime, no
-#   static ggml.
+#   for Silero VAD) so no new C++ toolchain requirements. Runs a
+#   HuggingFace-style split Whisper ONNX export (encoder + decoder +
+#   tokenizer.json) with an inline mel-spectrogram front-end and a
+#   greedy decode loop. Safe to combine with `llm-llama-cpp` — the two
+#   share the same ONNX Runtime, no static ggml.
 # * `stt-whisper-cpp` — opt-in. The legacy `whisper-rs` path. Pulls in
 #   a private copy of ggml; **cannot coexist with `llm-llama-cpp`** in
 #   the same binary without link errors. Kept available for users who
 #   only need STT and accept the tradeoff.
-stt-whisper-onnx = []
+stt-whisper-onnx = ["dep:tokenizers", "dep:rustfft"]
 stt-whisper-cpp = ["dep:whisper-rs"]
 
 [dependencies]
@@ -59,6 +58,13 @@ llama-cpp-2 = { version = "0.1.144", optional = true, default-features = false, 
 # decoder from. Pulled in alongside the llama.cpp feature so the
 # streaming loop can hand each piece to a UTF-8 decoder.
 encoding_rs = { version = "0.8", optional = true }
+# HF `tokenizer.json` loader for the ONNX Whisper backend. The default
+# features (`onig`, `esaxx_fast`, `progressbar`) all build on MSVC in
+# this repo's toolchain — already resolved transitively today via
+# `mistralrs`, so pinning `0.21` keeps us on the single lockfile entry.
+tokenizers = { version = "0.21", default-features = true, optional = true }
+# STFT / FFT for the Whisper mel-spectrogram front-end.
+rustfft = { version = "6", optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true
