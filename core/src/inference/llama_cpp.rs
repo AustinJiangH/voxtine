@@ -183,6 +183,18 @@ pub struct LlamaCppEngine {
     /// Cached capabilities. Populated once at engine construction so
     /// `capabilities()` doesn't need to cross the thread boundary.
     capabilities: Capabilities,
+    /// Most-recent generation's abort flag. The engine only decodes
+    /// one sequence at a time (the worker is single-threaded), so
+    /// this always refers to the generation currently in flight (or
+    /// the last one to finish, which no longer checks the flag). On
+    /// `Drop` we flip it so the worker can bail out of mid-decode
+    /// promptly instead of running to natural EOS while the engine
+    /// teardown waits on `join()`.
+    last_abort: Option<Arc<AtomicBool>>,
+    /// Captured worker panic message, if the worker died uncleanly.
+    /// Surfaced via subsequent `generate_stream` calls so a panicked
+    /// worker doesn't silently become a zombie.
+    panic_msg: Arc<Mutex<Option<String>>>,
 }
 
 impl LlamaCppEngine {
@@ -199,13 +211,33 @@ impl LlamaCppEngine {
 
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
+        let panic_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let worker_model = Arc::clone(&model);
         let worker_config = config.clone();
+        let worker_panic_slot = Arc::clone(&panic_msg);
         let worker = thread::Builder::new()
             .name("voixtin-llama-cpp".into())
             .spawn(move || {
-                worker_main(worker_model, worker_config, cmd_rx, ready_tx);
+                // `catch_unwind` around the worker body so a panic
+                // inside `ctx.decode` or the sampler surfaces via
+                // `panic_msg` instead of silently tearing the thread
+                // down. Requires `UnwindSafe`, which our owned
+                // captures (Arc<LlamaModel>, config, channels) satisfy.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker_main(worker_model, worker_config, cmd_rx, ready_tx);
+                }));
+                if let Err(panic) = result {
+                    let msg = panic
+                        .downcast_ref::<&'static str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "(non-string panic payload)".to_string());
+                    log::error!("llama.cpp worker panicked: {msg}");
+                    if let Ok(mut slot) = worker_panic_slot.lock() {
+                        *slot = Some(msg);
+                    }
+                }
             })
             .context("spawning llama.cpp worker thread")?;
 
@@ -219,9 +251,17 @@ impl LlamaCppEngine {
             }
             Err(_) => {
                 // Channel closed without sending — worker panicked
-                // before handshake.
+                // before handshake. Prefer the captured panic message
+                // over the generic "panicked during init" text.
                 let _ = worker.join();
-                return Err(anyhow!("llama.cpp worker panicked during init"));
+                let captured = panic_msg
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "(no panic message captured)".into());
+                return Err(anyhow!(
+                    "llama.cpp worker panicked during init: {captured}"
+                ));
             }
         }
 
@@ -229,15 +269,21 @@ impl LlamaCppEngine {
             cmd_tx,
             worker: Some(worker),
             capabilities,
+            last_abort: None,
+            panic_msg,
         })
     }
 }
 
 impl Drop for LlamaCppEngine {
     fn drop(&mut self) {
-        // Best-effort: ask the worker to exit, then join. If the
-        // channel is already closed (e.g. worker crashed) just join
-        // and move on.
+        // Raise the in-flight generation's abort flag (if any) so the
+        // worker exits mid-decode instead of running to natural EOS.
+        // Without this, `join()` below can block for seconds while a
+        // long reply finishes streaming.
+        if let Some(abort) = &self.last_abort {
+            abort.store(true, Ordering::SeqCst);
+        }
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -256,13 +302,31 @@ impl LlmProvider for LlamaCppEngine {
         tx: mpsc::Sender<LlmEvent>,
         abort_signal: Arc<AtomicBool>,
     ) -> Result<()> {
+        // Cache the abort flag so `Drop` can raise it if teardown
+        // happens mid-generation. Stale flags (prior calls' flags)
+        // are overwritten, which is fine — the worker processes one
+        // Generate at a time.
+        self.last_abort = Some(Arc::clone(&abort_signal));
         self.cmd_tx
             .send(WorkerCmd::Generate {
                 request,
                 tx,
                 abort: abort_signal,
             })
-            .map_err(|_| anyhow!("llama.cpp worker thread has exited"))?;
+            .map_err(|_| {
+                // If the worker died with a captured panic message,
+                // surface it so the caller knows *why* the worker is
+                // gone instead of a generic "exited".
+                let captured = self
+                    .panic_msg
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                match captured {
+                    Some(msg) => anyhow!("llama.cpp worker thread panicked: {msg}"),
+                    None => anyhow!("llama.cpp worker thread has exited"),
+                }
+            })?;
         Ok(())
     }
 
