@@ -14,7 +14,7 @@ default = ["llm-mock"]
 # only `llm-mock` activates anything; the others are placeholders so
 # downstream consumers can start depending on the feature names.
 llm-mock = []
-llm-llama-cpp = ["dep:llama-cpp-2"]
+llm-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs"]
 llm-mlx = []
 llm-openvino = []
 
@@ -35,6 +35,10 @@ async-trait = "0.1"
 # exposes the high-level `LlamaSampler` chain builder we use for
 # temperature / top-k / top-p / repeat-penalty.
 llama-cpp-2 = { version = "0.1.144", optional = true, default-features = false, features = ["sampler"] }
+# `encoding_rs` is what `llama-cpp-2`'s `token_to_piece` takes its
+# decoder from. Pulled in alongside the llama.cpp feature so the
+# streaming loop can hand each piece to a UTF-8 decoder.
+encoding_rs = { version = "0.8", optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true
