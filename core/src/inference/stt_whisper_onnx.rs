@@ -1186,4 +1186,108 @@ mod tests {
             let _ = t.text;
         }
     }
+
+    /// Resampler regression: if our 48→16 resampler is destroying
+    /// information Whisper needs, this test fails. Loads the JFK
+    /// fixture (which transcribes correctly when fed at 16 kHz),
+    /// upsamples it to 48 kHz with a naive linear interp (NOT our
+    /// resampler — we want a clean 48-kHz reference), then puts that
+    /// 48-kHz audio through OUR ResamplingAudioSource path, then
+    /// transcribes the resulting 16-kHz output.
+    ///
+    /// Pre-fix expectation: matches the live demo symptom — empty
+    /// transcript even though the 16→16 path produces real text.
+    /// Post-fix expectation: real transcript (or at least non-empty),
+    /// matching the JFK ground truth.
+    #[test]
+    fn whisper_jfk_via_48k_resampler_roundtrip() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model_dir = manifest
+            .parent()
+            .unwrap()
+            .join("models")
+            .join("whisper-tiny.en");
+        let clip = manifest.join("tests").join("fixtures").join("jfk.wav");
+        if !model_dir.join("encoder_model.onnx").exists() || !clip.exists() {
+            eprintln!("skipping resampler-roundtrip test: model or fixture not present");
+            return;
+        }
+
+        // 1. Load the 16 kHz JFK clip.
+        let (samples_16k, sr) = read_wav_pcm16_mono(&clip);
+        assert_eq!(sr, 16_000);
+
+        // 2. Naive linear-interp upsample to 48 kHz. Cheap and clean
+        //    enough — we just need a 48 kHz signal that contains the
+        //    same speech information. Any artifacts here are constant
+        //    across runs so the test is deterministic.
+        let samples_48k: Vec<f32> = (0..samples_16k.len() * 3)
+            .map(|j| {
+                let f = j as f32 / 3.0;
+                let i = f as usize;
+                let frac = f - i as f32;
+                let a = samples_16k[i];
+                let b = if i + 1 < samples_16k.len() {
+                    samples_16k[i + 1]
+                } else {
+                    0.0
+                };
+                a + (b - a) * frac
+            })
+            .collect();
+        eprintln!(
+            "roundtrip: source 16k samples={} -> upsampled 48k samples={}",
+            samples_16k.len(),
+            samples_48k.len()
+        );
+
+        // 3. Run through OUR resampler 48k → 16k. Same code path as
+        //    the live demo's ResamplingAudioSource forwarder.
+        use crate::audio::Resampler;
+        let mut resampler = Resampler::new(48_000, 16_000).expect("build resampler");
+        let mut samples_back: Vec<f32> = resampler.process(&samples_48k);
+        samples_back.extend(resampler.flush());
+        eprintln!(
+            "roundtrip: 48k → resampler → 16k samples={} (expected ≈{})",
+            samples_back.len(),
+            samples_16k.len()
+        );
+
+        // 4. Quick stats on the round-tripped audio.
+        let (peak, rms, dc, zc) = audio_stats(&samples_back);
+        eprintln!(
+            "roundtrip stats: peak={peak:.3} rms={rms:.4} dc={dc:.5} zcr={:.3}",
+            zc as f32 / samples_back.len().max(1) as f32
+        );
+
+        // 5. Run it through Whisper.
+        let cfg = SttConfig {
+            model_path: model_dir.to_string_lossy().into_owned(),
+            sample_rate: 16_000,
+            use_gpu: false,
+            initial_prompt: None,
+        };
+        let mut engine = WhisperOnnxEngine::new(cfg).expect("engine constructs");
+        engine.push_audio(&AudioFrame::new_mono(samples_back, 16_000));
+        let t = engine.transcribe(true).expect("transcribe ok");
+        eprintln!(
+            "roundtrip transcript ({} chars): {:?}",
+            t.text.chars().count(),
+            t.text
+        );
+
+        // The fixture transcript should still be present in some form.
+        // If this assertion fails, our resampler is destroying Whisper-
+        // critical features even though the audio sounds fine to humans.
+        let lowered = t.text.to_lowercase();
+        let hit = ["country", "ask", "fellow", "americans"]
+            .iter()
+            .any(|w| lowered.contains(w));
+        assert!(
+            hit,
+            "expected JFK vocabulary in roundtripped transcript {:?}; \
+             resampler is destroying Whisper-critical features",
+            t.text
+        );
+    }
 }
