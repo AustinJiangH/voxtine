@@ -7,3 +7,31 @@ CMAKE = "C:\\Program Files\\CMake\\bin\\cmake.exe"
 # so the `llm-llama-cpp` feature builds cleanly on Windows MSVC.
 CFLAGS = "-utf-8"
 CXXFLAGS = "-utf-8"
+
+# ---------------------------------------------------------------------
+# Convenience aliases. llama.cpp's native compile is ~3–5 minutes on
+# a cold MSVC cache, so most day-to-day iteration should stay on the
+# default feature set (mock LLM + ONNX Whisper STT) and only pull the
+# heavy backends when actually testing them.
+#
+# Fast iteration (no llama.cpp, no Piper):
+#   cargo t           → test -p voixtin-core (default features)
+#   cargo c           → check -p voixtin-core
+#   cargo cl          → clippy -p voixtin-core --all-targets
+#
+# Full-stack (all real backends, cold build ~5 min, warm ~20 s):
+#   cargo t-all       → test with stt-whisper-onnx,llm-llama-cpp,tts-piper
+#   cargo c-all       → check with ^
+#   cargo cl-all      → clippy with ^ --all-targets
+#   cargo demo        → run the end-to-end talking_demo in release mode
+#   cargo demo-dev    → same, dev mode (slower inference, faster compile)
+# ---------------------------------------------------------------------
+[alias]
+t         = "test -p voixtin-core"
+c         = "check -p voixtin-core"
+cl        = "clippy -p voixtin-core --all-targets"
+t-all     = "test -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
+c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
+cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper --all-targets"
+demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
+demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper"

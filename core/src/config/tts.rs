@@ -74,6 +74,10 @@ pub enum TtsChoice {
 
 impl TtsChoice {
     pub fn build(&self, resolver: &ModelResolver) -> Result<TtsBackend> {
+        // `resolver` is only consulted by feature-gated real backends;
+        // silence the warning under builds that compile none of them.
+        #[cfg(not(feature = "tts-piper"))]
+        let _ = resolver;
         match self {
             TtsChoice::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
             #[cfg(feature = "tts-piper")]

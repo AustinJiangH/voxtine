@@ -43,7 +43,8 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 #   config declares `phoneme_type == "text"`; espeak-phonemized voices
 #   are a follow-up (we deliberately don't pull in espeak-ng native
 #   bindings — the MSVC build pain isn't worth it for a first backend).
-tts-piper = []
+#   Pulls serde_json for parsing the `*.onnx.json` voice config.
+tts-piper = ["dep:serde_json"]
 
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`
@@ -56,16 +57,18 @@ required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper"]
 [dependencies]
 tokio.workspace = true
 anyhow.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 log.workspace = true
+# `serde_json` is only needed by the Piper voice-config parser, so
+# it's optional and gated by `tts-piper`. (`tokenizers` transitively
+# pulls it when `stt-whisper-onnx` is enabled — which is the default
+# — but that's a private transitive, not a direct dep.)
+serde_json = { workspace = true, optional = true }
 
 cpal = "0.15"
 # whisper.cpp backend (gated behind `stt-whisper-cpp`). Optional to keep
 # ggml out of the default binary so `llm-llama-cpp` links cleanly.
 whisper-rs = { version = "0.16.0", optional = true }
 ort = "2.0.0-rc.12" # Silero VAD + Whisper ONNX
-async-trait = "0.1"
 # llama.cpp backend (gated behind `llm-llama-cpp`). `default-features = false`
 # avoids pulling OpenMP + Android stdcxx on Windows/MSVC; the `sampler` feature
 # exposes the high-level `LlamaSampler` chain builder we use for
