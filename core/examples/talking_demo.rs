@@ -1,0 +1,324 @@
+//! End-to-end "talking demo": real Silero VAD + Whisper ONNX STT +
+//! llama.cpp LLM + Piper TTS, wired through `EngineConfig`.
+//!
+//! Run with:
+//!
+//! ```bash
+//! cargo run --release --example talking_demo -p voixtin-core \
+//!     --features stt-whisper-onnx,llm-llama-cpp,tts-piper
+//! ```
+//!
+//! # Models
+//!
+//! The demo resolves model paths via `ModelResolver`. By default it
+//! looks for files under `./models/` relative to the repo root. Each
+//! path can be overridden with an environment variable:
+//!
+//! | Env var                 | Default path under `./models/`                    |
+//! |-------------------------|--------------------------------------------------|
+//! | `VOIXTIN_WHISPER_MODEL` | `whisper-tiny.en/` (a directory, not a file)    |
+//! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
+//! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
+//! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
+//! | `VOIXTIN_DEMO_TTS`      | `piper` if voice file exists, else `sine`       |
+//!
+//! Download targets (HuggingFace / GitHub direct):
+//!
+//! - `Xenova/whisper-tiny.en` → the `onnx/` dir as `models/whisper-tiny.en/`
+//! - `snakers4/silero-vad` → `src/silero_vad/data/silero_vad.onnx`
+//! - `Qwen/Qwen2.5-0.5B-Instruct-GGUF` → `qwen2.5-0.5b-instruct-q4_k_m.gguf`
+//! - `rhasspy/piper-voices` → any `phoneme_type: "text"` voice. The only
+//!   one at the time of writing is `uk_UA-ukrainian_tts-medium`.
+//!
+//! Model fetching is a deliberate non-concern of the core library —
+//! the user (or UI) drops the files where the resolver can find them.
+//!
+//! # Caveats
+//!
+//! - **Sample-rate mismatch.** The capture device runs at its native
+//!   rate (48 kHz on most laptops). Whisper expects 16 kHz. Core
+//!   doesn't yet resample between capture and STT, so Whisper sees
+//!   pitched-up, time-compressed samples and produces near-gibberish
+//!   transcripts. This demo is valuable to prove the plumbing closes
+//!   end-to-end (VAD → STT → LLM → TTS → playback); usable
+//!   transcription is gated on a follow-up branch that adds a
+//!   resampler in `crate::audio`.
+//! - **Ukrainian Piper voice.** `uk_UA-ukrainian_tts-medium` is the
+//!   only `phoneme_type: "text"` voice in the Piper catalog — the
+//!   common English ones are `phoneme_type: "espeak"`, which needs
+//!   native espeak-ng that voixtin deliberately avoids on Windows.
+//!   So the TTS produces audio, but the English reply gets mapped to
+//!   Ukrainian phonemes. Set `VOIXTIN_DEMO_TTS=sine` for a clean
+//!   audio check if you want to confirm playback end-to-end without
+//!   the language mismatch.
+//! - **Wear headphones.** The VAD retriggers on its own output
+//!   otherwise (no AEC yet).
+
+use anyhow::{bail, Context, Result};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use voixtin_core::config::{
+    EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
+};
+use voixtin_core::engine::{AgentHandler, NoOpHandler};
+use voixtin_core::pipeline::TurnMetrics;
+
+// ---------------------------------------------------------------------
+// Model-path resolution
+// ---------------------------------------------------------------------
+
+const DEFAULT_MODELS_DIR: &str = "models";
+const DEFAULT_WHISPER_DIR: &str = "whisper-tiny.en";
+const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
+const DEFAULT_LLM_FILE: &str = "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+const DEFAULT_PIPER_VOICE: &str = "piper/uk_UA-ukrainian_tts-medium/voice.onnx";
+
+/// Absolute path to each model artefact the demo needs. Populated from
+/// env vars + defaults; checked on startup so we can print a single
+/// clear error instead of dying halfway through engine construction.
+struct ModelPaths {
+    models_root: PathBuf,
+    whisper_dir: PathBuf,
+    vad_file: PathBuf,
+    llm_file: PathBuf,
+    piper_voice: PathBuf,
+}
+
+impl ModelPaths {
+    fn resolve() -> Result<Self> {
+        let models_root = env::var_os("VOIXTIN_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MODELS_DIR));
+
+        let models_root = models_root
+            .canonicalize()
+            .with_context(|| format!("models dir {:?} does not exist", models_root))?;
+
+        let whisper_dir = env_or_join(&models_root, "VOIXTIN_WHISPER_MODEL", DEFAULT_WHISPER_DIR);
+        let vad_file = env_or_join(&models_root, "VOIXTIN_VAD_MODEL", DEFAULT_VAD_FILE);
+        let llm_file = env_or_join(&models_root, "VOIXTIN_LLM_MODEL", DEFAULT_LLM_FILE);
+        let piper_voice = env_or_join(&models_root, "VOIXTIN_PIPER_VOICE", DEFAULT_PIPER_VOICE);
+
+        Ok(Self {
+            models_root,
+            whisper_dir,
+            vad_file,
+            llm_file,
+            piper_voice,
+        })
+    }
+
+    /// Returns an error describing every missing path at once, so the
+    /// user doesn't have to re-run to discover the next one.
+    fn validate(&self) -> Result<()> {
+        let mut missing: Vec<String> = Vec::new();
+        if !self.whisper_dir.is_dir() {
+            missing.push(format!(
+                "  VOIXTIN_WHISPER_MODEL → {:?} (directory with encoder_model.onnx + decoder_model.onnx + tokenizer.json)",
+                self.whisper_dir
+            ));
+        }
+        if !self.vad_file.is_file() {
+            missing.push(format!("  VOIXTIN_VAD_MODEL     → {:?}", self.vad_file));
+        }
+        if !self.llm_file.is_file() {
+            missing.push(format!("  VOIXTIN_LLM_MODEL     → {:?}", self.llm_file));
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "required model files are missing:\n{}\n\nDrop the files at the paths above, \
+                 or override with the corresponding environment variable. See the module \
+                 docstring for download sources.",
+                missing.join("\n")
+            );
+        }
+    }
+}
+
+fn env_or_join(root: &Path, var: &str, default_rel: &str) -> PathBuf {
+    match env::var_os(var) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        }
+        None => root.join(default_rel),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Pretty-printing handler
+// ---------------------------------------------------------------------
+
+struct DemoHandler {
+    turn_started_at: Option<Instant>,
+}
+
+impl AgentHandler for DemoHandler {
+    fn on_speech_started(&mut self) {
+        self.turn_started_at = Some(Instant::now());
+        eprintln!("\n[pipeline] speech started");
+    }
+
+    fn on_speech_ended(&mut self) {
+        eprintln!("[pipeline] speech ended");
+    }
+
+    fn on_partial_transcript(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            eprintln!("[pipeline] partial: {text}");
+        }
+    }
+
+    fn on_final_transcript(&mut self, text: &str) {
+        eprintln!("[pipeline] final:   {text}");
+    }
+
+    fn on_token(&mut self, text: &str) {
+        // Stream raw tokens to stderr as they arrive so the user can see
+        // the LLM thinking. No newline until `on_sentence` fires.
+        eprint!("{text}");
+    }
+
+    fn on_sentence(&mut self, text: &str) {
+        eprintln!("\n[pipeline] sentence: {text}");
+    }
+
+    fn on_turn_metrics(&mut self, m: &TurnMetrics) {
+        let fmt_ms = |d: Option<std::time::Duration>| -> String {
+            d.map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()))
+        };
+        eprintln!(
+            "[metrics] turn {} | ttft {} | first sentence {} | llm total {} ms",
+            m.turn_id,
+            fmt_ms(m.llm_ttft),
+            fmt_ms(m.llm_first_sentence),
+            m.llm_total.as_millis()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------
+
+fn choose_tts(piper_voice: &Path) -> TtsChoice {
+    // Priority: explicit env override > Piper if voice file present >
+    // sine fallback. Sine is always a safe default — hearable audio
+    // without any model file.
+    let env_choice = env::var("VOIXTIN_DEMO_TTS")
+        .ok()
+        .map(|s| s.to_ascii_lowercase());
+    let want_sine = matches!(env_choice.as_deref(), Some("sine" | "sine_tone"));
+    let want_piper = matches!(env_choice.as_deref(), Some("piper"));
+
+    if want_sine {
+        return TtsChoice::Sine {
+            sample_rate: 48_000,
+        };
+    }
+
+    let piper_available = piper_voice.is_file();
+    if piper_available || want_piper {
+        if !piper_available {
+            eprintln!(
+                "[warn] VOIXTIN_DEMO_TTS=piper but {:?} is missing — falling back to sine",
+                piper_voice
+            );
+            return TtsChoice::Sine {
+                sample_rate: 48_000,
+            };
+        }
+        TtsChoice::Piper {
+            model: piper_voice.to_string_lossy().into_owned(),
+            voice: None,
+            length_scale: 1.0,
+            noise_scale: 0.667,
+            noise_w: 0.8,
+        }
+    } else {
+        TtsChoice::Sine {
+            sample_rate: 48_000,
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let paths = ModelPaths::resolve().context("resolving model paths")?;
+    paths.validate()?;
+
+    let resolver = ModelResolver::empty().with_path(&paths.models_root);
+
+    let vad = VadChoice::Silero {
+        model: paths.vad_file.to_string_lossy().into_owned(),
+        sample_rate: 16_000,
+    };
+    let stt = SttChoice::WhisperOnnx {
+        model: paths.whisper_dir.to_string_lossy().into_owned(),
+        sample_rate: 16_000,
+        use_gpu: false,
+        initial_prompt: None,
+    };
+    let llm = LlmChoice::LlamaCpp {
+        model: paths.llm_file.to_string_lossy().into_owned(),
+        n_ctx: 4096,
+        n_gpu_layers: 0,
+        seed: 0xFFFF_FFFF,
+        threads: 0,
+    };
+    let tts = choose_tts(&paths.piper_voice);
+
+    // Print the resolved configuration before building so a misread
+    // env var doesn't leave the user wondering which model loaded.
+    eprintln!("voixtin talking demo");
+    eprintln!("  models root: {:?}", paths.models_root);
+    eprintln!("  VAD:  Silero  @ {:?}", paths.vad_file);
+    eprintln!("  STT:  Whisper @ {:?}", paths.whisper_dir);
+    eprintln!("  LLM:  llama.cpp @ {:?}", paths.llm_file);
+    match &tts {
+        TtsChoice::Piper { model, .. } => {
+            eprintln!("  TTS:  Piper   @ {model:?}");
+        }
+        TtsChoice::Sine { sample_rate } => {
+            eprintln!("  TTS:  sine tone ({sample_rate} Hz, fallback)");
+        }
+    }
+    eprintln!();
+
+    let cfg = EngineConfig::new()
+        .with_vad(vad)
+        .with_stt(stt)
+        .with_llm(llm)
+        .with_tts(tts)
+        .with_model_resolver(resolver);
+
+    let builder = cfg.build_direct().context("building engine")?;
+    let engine = builder
+        .cpal_defaults()
+        .context("configuring audio defaults")?
+        .run(DemoHandler {
+            turn_started_at: None,
+        })?;
+
+    eprintln!("engine running — speak into the default mic. Ctrl-C to exit.");
+    eprintln!("(tip: wear headphones — no AEC yet)");
+    eprintln!(
+        "(note: transcripts may be gibberish until the capture→STT resampler \
+         branch lands — the mic runs at 48 kHz but Whisper wants 16 kHz)"
+    );
+
+    // Keep the engine alive for the lifetime of the process. A real
+    // app would wire this to a Ctrl-C signal handler.
+    let _ = NoOpHandler;
+    engine.wait().await
+}

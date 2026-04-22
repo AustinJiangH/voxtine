@@ -16,3 +16,7 @@ Cargo.lock
 # OS
 .DS_Store
 Thumbs.db
+
+# Downloaded model weights. Never tracked — the core library just
+# resolves paths; model distribution is an app-level concern.
+/models/

@@ -45,6 +45,14 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 #   bindings — the MSVC build pain isn't worth it for a first backend).
 tts-piper = []
 
+# The full-pipeline demo needs all three real backends. Declaring it
+# as `required-features` means `cargo run --example talking_demo`
+# without the right flags fails with a clear message instead of a
+# wall of cfg-gated type errors.
+[[example]]
+name = "talking_demo"
+required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper"]
+
 [dependencies]
 tokio.workspace = true
 anyhow.workspace = true
