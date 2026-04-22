@@ -232,6 +232,20 @@ pub trait LlmProvider {
         tx: mpsc::Sender<LlmEvent>,
         abort_signal: Arc<AtomicBool>,
     ) -> Result<()>;
+
+    /// Reset any accumulated conversational state. After this call, the
+    /// next `generate_stream` must be processed as a fresh conversation
+    /// (e.g. a backend that caches KV across turns must drop that cache).
+    ///
+    /// Default: no-op, which is correct for backends that re-tokenise
+    /// the full prompt on every call and carry no inter-call state
+    /// (the mock, for instance).
+    ///
+    /// TODO(follow-up): the pipeline doesn't yet call this. Wiring it
+    /// into `PipelineBuilder::end_conversation` / the handoff between
+    /// barge-in turns is tracked separately; the trait default keeps
+    /// this change purely additive for now.
+    fn reset_conversation(&mut self) {}
 }
 
 // ---------------------------------------------------------------------

@@ -46,6 +46,13 @@ impl LlmProvider for LlmBackend {
             LlmBackend::LlamaCpp(l) => l.generate_stream(request, tx, abort_signal),
         }
     }
+    fn reset_conversation(&mut self) {
+        match self {
+            LlmBackend::Mock(m) => m.reset_conversation(),
+            #[cfg(feature = "llm-llama-cpp")]
+            LlmBackend::LlamaCpp(l) => l.reset_conversation(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
