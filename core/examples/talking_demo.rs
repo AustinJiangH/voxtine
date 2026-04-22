@@ -24,17 +24,23 @@
 //! | `VOIXTIN_DEMO_TTS`      | `piper` if voice file exists, else `sine`       |
 //! | `VOIXTIN_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
 //! | `VOIXTIN_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
+//! | `VOIXTIN_DEMO_GAIN`     | Linear capture gain (default `1.0`)             |
 //!
 //! Per-file env vars may hold either an absolute path (used as-is)
 //! or a relative path (joined under the resolved models root).
 //!
-//! If the demo prints `silero: last ~1s max_prob=0.05` style lines
-//! without ever firing `[pipeline] speech started`, your mic is too
-//! quiet for Silero's default 0.8 start threshold. Drop it:
+//! Tuning a quiet mic (e.g. Surface laptops):
 //!
-//! ```bash
-//! VOIXTIN_VAD_START=0.4 cargo demo
-//! ```
+//! 1. Run the demo. Look at the `silero: heartbeat` lines while
+//!    speaking. They print both `max_prob` AND `peak_amp` (peak
+//!    sample magnitude on the input).
+//! 2. If `peak_amp` is below ~0.2 even when you're speaking
+//!    normally, the mic is delivering quiet PCM. Bump the demo gain:
+//!    `VOIXTIN_DEMO_GAIN=4.0 cargo demo`. Re-check `peak_amp` —
+//!    aim for `0.3–0.6` on speech peaks.
+//! 3. If `peak_amp` is healthy but `max_prob` stays under the
+//!    default 0.8 threshold, drop the threshold:
+//!    `VOIXTIN_VAD_START=0.5 VOIXTIN_VAD_END=0.2 cargo demo`.
 //!
 //! Download targets (HuggingFace / GitHub direct):
 //!
@@ -64,6 +70,7 @@ use anyhow::{bail, Context, Result};
 use std::env;
 use std::path::{Path, PathBuf};
 
+use voixtin_core::audio::{AudioDriverConfig, PlaybackConfig};
 use voixtin_core::config::{
     EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
 };
@@ -338,9 +345,18 @@ async fn main() -> Result<()> {
         .with_tts(tts)
         .with_model_resolver(resolver);
 
+    let capture_gain = parse_env_f32("VOIXTIN_DEMO_GAIN").unwrap_or(1.0);
+    if capture_gain != 1.0 {
+        eprintln!("  capture gain: {capture_gain:.2}×");
+    }
+    let capture = AudioDriverConfig {
+        gain: capture_gain,
+        ..AudioDriverConfig::default()
+    };
+
     let builder = cfg.build_direct().context("building engine")?;
     let engine = builder
-        .cpal_defaults()
+        .cpal(capture, PlaybackConfig::default())
         .context("configuring audio defaults")?
         .run(DemoHandler)?;
 

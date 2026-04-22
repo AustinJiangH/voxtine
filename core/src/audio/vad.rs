@@ -120,6 +120,14 @@ pub struct VadEngine {
     /// debug logging. Without this, a quiet mic that never crosses
     /// `start_threshold` looks identical to no audio at all.
     window_max_prob: f32,
+    /// Rolling max absolute sample amplitude since the last heartbeat.
+    /// Logged alongside `max_prob` so operators can distinguish the
+    /// two failure modes:
+    ///   - peak_amp ~0.5+ but max_prob low → audio is loud but
+    ///     non-speech (model is right, mic is fine).
+    ///   - peak_amp << 0.1 → audio is too quiet at the source. Apply
+    ///     `AudioDriverConfig::gain` or fix mic gain at the OS.
+    window_peak_amp: f32,
     /// Wall-clock time of the last heartbeat emission. Time-based
     /// throttle (not frame-count) because callers can be either CPAL
     /// (~10 ms per AudioFrame) or batch-driven (one big frame per
@@ -146,6 +154,7 @@ impl VadEngine {
             consecutive_speech_frames: 0,
             silence_ms_accum: 0,
             window_max_prob: 0.0,
+            window_peak_amp: 0.0,
             last_heartbeat_at: std::time::Instant::now(),
         })
     }
@@ -258,6 +267,17 @@ impl VadProvider for VadEngine {
                 frame.sample_rate
             );
         }
+
+        // Track absolute sample amplitude alongside Silero's
+        // probability. Cheap (one pass over the chunk) and the only
+        // way to tell "mic is quiet" apart from "audio is loud but
+        // not speech-like" without external tools.
+        let peak = frame
+            .samples
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        self.window_peak_amp = self.window_peak_amp.max(peak);
+
         let prob = self.score_frame(&frame.samples)?;
 
         // Time-based heartbeat: emit at most once per HEARTBEAT_INTERVAL
@@ -269,11 +289,13 @@ impl VadProvider for VadEngine {
         if now.duration_since(self.last_heartbeat_at) >= HEARTBEAT_INTERVAL {
             tracing::info!(
                 max_prob = format!("{:.3}", self.window_max_prob),
+                peak_amp = format!("{:.3}", self.window_peak_amp),
                 state = ?self.state,
                 start_thresh = format!("{:.2}", self.config.start_threshold),
                 "silero: heartbeat"
             );
             self.window_max_prob = 0.0;
+            self.window_peak_amp = 0.0;
             self.last_heartbeat_at = now;
         }
 
