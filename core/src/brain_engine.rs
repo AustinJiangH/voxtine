@@ -7,8 +7,8 @@
 //! drives response generation.
 
 use crate::audio::{
-    AudioDriverConfig, AudioSink, AudioSource, BargeInController, CpalAudioSource,
-    CpalPlaybackSink, Flushable, PlaybackConfig,
+    AudioDriverConfig, AudioSink, AudioSource, CpalAudioSource, CpalPlaybackSink, Flushable,
+    PlaybackConfig,
 };
 use crate::audio::vad::VadProvider;
 use crate::brain_pipeline::BrainPipeline;

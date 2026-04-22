@@ -21,7 +21,6 @@ use crate::inference::stt::SttProvider;
 use crate::media::{AudioFrame, TokenFrame};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -93,7 +92,6 @@ where
             Partial {
                 text: String,
                 emitted_at: Instant,
-                now: Instant,
             },
         }
 
@@ -129,7 +127,6 @@ where
                             Decision::Partial {
                                 text: transcript.text,
                                 emitted_at: transcript.emitted_at,
-                                now,
                             }
                         } else {
                             Decision::None
@@ -203,7 +200,7 @@ where
                     .await?;
                 }
             }
-            Decision::Partial { text, emitted_at, .. } => {
+            Decision::Partial { text, emitted_at } => {
                 self.event_tx
                     .send(PipelineEvent::PartialTranscript {
                         text,

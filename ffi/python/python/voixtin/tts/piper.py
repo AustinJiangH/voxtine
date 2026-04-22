@@ -1,0 +1,13 @@
+"""Piper TTS backend — fast CPU synthesis.
+
+Not yet implemented. See the TTS design doc and the planned
+``feat/tts-piper-backend`` branch.
+"""
+
+
+class PiperTTS:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "PiperTTS is not yet implemented. Use voixtin.tts.SineTTS "
+            "for smoke tests."
+        )

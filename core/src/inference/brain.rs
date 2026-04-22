@@ -11,7 +11,6 @@
 //! See [[2026-04-21 Direct and Agent Modes]] for when to use each.
 
 use crate::inference::llm::{GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams};
-use crate::media::TokenFrame;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -303,8 +302,4 @@ mod tests {
         };
     }
 
-    #[test]
-    fn token_frame_import_is_used() {
-        let _ = TokenFrame::now("x");
-    }
 }

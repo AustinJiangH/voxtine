@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "voixtin"
+version = "0.1.0"
+description = "Local-first voice agent framework — Python SDK"
+requires-python = ">=3.8"
+license = { text = "TBD" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Operating System :: OS Independent",
+]
+
+[tool.maturin]
+# Compiled extension lives at voixtin._core; pure-Python sources live
+# under `python/voixtin/`.
+module-name = "voixtin._core"
+python-source = "python"
+features = ["pyo3/extension-module"]
