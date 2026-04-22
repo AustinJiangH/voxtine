@@ -233,6 +233,13 @@ impl Brain for PyCallableBrain {
                 // is a simple function that returns a canned reply"
                 // case).
                 if let Ok(as_str) = result.extract::<String>(py) {
+                    // Check the abort flag once before forwarding so
+                    // a barge-in that fired while the Python callable
+                    // was running doesn't inject a stale chunk that
+                    // the pipeline has to gate out downstream.
+                    if abort.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let _ = tx.blocking_send(as_str);
                     return;
                 }
