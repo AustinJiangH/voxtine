@@ -112,6 +112,19 @@ pub struct VadEngine {
     /// what produces the "peak prob ~0.3 for clean speech" symptom
     /// that prompted this fix.
     context: Vec<f32>,
+    /// Sample accumulator. CPAL callbacks deliver ~10 ms (160 samples
+    /// at 16 kHz) per AudioFrame, but Silero's chunk size is 512.
+    /// We buffer here and only invoke the model on full chunks; the
+    /// previous implementation zero-padded sub-chunk frames, which
+    /// (a) gave the model 70% silence per call → depressed scores,
+    /// and (b) silently destroyed the v5 context on every call by
+    /// saving the trailing zeros as the next prefix.
+    pending: Vec<f32>,
+    /// Last `VadDecision` produced. When `process()` is called with
+    /// audio that doesn't yet add up to a full chunk, we return this
+    /// instead of running ONNX or transitioning state — steady-state
+    /// is the right answer when we have no new evidence.
+    last_decision: VadDecision,
     consecutive_speech_frames: u32,
     silence_ms_accum: u32,
     /// Rolling max probability since the last heartbeat. Emitted at
@@ -144,13 +157,25 @@ impl VadEngine {
             .commit_from_file(&config.model_path)
             .context("Failed to load VAD model")?;
 
+        // Silero v5 only natively supports 8 / 16 kHz. Reject
+        // anything else at construction so we don't silently fall
+        // back to a 16 kHz chunk size against a different actual rate.
+        if !matches!(config.sample_rate, 8_000 | 16_000) {
+            anyhow::bail!(
+                "Silero VAD v5 supports only 8 kHz or 16 kHz; got {} Hz. Resample upstream.",
+                config.sample_rate
+            );
+        }
         let context_len = silero_context_samples(config.sample_rate);
+        let chunk_len = silero_chunk_samples(config.sample_rate);
         Ok(Self {
             session,
             config,
             state: VadState::Silence,
             lstm_state: vec![0.0; 2 * 1 * 128],
             context: vec![0.0; context_len],
+            pending: Vec::with_capacity(chunk_len * 2),
+            last_decision: VadDecision::new(VadState::Silence, 0.0),
             consecutive_speech_frames: 0,
             silence_ms_accum: 0,
             window_max_prob: 0.0,
@@ -160,6 +185,7 @@ impl VadEngine {
     }
 
     /// Run one Silero frame and return the speech probability in [0, 1].
+    /// Requires `samples.len() == silero_chunk_samples(sample_rate)`.
     /// Mutates `lstm_state` and `context` to carry recurrent + context
     /// state forward into the next call.
     ///
@@ -167,37 +193,25 @@ impl VadEngine {
     ///   `[ctx_64 | chunk_512]` → tensor shape `[1, 576]`
     /// Silero v5 input layout (8 kHz):
     ///   `[ctx_32 | chunk_256]` → tensor shape `[1, 288]`
-    fn score_frame(&mut self, samples: &[f32]) -> Result<f32> {
+    fn score_frame(&mut self, chunk: &[f32]) -> Result<f32> {
         let chunk_n = silero_chunk_samples(self.config.sample_rate);
         let ctx_n = silero_context_samples(self.config.sample_rate);
+        debug_assert_eq!(chunk.len(), chunk_n);
+        debug_assert_eq!(self.context.len(), ctx_n);
 
-        // 1. Normalise the input chunk to exactly `chunk_n` samples.
-        let chunk: Vec<f32> = match samples.len().cmp(&chunk_n) {
-            std::cmp::Ordering::Equal => samples.to_vec(),
-            std::cmp::Ordering::Greater => samples[..chunk_n].to_vec(),
-            std::cmp::Ordering::Less => {
-                let mut padded = samples.to_vec();
-                padded.resize(chunk_n, 0.0);
-                padded
-            }
-        };
-
-        // 2. Build the model input as `[context | chunk]`. On the
+        // 1. Build the model input as `[context | chunk]`. On the
         //    very first call `context` is all zeros; subsequent calls
         //    carry the last `ctx_n` samples of the previous concat.
-        debug_assert_eq!(self.context.len(), ctx_n);
         let total_n = ctx_n + chunk_n;
         let mut full_input: Vec<f32> = Vec::with_capacity(total_n);
         full_input.extend_from_slice(&self.context);
-        full_input.extend_from_slice(&chunk);
+        full_input.extend_from_slice(chunk);
 
-        // 3. Save the new context BEFORE handing the buffer to ORT
-        //    (cheap clone of `ctx_n` floats; avoids holding onto the
-        //    tensor's owned buffer afterwards).
+        // 2. Save the new context BEFORE handing the buffer to ORT.
         self.context
             .copy_from_slice(&full_input[total_n - ctx_n..]);
 
-        // 4. Run the model.
+        // 3. Run the model.
         let input_tensor = Tensor::from_array(([1_i64, total_n as i64], full_input))
             .context("build input tensor")?;
         let state_tensor = Tensor::from_array(([2_i64, 1, 128], self.lstm_state.clone()))
@@ -267,29 +281,51 @@ impl VadProvider for VadEngine {
                 frame.sample_rate
             );
         }
+        if frame.channels > 1 {
+            anyhow::bail!(
+                "VadEngine expects mono frames, got {} channels — downmix upstream",
+                frame.channels
+            );
+        }
 
-        // Track absolute sample amplitude alongside Silero's
-        // probability. Cheap (one pass over the chunk) and the only
-        // way to tell "mic is quiet" apart from "audio is loud but
-        // not speech-like" without external tools.
+        // Track peak amplitude over the raw incoming buffer (not the
+        // chunked view). One pass; cheap. Distinguishes "mic is quiet"
+        // from "audio is loud but non-speech" in the heartbeat below.
         let peak = frame
             .samples
             .iter()
             .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         self.window_peak_amp = self.window_peak_amp.max(peak);
 
-        let prob = self.score_frame(&frame.samples)?;
+        // Accumulate samples. CPAL frames at ~10 ms (~160 samples at
+        // 16 kHz) are smaller than Silero's required chunk (512), so
+        // we buffer until we have at least one full chunk and then
+        // drain it. A single AudioFrame can also be larger (huge CPAL
+        // buffers, or batch sources) — in that case we run the model
+        // multiple times back-to-back.
+        self.pending.extend_from_slice(&frame.samples);
+
+        let chunk_n = silero_chunk_samples(self.config.sample_rate);
+        let mut produced_decision = false;
+        while self.pending.len() >= chunk_n {
+            let chunk: Vec<f32> = self.pending.drain(..chunk_n).collect();
+            let prob = self.score_frame(&chunk)?;
+            let new_state = self.update_state(prob);
+            self.last_decision = VadDecision::new(new_state, prob);
+            self.window_max_prob = self.window_max_prob.max(prob);
+            produced_decision = true;
+        }
 
         // Time-based heartbeat: emit at most once per HEARTBEAT_INTERVAL
         // so the log doesn't drown the rest of the engine output when a
         // chatty source (CPAL ~10 ms/callback, resampler bridge frames,
         // etc.) drives the VAD many times per second.
-        self.window_max_prob = self.window_max_prob.max(prob);
         let now = std::time::Instant::now();
         if now.duration_since(self.last_heartbeat_at) >= HEARTBEAT_INTERVAL {
             tracing::info!(
                 max_prob = format!("{:.3}", self.window_max_prob),
                 peak_amp = format!("{:.3}", self.window_peak_amp),
+                pending = self.pending.len(),
                 state = ?self.state,
                 start_thresh = format!("{:.2}", self.config.start_threshold),
                 "silero: heartbeat"
@@ -299,7 +335,14 @@ impl VadProvider for VadEngine {
             self.last_heartbeat_at = now;
         }
 
-        Ok(VadDecision::new(self.update_state(prob), prob))
+        // Sub-chunk frames: no new evidence; return steady-state.
+        // (Silently swallowing into `pending` is the right behavior —
+        // the next frame will eventually push us over chunk_n and a
+        // real decision will fire.)
+        if !produced_decision {
+            return Ok(self.last_decision);
+        }
+        Ok(self.last_decision)
     }
 }
 
