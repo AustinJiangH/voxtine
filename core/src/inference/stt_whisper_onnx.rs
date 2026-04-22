@@ -738,6 +738,33 @@ impl SttProvider for WhisperOnnxEngine {
         let samples_n = samples.len();
         let started_at = std::time::Instant::now();
 
+        // Audio statistics over the slice. These let us tell the
+        // difference between "model is broken" (loud well-shaped
+        // audio → empty transcript) and "audio is wrong" (silence /
+        // garbage / wrong scale → model has nothing to transcribe).
+        // Computed once over the slice; cheap.
+        let (peak, rms, dc, zero_crossings) = audio_stats(&samples);
+
+        // Optional WAV dump for offline inspection. Triggered only
+        // when VOIXTIN_STT_DUMP_DIR is set (env var). Each transcribe
+        // call writes a timestamped 16-bit-PCM mono WAV — drop them
+        // into Audacity / play them back to confirm what Whisper is
+        // actually hearing.
+        if let Ok(dir) = std::env::var("VOIXTIN_STT_DUMP_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let kind = if is_final { "final" } else { "partial" };
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = dir.join(format!("stt_{kind}_{stamp}.wav"));
+            if let Err(e) = dump_pcm16_wav(&path, &samples, self.config.sample_rate) {
+                tracing::warn!("stt-onnx: WAV dump to {:?} failed: {}", path, e);
+            } else {
+                tracing::info!(path = %path.display(), "stt-onnx: dumped slice to WAV");
+            }
+        }
+
         let mel = log_mel_spectrogram(&samples, &self.mel_filters, &self.window);
         let (hidden, shape) = self.run_encoder(mel)?;
         let text = self.run_decoder(hidden, shape)?;
@@ -753,6 +780,10 @@ impl SttProvider for WhisperOnnxEngine {
             samples = samples_n,
             start_idx = self.start_idx,
             buffer_len = self.audio_buffer.len(),
+            peak = format!("{peak:.3}"),
+            rms = format!("{rms:.4}"),
+            dc = format!("{dc:.5}"),
+            zcr = format!("{:.3}", zero_crossings as f32 / samples_n.max(1) as f32),
             chars = text.chars().count(),
             ms = elapsed.as_millis() as u64,
             preview = text.chars().take(80).collect::<String>().as_str(),
@@ -761,6 +792,75 @@ impl SttProvider for WhisperOnnxEngine {
 
         Ok(Transcript::now(text, is_final))
     }
+}
+
+/// Quick stats over an audio slice. `peak` = max absolute amplitude;
+/// `rms` = root-mean-square energy; `dc` = mean (DC offset — should
+/// be near zero for properly-windowed mic audio); `zero_crossings` =
+/// raw count of sign changes (a rough proxy for spectral content —
+/// way too high or too low signals something off).
+fn audio_stats(samples: &[f32]) -> (f32, f32, f32, usize) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0, 0);
+    }
+    let mut peak = 0.0f32;
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut zc = 0usize;
+    let mut prev = samples[0];
+    for &s in samples {
+        let abs = s.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum += s as f64;
+        sum_sq += (s as f64) * (s as f64);
+        if (prev >= 0.0) != (s >= 0.0) {
+            zc += 1;
+        }
+        prev = s;
+    }
+    let n = samples.len() as f64;
+    let dc = (sum / n) as f32;
+    let rms = ((sum_sq / n).sqrt()) as f32;
+    (peak, rms, dc, zc)
+}
+
+/// Write a slice of f32 mono samples to a 16-bit-PCM WAV file.
+/// Diagnostic only — used by the `VOIXTIN_STT_DUMP_DIR` env-gated
+/// dump in `transcribe`. Minimal RIFF header; no bells, no whistles.
+fn dump_pcm16_wav(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut f = std::fs::File::create(path)?;
+    let bits_per_sample: u16 = 16;
+    let channels: u16 = 1;
+    let byte_rate: u32 = sample_rate * channels as u32 * (bits_per_sample / 8) as u32;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let data_bytes: u32 = (samples.len() as u32) * (bits_per_sample / 8) as u32;
+    let riff_size: u32 = 36 + data_bytes;
+
+    f.write_all(b"RIFF")?;
+    f.write_all(&riff_size.to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?; // PCM
+    f.write_all(&channels.to_le_bytes())?;
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&byte_rate.to_le_bytes())?;
+    f.write_all(&block_align.to_le_bytes())?;
+    f.write_all(&bits_per_sample.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_bytes.to_le_bytes())?;
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let i16_sample = (clamped * i16::MAX as f32) as i16;
+        f.write_all(&i16_sample.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
