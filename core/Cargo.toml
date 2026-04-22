@@ -58,11 +58,14 @@ llama-cpp-2 = { version = "0.1.144", optional = true, default-features = false, 
 # decoder from. Pulled in alongside the llama.cpp feature so the
 # streaming loop can hand each piece to a UTF-8 decoder.
 encoding_rs = { version = "0.8", optional = true }
-# HF `tokenizer.json` loader for the ONNX Whisper backend. The default
-# features (`onig`, `esaxx_fast`, `progressbar`) all build on MSVC in
-# this repo's toolchain — already resolved transitively today via
-# `mistralrs`, so pinning `0.21` keeps us on the single lockfile entry.
-tokenizers = { version = "0.21", default-features = true, optional = true }
+# HF `tokenizer.json` loader for the ONNX Whisper backend. We disable
+# default features because `esaxx_fast` pulls in a C++ sub-library
+# (`esaxx-rs/cpp`) that link-collides with other MSVC-built C++ deps
+# (notably the ORT runtime's C runtime choice), producing
+# `LNK1169 multiply-defined symbols`. We only need `onig` for the HF
+# pre-tokenizer regex engine; BPE training (`esaxx_fast`) and terminal
+# progress bars are irrelevant for runtime inference.
+tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 # STFT / FFT for the Whisper mel-spectrogram front-end.
 rustfft = { version = "6", optional = true }
 
