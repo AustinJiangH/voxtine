@@ -347,12 +347,17 @@ where
                         }
                         *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
                         *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
+                        // Publish `turn_id_slot` before `commit_flag` so
+                        // the forwarder (which loads commit_flag first,
+                        // then turn_id_slot) can't observe
+                        // commit=true / turn_id=0 under a weak memory
+                        // model. Release/Acquire pairs the two loads.
                         spec.turn_id_slot.store(turn_id, Ordering::Relaxed);
-                        spec.commit_flag.store(true, Ordering::Relaxed);
+                        spec.commit_flag.store(true, Ordering::Release);
                         spec.decision.notify_waiters();
                     } else {
                         // Miss — abort the speculation, run fresh.
-                        spec.abort_flag.store(true, Ordering::Relaxed);
+                        spec.abort_flag.store(true, Ordering::Release);
                         spec.decision.notify_waiters();
                         spawn_normal_llm_run(
                             self.llm.clone(),
@@ -423,7 +428,7 @@ where
 
     fn abort_speculation(&mut self) {
         if let Some(spec) = self.speculation.take() {
-            spec.abort_flag.store(true, Ordering::Relaxed);
+            spec.abort_flag.store(true, Ordering::Release);
             spec.decision.notify_waiters();
         }
     }
@@ -813,8 +818,11 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
             tokio::select! {
                 () = decision.notified() => {
                     // Wake on commit OR abort — re-check flags at the
-                    // top of the loop.
-                    if abort_flag.load(Ordering::Relaxed) {
+                    // top of the loop. Acquire pairs with the
+                    // Release store of `commit_flag` so when we next
+                    // read `turn_id_slot` we see the id that was
+                    // published alongside the commit.
+                    if abort_flag.load(Ordering::Acquire) {
                         return;
                     }
                     // commit_flag path falls through to the Passthrough
@@ -833,14 +841,23 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                 return;
                             }
                             // Not yet committed: wait for a decision.
+                            // `Notify::notify_waiters` doesn't store a
+                            // permit, so we must register the waiter
+                            // (via `.enable()`) BEFORE re-checking the
+                            // flags. Otherwise a commit/abort that
+                            // lands between the flag check and the
+                            // await is lost and the forwarder hangs.
                             loop {
-                                if abort_flag.load(Ordering::Relaxed) {
+                                let notified = decision.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if abort_flag.load(Ordering::Acquire) {
                                     return;
                                 }
-                                if commit_flag.load(Ordering::Relaxed) {
+                                if commit_flag.load(Ordering::Acquire) {
                                     break;
                                 }
-                                decision.notified().await;
+                                notified.await;
                             }
                             // Commit landed after llm_rx closed. Drain.
                             commit_and_drain(
@@ -858,7 +875,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                             return;
                         }
                     };
-                    if abort_flag.load(Ordering::Relaxed) {
+                    if abort_flag.load(Ordering::Acquire) {
                         return;
                     }
 
@@ -879,8 +896,12 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                         _ => {}
                     }
 
-                    if !committed && commit_flag.load(Ordering::Relaxed) {
+                    if !committed && commit_flag.load(Ordering::Acquire) {
                         // Transition: drain buffer, switch to passthrough.
+                        // The Acquire above pairs with the pipeline's
+                        // Release store of commit_flag, so the
+                        // subsequent turn_id_slot load sees the id
+                        // that was published alongside the commit.
                         committed = true;
                         let drained: Vec<LlmEvent> = {
                             let mut buf = buffered.lock().unwrap();
