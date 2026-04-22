@@ -7,6 +7,7 @@ pub mod buffer;
 pub mod driver;
 pub mod playback;
 pub mod processor;
+pub mod resampler;
 pub mod test_support;
 pub mod vad;
 
@@ -15,6 +16,7 @@ pub use buffer::{AudioBuffer, RingBuffer};
 pub use driver::{AudioDriverConfig, AudioSource, CpalAudioSource};
 pub use playback::{AudioSink, CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
 pub use processor::{AudioProcessor, AudioProcessorConfig};
+pub use resampler::Resampler;
 pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};
 
 /// Audio format specifications
