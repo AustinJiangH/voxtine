@@ -14,13 +14,17 @@
 //! looks for files under `./models/` relative to the repo root. Each
 //! path can be overridden with an environment variable:
 //!
-//! | Env var                 | Default path under `./models/`                    |
+//! | Env var                 | Default                                          |
 //! |-------------------------|--------------------------------------------------|
+//! | `VOIXTIN_MODEL_DIR`     | `./models/` (models root)                        |
 //! | `VOIXTIN_WHISPER_MODEL` | `whisper-tiny.en/` (a directory, not a file)    |
 //! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
 //! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
 //! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
 //! | `VOIXTIN_DEMO_TTS`      | `piper` if voice file exists, else `sine`       |
+//!
+//! Per-file env vars may hold either an absolute path (used as-is)
+//! or a relative path (joined under the resolved models root).
 //!
 //! Download targets (HuggingFace / GitHub direct):
 //!
@@ -57,12 +61,11 @@
 use anyhow::{bail, Context, Result};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use voixtin_core::config::{
     EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
 };
-use voixtin_core::engine::{AgentHandler, NoOpHandler};
+use voixtin_core::engine::AgentHandler;
 use voixtin_core::pipeline::TurnMetrics;
 
 // ---------------------------------------------------------------------
@@ -111,7 +114,10 @@ impl ModelPaths {
     }
 
     /// Returns an error describing every missing path at once, so the
-    /// user doesn't have to re-run to discover the next one.
+    /// user doesn't have to re-run to discover the next one. Piper is
+    /// deliberately NOT checked here — a missing voice file is a
+    /// non-fatal condition (the demo falls back to `TtsChoice::Sine`),
+    /// so absence is handled in `choose_tts` instead.
     fn validate(&self) -> Result<()> {
         let mut missing: Vec<String> = Vec::new();
         if !self.whisper_dir.is_dir() {
@@ -157,13 +163,10 @@ fn env_or_join(root: &Path, var: &str, default_rel: &str) -> PathBuf {
 // Pretty-printing handler
 // ---------------------------------------------------------------------
 
-struct DemoHandler {
-    turn_started_at: Option<Instant>,
-}
+struct DemoHandler;
 
 impl AgentHandler for DemoHandler {
     fn on_speech_started(&mut self) {
-        self.turn_started_at = Some(Instant::now());
         eprintln!("\n[pipeline] speech started");
     }
 
@@ -306,9 +309,7 @@ async fn main() -> Result<()> {
     let engine = builder
         .cpal_defaults()
         .context("configuring audio defaults")?
-        .run(DemoHandler {
-            turn_started_at: None,
-        })?;
+        .run(DemoHandler)?;
 
     eprintln!("engine running — speak into the default mic. Ctrl-C to exit.");
     eprintln!("(tip: wear headphones — no AEC yet)");
@@ -317,8 +318,5 @@ async fn main() -> Result<()> {
          branch lands — the mic runs at 48 kHz but Whisper wants 16 kHz)"
     );
 
-    // Keep the engine alive for the lifetime of the process. A real
-    // app would wire this to a Ctrl-C signal handler.
-    let _ = NoOpHandler;
     engine.wait().await
 }
