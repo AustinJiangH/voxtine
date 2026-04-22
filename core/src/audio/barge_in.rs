@@ -83,6 +83,12 @@ impl BargeInController {
 
     /// Begin a new generation: clears abort flag and bumps generation id.
     /// Returns the new generation id, which producers should attach to events.
+    ///
+    /// Does NOT flush registered sinks — that's `trigger`'s job. The normal
+    /// flow is `trigger()` on `SpeechStarted` (aborts + flushes), then
+    /// `reset_for_new_generation()` at the start of the next bot response
+    /// (clears abort so the new generation can run). By the time reset is
+    /// called, sinks have already been flushed.
     pub fn reset_for_new_generation(&self) -> u64 {
         self.inner.aborted.store(false, Ordering::Relaxed);
         self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1
