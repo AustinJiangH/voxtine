@@ -35,6 +35,16 @@ llm-openvino = []
 stt-whisper-onnx = ["dep:tokenizers", "dep:rustfft"]
 stt-whisper-cpp = ["dep:whisper-rs"]
 
+# TTS backends.
+#
+# * `tts-piper` — opt-in. Runs a Piper (`rhasspy/piper`) ONNX voice
+#   through `ort` (same runtime as Silero VAD + ONNX Whisper, so no new
+#   C++ toolchain requirements). Supports voices whose `*.onnx.json`
+#   config declares `phoneme_type == "text"`; espeak-phonemized voices
+#   are a follow-up (we deliberately don't pull in espeak-ng native
+#   bindings — the MSVC build pain isn't worth it for a first backend).
+tts-piper = []
+
 [dependencies]
 tokio.workspace = true
 anyhow.workspace = true
