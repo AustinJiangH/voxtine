@@ -2,7 +2,9 @@ use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::Instant;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 pub struct SttConfig {
     pub model_path: String,
@@ -83,7 +85,11 @@ impl WhisperEngine {
 
     fn ensure_state(&mut self) -> Result<&mut WhisperState> {
         if self.state.is_none() {
-            self.state = Some(self.ctx.create_state().context("Failed to create whisper state")?);
+            self.state = Some(
+                self.ctx
+                    .create_state()
+                    .context("Failed to create whisper state")?,
+            );
         }
         Ok(self.state.as_mut().unwrap())
     }
@@ -123,7 +129,10 @@ impl SttProvider for WhisperEngine {
 
         // Greedy for fast partial passes; beam search for the final, high-quality pass.
         let strategy = if is_final {
-            SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 }
+            SamplingStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0,
+            }
         } else {
             SamplingStrategy::Greedy { best_of: 1 }
         };

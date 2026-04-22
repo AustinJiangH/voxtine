@@ -176,7 +176,9 @@ where
                     })
                     .await?;
                 self.event_tx
-                    .send(PipelineEvent::SpeechEnded { at: speech_ended_at })
+                    .send(PipelineEvent::SpeechEnded {
+                        at: speech_ended_at,
+                    })
                     .await?;
 
                 let speech_started_at = self
@@ -184,8 +186,7 @@ where
                     .as_ref()
                     .map(|t| t.speech_started_at)
                     .unwrap_or(speech_ended_at);
-                let stt_final_latency =
-                    final_at.saturating_duration_since(speech_ended_at);
+                let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
 
                 if !text.is_empty() {
                     spawn_brain_run(
@@ -239,8 +240,7 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
     tokio::spawn(async move {
         let mut first_token_at: Option<Instant> = None;
         let mut first_sentence_at: Option<Instant> = None;
-        let mut accumulator =
-            crate::inference::llm::SentenceAccumulator::new();
+        let mut accumulator = crate::inference::llm::SentenceAccumulator::new();
 
         while let Some(chunk) = chunk_rx.recv().await {
             if controller.generation() != turn_id {
@@ -346,10 +346,7 @@ mod tests {
         flip: bool,
     }
     impl VadProvider for ToggleVad {
-        fn process(
-            &mut self,
-            _frame: &AudioFrame,
-        ) -> Result<VadDecision> {
+        fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
             self.flip = !self.flip;
             let state = if self.flip {
                 VadState::Speech

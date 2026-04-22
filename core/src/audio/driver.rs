@@ -119,9 +119,8 @@ impl CpalAudioSource {
                 &stream_config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if is_capturing.load(Ordering::Relaxed) {
-                        let samples = downmix_to_mono(data, channels, |s| {
-                            s as f32 / i16::MAX as f32
-                        });
+                        let samples =
+                            downmix_to_mono(data, channels, |s| s as f32 / i16::MAX as f32);
                         let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
                     }
                 },

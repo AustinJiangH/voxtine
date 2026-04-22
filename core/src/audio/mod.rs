@@ -79,11 +79,7 @@ impl AudioLevel {
             .map(|&s| s.abs())
             .fold(0.0f32, |a, b| a.max(b));
 
-        let db = if rms > 0.0 {
-            20.0 * rms.log10()
-        } else {
-            -96.0
-        };
+        let db = if rms > 0.0 { 20.0 * rms.log10() } else { -96.0 };
 
         Self { rms, peak, db }
     }

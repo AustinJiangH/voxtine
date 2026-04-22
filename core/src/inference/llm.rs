@@ -41,13 +41,25 @@ pub struct Message {
 
 impl Message {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: Role::System, content: content.into(), tool_call_id: None }
+        Self {
+            role: Role::System,
+            content: content.into(),
+            tool_call_id: None,
+        }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: Role::User, content: content.into(), tool_call_id: None }
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_call_id: None,
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: content.into(), tool_call_id: None }
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+        }
     }
     /// Tool result message. `call_id` matches the `LlmEvent::ToolCall.call_id`
     /// the LLM emitted to request this result.
@@ -207,7 +219,9 @@ pub enum LlmEvent {
     /// LLM has decided to invoke a tool. Followed by `Finished` with
     /// `FinishReason::ToolCall`.
     ToolCall(ToolCall),
-    Finished { reason: FinishReason },
+    Finished {
+        reason: FinishReason,
+    },
 }
 
 pub trait LlmProvider {
@@ -250,7 +264,11 @@ impl SentenceAccumulator {
     pub fn flush(&mut self) -> Option<String> {
         let trimmed = self.buf.trim().to_string();
         self.buf.clear();
-        if trimmed.is_empty() { None } else { Some(trimmed) }
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 }
 
@@ -295,7 +313,9 @@ impl LlmProvider for MistralEngine {
         abort_signal: Arc<AtomicBool>,
     ) -> Result<()> {
         tokio::spawn(async move {
-            let tokens = ["Hello", " world", "!", " How", " can", " I", " help", " you", "?"];
+            let tokens = [
+                "Hello", " world", "!", " How", " can", " I", " help", " you", "?",
+            ];
             let mut acc = SentenceAccumulator::new();
             let mut aborted = false;
 

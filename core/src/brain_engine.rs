@@ -6,11 +6,11 @@
 //! AgentHandler dispatch machinery — the only divergence is what
 //! drives response generation.
 
+use crate::audio::vad::VadProvider;
 use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, CpalAudioSource, CpalPlaybackSink, Flushable,
     PlaybackConfig,
 };
-use crate::audio::vad::VadProvider;
 use crate::brain_pipeline::BrainPipeline;
 use crate::engine::{AgentHandler, RunningEngine, RunningEngineCore};
 use crate::event::EngineEvent;
@@ -81,11 +81,7 @@ where
         self.cpal(AudioDriverConfig::default(), PlaybackConfig::default())
     }
 
-    pub fn cpal(
-        mut self,
-        capture: AudioDriverConfig,
-        playback: PlaybackConfig,
-    ) -> Result<Self> {
+    pub fn cpal(mut self, capture: AudioDriverConfig, playback: PlaybackConfig) -> Result<Self> {
         let source = CpalAudioSource::new(capture)?;
         let sink = CpalPlaybackSink::new(playback)?;
         let handle = sink.handle();
@@ -182,7 +178,10 @@ where
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
             while let Some(ev) = rx.recv().await {
-                if let PipelineEvent::LlmSentence { ref text, turn_id, .. } = ev {
+                if let PipelineEvent::LlmSentence {
+                    ref text, turn_id, ..
+                } = ev
+                {
                     if synth_tx.send((text.clone(), turn_id)).await.is_err() {
                         break;
                     }
@@ -248,7 +247,11 @@ mod tests {
     impl VadProvider for ToggleVad {
         fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
             self.flip = !self.flip;
-            let state = if self.flip { VadState::Speech } else { VadState::Silence };
+            let state = if self.flip {
+                VadState::Speech
+            } else {
+                VadState::Silence
+            };
             Ok(VadDecision::new(state, if self.flip { 1.0 } else { 0.0 }))
         }
     }
@@ -338,7 +341,10 @@ mod tests {
         assert!(saw_speech_started);
         assert!(saw_final);
         assert!(saw_token, "brain chunks should surface as LlmToken events");
-        assert!(saw_sentence, "SentenceAccumulator should emit at least one LlmSentence");
+        assert!(
+            saw_sentence,
+            "SentenceAccumulator should emit at least one LlmSentence"
+        );
         assert!(saw_metrics);
         assert!(
             engine.context().is_none(),
@@ -348,4 +354,3 @@ mod tests {
         engine.shutdown().expect("clean shutdown");
     }
 }
-

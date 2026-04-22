@@ -65,7 +65,10 @@ impl AudioProcessor {
             return;
         }
 
-        let max_abs = samples.iter().map(|s| s.abs()).fold(0.0f32, |a, b| a.max(b));
+        let max_abs = samples
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, |a, b| a.max(b));
 
         if max_abs > 1.0 {
             for sample in samples.iter_mut() {

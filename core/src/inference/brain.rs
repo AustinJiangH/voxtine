@@ -246,7 +246,11 @@ mod tests {
         // MistralEngine checks abort per-token and exits; some chunks
         // may have been emitted before it polled. Just require the
         // stream ends cleanly rather than runs to the full 9 tokens.
-        assert!(chunks < 9, "abort should truncate the output (got {})", chunks);
+        assert!(
+            chunks < 9,
+            "abort should truncate the output (got {})",
+            chunks
+        );
     }
 
     /// Simple custom Brain: yields canned strings regardless of user
@@ -301,5 +305,4 @@ mod tests {
             supports_tools: false,
         };
     }
-
 }

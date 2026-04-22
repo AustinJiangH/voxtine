@@ -92,7 +92,9 @@ async fn main() -> Result<()> {
     // should expose configurable rates; SineToneTts takes it at new().
     let engine = EngineBuilder::new(
         EnergyVad::new(16_000).with_threshold(0.02),
-        CannedStt { text: "hello voixtin".into() },
+        CannedStt {
+            text: "hello voixtin".into(),
+        },
         MistralEngine::new(LlmConfig {
             model_path: String::new(),
             n_ctx: 0,
@@ -104,7 +106,9 @@ async fn main() -> Result<()> {
     .run(DemoHandler { started_at: None })?;
 
     eprintln!("Voixtin demo running. Speak to trigger a response. Ctrl-C to exit.");
-    eprintln!("(EnergyVad + CannedStt + MistralEngine mock + SineToneTts, wired via EngineBuilder.)");
+    eprintln!(
+        "(EnergyVad + CannedStt + MistralEngine mock + SineToneTts, wired via EngineBuilder.)"
+    );
 
     engine.wait().await
 }

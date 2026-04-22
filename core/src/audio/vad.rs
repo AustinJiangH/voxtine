@@ -285,7 +285,11 @@ mod tests {
 
     impl VadProvider for MockVad {
         fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
-            let state = if self.is_speech { VadState::Speech } else { VadState::Silence };
+            let state = if self.is_speech {
+                VadState::Speech
+            } else {
+                VadState::Silence
+            };
             let probability = if self.is_speech { 1.0 } else { 0.0 };
             Ok(VadDecision::new(state, probability))
         }
@@ -312,8 +316,14 @@ mod tests {
     #[test]
     fn energy_vad_silent_stays_silent() {
         let mut vad = EnergyVad::new(16_000);
-        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap().state, VadState::Silence);
-        assert_eq!(vad.process(&silent_frame(512, 16_000)).unwrap().state, VadState::Silence);
+        assert_eq!(
+            vad.process(&silent_frame(512, 16_000)).unwrap().state,
+            VadState::Silence
+        );
+        assert_eq!(
+            vad.process(&silent_frame(512, 16_000)).unwrap().state,
+            VadState::Silence
+        );
     }
 
     #[test]

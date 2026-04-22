@@ -32,8 +32,7 @@ pub struct ChannelSourceFeed {
 
 impl ChannelSource {
     pub fn new(sample_rate: u32) -> (Self, ChannelSourceFeed) {
-        let slot: Arc<Mutex<Option<mpsc::Sender<AudioFrame>>>> =
-            Arc::new(Mutex::new(None));
+        let slot: Arc<Mutex<Option<mpsc::Sender<AudioFrame>>>> = Arc::new(Mutex::new(None));
         (
             Self {
                 sample_rate,
@@ -151,8 +150,10 @@ mod tests {
     #[test]
     fn capturing_sink_records_and_flushes() {
         let sink = CapturingSink::new(16_000, 1);
-        sink.push_frame(&AudioFrame::new_mono(vec![0.1, 0.2], 16_000)).unwrap();
-        sink.push_frame(&AudioFrame::new_mono(vec![0.3], 16_000)).unwrap();
+        sink.push_frame(&AudioFrame::new_mono(vec![0.1, 0.2], 16_000))
+            .unwrap();
+        sink.push_frame(&AudioFrame::new_mono(vec![0.3], 16_000))
+            .unwrap();
         assert_eq!(sink.total_samples(), 3);
         assert_eq!(sink.flush_count(), 0);
 
@@ -175,7 +176,9 @@ mod tests {
         let (mut source, feed) = ChannelSource::new(16_000);
         let (tx, mut rx) = mpsc::channel(8);
         source.start(tx).unwrap();
-        feed.push(AudioFrame::new_mono(vec![0.1; 512], 16_000)).await.unwrap();
+        feed.push(AudioFrame::new_mono(vec![0.1; 512], 16_000))
+            .await
+            .unwrap();
 
         let received = rx.recv().await.unwrap();
         assert_eq!(received.samples.len(), 512);

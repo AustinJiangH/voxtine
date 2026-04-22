@@ -44,7 +44,10 @@ pub struct PlaybackConfig {
 
 impl Default for PlaybackConfig {
     fn default() -> Self {
-        Self { sample_rate: 16_000, channels: 1 }
+        Self {
+            sample_rate: 16_000,
+            channels: 1,
+        }
     }
 }
 
@@ -174,7 +177,10 @@ impl CpalPlaybackSink {
         let device = host
             .default_output_device()
             .context("No output audio device available")?;
-        log::info!("Using playback device: {}", device.name().unwrap_or_default());
+        log::info!(
+            "Using playback device: {}",
+            device.name().unwrap_or_default()
+        );
 
         let supported = device
             .default_output_config()
@@ -229,7 +235,8 @@ impl CpalPlaybackSink {
         stream.play()?;
         log::info!(
             "Audio playback started ({} Hz, {} channel(s))",
-            sample_rate, channels
+            sample_rate,
+            channels
         );
 
         Ok(Self {

@@ -64,20 +64,49 @@ pub enum PipelineEvent {
     /// Continuous VAD probability (per audio frame). Cadence ≈ source
     /// frame rate. Frontend uses this to drive a reactive listening
     /// indicator (the "Pulse Orb" in the GUI design).
-    SpeechProbability { value: f32, at: Instant },
-    SpeechStarted { at: Instant },
-    PartialTranscript { text: String, at: Instant },
-    FinalTranscript { text: String, at: Instant },
-    SpeechEnded { at: Instant },
-    LlmToken { text: String, at: Instant, turn_id: u64 },
-    LlmSentence { text: String, at: Instant, turn_id: u64 },
+    SpeechProbability {
+        value: f32,
+        at: Instant,
+    },
+    SpeechStarted {
+        at: Instant,
+    },
+    PartialTranscript {
+        text: String,
+        at: Instant,
+    },
+    FinalTranscript {
+        text: String,
+        at: Instant,
+    },
+    SpeechEnded {
+        at: Instant,
+    },
+    LlmToken {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
+    LlmSentence {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
     /// LLM emitted a tool call request. Subscribers (typically the
     /// agent handler) are expected to dispatch the tool and re-launch
     /// generation with the result appended as `Message::tool(...)`.
     /// The pipeline does NOT auto-dispatch — that's a future
     /// AgentContext extension.
-    LlmToolCall { call: ToolCall, at: Instant, turn_id: u64 },
-    LlmFinished { at: Instant, turn_id: u64, reason: FinishReason },
+    LlmToolCall {
+        call: ToolCall,
+        at: Instant,
+        turn_id: u64,
+    },
+    LlmFinished {
+        at: Instant,
+        turn_id: u64,
+        reason: FinishReason,
+    },
     TurnMetrics(TurnMetrics),
 }
 
@@ -278,7 +307,9 @@ where
                     turn_id: 0,
                     speech_started_at: now,
                 });
-                self.event_tx.send(PipelineEvent::SpeechStarted { at: now }).await?;
+                self.event_tx
+                    .send(PipelineEvent::SpeechStarted { at: now })
+                    .await?;
             }
             Decision::SpeechEnded {
                 text,
@@ -295,7 +326,9 @@ where
                     })
                     .await?;
                 self.event_tx
-                    .send(PipelineEvent::SpeechEnded { at: speech_ended_at })
+                    .send(PipelineEvent::SpeechEnded {
+                        at: speech_ended_at,
+                    })
                     .await?;
 
                 let speech_started_at = self
@@ -303,8 +336,7 @@ where
                     .as_ref()
                     .map(|t| t.speech_started_at)
                     .unwrap_or(speech_ended_at);
-                let stt_final_latency =
-                    final_at.saturating_duration_since(speech_ended_at);
+                let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
 
                 if text.is_empty() {
                     self.abort_speculation();
@@ -458,7 +490,6 @@ where
 
         Ok(())
     }
-
 }
 
 /// Launch a normal (non-speculative) LLM turn. The spawned task owns
@@ -696,10 +727,7 @@ fn build_continuation_request(
         messages.push(Message::assistant(assistant_text_so_far));
     }
     for call in pending {
-        let result = results
-            .get(&call.call_id)
-            .cloned()
-            .unwrap_or_default();
+        let result = results.get(&call.call_id).cloned().unwrap_or_default();
         messages.push(Message::tool(result, &call.call_id));
     }
     GenerationRequest {
@@ -738,8 +766,7 @@ async fn emit_finished_with_metrics(
         speech_ended_at,
         stt_final_latency,
         llm_ttft: first_token_at.map(|t| t.saturating_duration_since(speech_ended_at)),
-        llm_first_sentence: first_sentence_at
-            .map(|t| t.saturating_duration_since(speech_ended_at)),
+        llm_first_sentence: first_sentence_at.map(|t| t.saturating_duration_since(speech_ended_at)),
         llm_total: now.saturating_duration_since(speech_ended_at),
         speculation_hit,
         finish_reason: Some(reason),
@@ -1042,7 +1069,11 @@ mod tests {
 
     impl VadProvider for ToggleMockVad {
         fn process(&mut self, _frame: &AudioFrame) -> Result<crate::audio::vad::VadDecision> {
-            let state = if self.is_speech { VadState::Speech } else { VadState::Silence };
+            let state = if self.is_speech {
+                VadState::Speech
+            } else {
+                VadState::Silence
+            };
             let p = if self.is_speech { 1.0 } else { 0.0 };
             Ok(crate::audio::vad::VadDecision::new(state, p))
         }
@@ -1094,10 +1125,10 @@ mod tests {
             tokio::spawn(async move {
                 tx.send(LlmEvent::Token(TokenFrame::now("Hi"))).await.ok();
                 tx.send(LlmEvent::Finished {
-                        reason: FinishReason::EndOfStream,
-                    })
-                    .await
-                    .ok();
+                    reason: FinishReason::EndOfStream,
+                })
+                .await
+                .ok();
             });
             Ok(())
         }
@@ -1143,7 +1174,10 @@ mod tests {
             vad.is_speech = true;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::SpeechStarted { .. }
+        ));
 
         {
             let mut vad = pipeline.vad.lock().await;
@@ -1155,12 +1189,21 @@ mod tests {
             PipelineEvent::FinalTranscript { text, .. } => assert_eq!(text, "Hello machine"),
             other => panic!("Expected FinalTranscript, got {:?}", other),
         }
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechEnded { .. }));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::SpeechEnded { .. }
+        ));
 
         let rest = drain(&mut rx, Duration::from_millis(100)).await;
-        let has_token = rest.iter().any(|e| matches!(e, PipelineEvent::LlmToken { text, .. } if text == "Hi"));
-        let has_finished = rest.iter().any(|e| matches!(e, PipelineEvent::LlmFinished { .. }));
-        let has_metrics = rest.iter().any(|e| matches!(e, PipelineEvent::TurnMetrics(_)));
+        let has_token = rest
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::LlmToken { text, .. } if text == "Hi"));
+        let has_finished = rest
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::LlmFinished { .. }));
+        let has_metrics = rest
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::TurnMetrics(_)));
         assert!(has_token);
         assert!(has_finished);
         assert!(has_metrics);
@@ -1184,16 +1227,21 @@ mod tests {
         pipeline.process_audio(frame(512)).await.unwrap();
 
         let events = drain(&mut rx, Duration::from_millis(200)).await;
-        let metrics = events.into_iter().find_map(|e| match e {
-            PipelineEvent::TurnMetrics(m) => Some(m),
-            _ => None,
-        }).expect("TurnMetrics should fire");
+        let metrics = events
+            .into_iter()
+            .find_map(|e| match e {
+                PipelineEvent::TurnMetrics(m) => Some(m),
+                _ => None,
+            })
+            .expect("TurnMetrics should fire");
 
         assert!(metrics.llm_ttft.is_some());
         assert!(metrics.llm_total >= metrics.llm_ttft.unwrap());
         assert_eq!(metrics.turn_id, 2);
-        assert!(metrics.speculation_hit.is_none(),
-                "no speculation was attempted (disabled)");
+        assert!(
+            metrics.speculation_hit.is_none(),
+            "no speculation was attempted (disabled)"
+        );
     }
 
     #[tokio::test]
@@ -1215,7 +1263,11 @@ mod tests {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
-                        if tx.send(LlmEvent::Token(TokenFrame::now("x"))).await.is_err() {
+                        if tx
+                            .send(LlmEvent::Token(TokenFrame::now("x")))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -1238,15 +1290,24 @@ mod tests {
             v.is_speech = true;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::SpeechStarted { .. }
+        ));
 
         {
             let mut v = pipeline.vad.lock().await;
             v.is_speech = false;
         }
         pipeline.process_audio(frame(512)).await.unwrap();
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::FinalTranscript { .. }));
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechEnded { .. }));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::FinalTranscript { .. }
+        ));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::SpeechEnded { .. }
+        ));
 
         let _ = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
 
@@ -1290,7 +1351,9 @@ mod tests {
     async fn speculation_hit_commits_and_drains_buffered_tokens() {
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
         let vad = ToggleMockVad { is_speech: false };
-        let stt = FixedStt { text: "open the pod bay doors".to_string() };
+        let stt = FixedStt {
+            text: "open the pod bay doors".to_string(),
+        };
         let mut pipeline = Pipeline::new(vad, stt, MockLlm, tx);
 
         // Enter speech state.
@@ -1300,7 +1363,10 @@ mod tests {
         }
         pipeline.process_audio(frame(512)).await.unwrap();
         // Drain SpeechStarted.
-        assert!(matches!(recv_non_probability(&mut rx).await.unwrap(), PipelineEvent::SpeechStarted { .. }));
+        assert!(matches!(
+            recv_non_probability(&mut rx).await.unwrap(),
+            PipelineEvent::SpeechStarted { .. }
+        ));
 
         // Produce partial transcripts with enough wall-clock elapsed
         // between them to cross the speculation stability threshold.
@@ -1319,20 +1385,28 @@ mod tests {
         pipeline.process_audio(frame(512)).await.unwrap();
 
         let rest = drain(&mut rx, Duration::from_millis(300)).await;
-        let metrics = rest.iter().find_map(|e| match e {
-            PipelineEvent::TurnMetrics(m) => Some(m.clone()),
-            _ => None,
-        }).expect("TurnMetrics should fire on committed speculation");
+        let metrics = rest
+            .iter()
+            .find_map(|e| match e {
+                PipelineEvent::TurnMetrics(m) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("TurnMetrics should fire on committed speculation");
         assert_eq!(metrics.speculation_hit, Some(true));
-        let token_texts: Vec<&str> = rest.iter().filter_map(|e| {
-            if let PipelineEvent::LlmToken { text, .. } = e {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        }).collect();
-        assert!(token_texts.contains(&"Hi"),
-                "buffered speculation tokens should be drained to event stream, got {:?}",
-                token_texts);
+        let token_texts: Vec<&str> = rest
+            .iter()
+            .filter_map(|e| {
+                if let PipelineEvent::LlmToken { text, .. } = e {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            token_texts.contains(&"Hi"),
+            "buffered speculation tokens should be drained to event stream, got {:?}",
+            token_texts
+        );
     }
 }

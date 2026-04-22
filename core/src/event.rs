@@ -18,26 +18,54 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     // ---- Lifecycle ------------------------------------------------
-    EngineStarted { at: Instant },
-    EngineStopped { at: Instant },
-    EngineError { message: String, at: Instant },
+    EngineStarted {
+        at: Instant,
+    },
+    EngineStopped {
+        at: Instant,
+    },
+    EngineError {
+        message: String,
+        at: Instant,
+    },
 
     // ---- VAD ------------------------------------------------------
     /// Continuous speech probability per processed frame. Cadence
     /// matches the audio-frame rate (≈ 50/s for 20 ms frames). Used to
     /// drive a reactive UI (the "Pulse Orb" responsiveness in the GUI
     /// design). Probability is in `[0.0, 1.0]`.
-    SpeechProbability { value: f32, at: Instant },
-    SpeechStarted { at: Instant },
-    SpeechEnded { at: Instant },
+    SpeechProbability {
+        value: f32,
+        at: Instant,
+    },
+    SpeechStarted {
+        at: Instant,
+    },
+    SpeechEnded {
+        at: Instant,
+    },
 
     // ---- STT ------------------------------------------------------
-    PartialTranscript { text: String, at: Instant },
-    FinalTranscript { text: String, at: Instant },
+    PartialTranscript {
+        text: String,
+        at: Instant,
+    },
+    FinalTranscript {
+        text: String,
+        at: Instant,
+    },
 
     // ---- LLM ------------------------------------------------------
-    LlmToken { text: String, at: Instant, turn_id: u64 },
-    LlmSentence { text: String, at: Instant, turn_id: u64 },
+    LlmToken {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
+    LlmSentence {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
     /// LLM is requesting a tool invocation. Subscribers (typically a
     /// dispatcher in the agent layer) are expected to execute the tool
     /// and re-launch generation with the result appended as
@@ -104,9 +132,15 @@ impl From<PipelineEvent> for EngineEvent {
             PipelineEvent::LlmToolCall { call, at, turn_id } => {
                 EngineEvent::LlmToolCall { call, at, turn_id }
             }
-            PipelineEvent::LlmFinished { at, turn_id, reason } => {
-                EngineEvent::LlmFinished { at, turn_id, reason }
-            }
+            PipelineEvent::LlmFinished {
+                at,
+                turn_id,
+                reason,
+            } => EngineEvent::LlmFinished {
+                at,
+                turn_id,
+                reason,
+            },
             PipelineEvent::TurnMetrics(m) => EngineEvent::TurnMetrics(m),
         }
     }

@@ -171,11 +171,7 @@ where
         self.cpal(AudioDriverConfig::default(), PlaybackConfig::default())
     }
 
-    pub fn cpal(
-        mut self,
-        capture: AudioDriverConfig,
-        playback: PlaybackConfig,
-    ) -> Result<Self> {
+    pub fn cpal(mut self, capture: AudioDriverConfig, playback: PlaybackConfig) -> Result<Self> {
         let source = CpalAudioSource::new(capture)?;
         let sink = CpalPlaybackSink::new(playback)?;
         let handle = sink.handle();
@@ -187,12 +183,14 @@ where
 
     /// Build and start the engine.
     pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
-        let mut source = self
-            .source
-            .ok_or_else(|| anyhow!("EngineBuilder requires an audio source — call cpal_defaults() or with_source()"))?;
-        let sink = self
-            .sink
-            .ok_or_else(|| anyhow!("EngineBuilder requires an audio sink — call cpal_defaults() or with_sink()"))?;
+        let mut source = self.source.ok_or_else(|| {
+            anyhow!(
+                "EngineBuilder requires an audio source — call cpal_defaults() or with_source()"
+            )
+        })?;
+        let sink = self.sink.ok_or_else(|| {
+            anyhow!("EngineBuilder requires an audio sink — call cpal_defaults() or with_sink()")
+        })?;
 
         log::info!(
             "engine: capture {} Hz | playback {} Hz × {} ch",
@@ -203,9 +201,8 @@ where
 
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>(128);
         let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
-        let (tool_result_bus, _) = broadcast::channel::<ToolResultSubmission>(
-            TOOL_RESULT_BROADCAST_CAPACITY,
-        );
+        let (tool_result_bus, _) =
+            broadcast::channel::<ToolResultSubmission>(TOOL_RESULT_BROADCAST_CAPACITY);
         let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
             .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout);
         let barge = pipeline.barge_in();
@@ -288,16 +285,24 @@ where
         // (b) dispatch to the in-process AgentHandler. The TTS sentence
         // path additionally forwards a SynthRequest to the worker.
         let mut handler = handler;
-        let agent_ctx = AgentContext { bus: tool_result_bus.clone() };
+        let agent_ctx = AgentContext {
+            bus: tool_result_bus.clone(),
+        };
         let event_broadcast = broadcast_tx.clone();
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
             while let Some(ev) = rx.recv().await {
                 // Mirror the LlmSentence text into a SynthRequest before
                 // we move `text` into broadcast/handler dispatch below.
-                if let PipelineEvent::LlmSentence { ref text, turn_id, .. } = ev {
+                if let PipelineEvent::LlmSentence {
+                    ref text, turn_id, ..
+                } = ev
+                {
                     if synth_tx
-                        .send(SynthRequest { text: text.clone(), turn_id })
+                        .send(SynthRequest {
+                            text: text.clone(),
+                            turn_id,
+                        })
                         .await
                         .is_err()
                     {
@@ -418,9 +423,10 @@ impl RunningEngine {
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.core.pipeline_task.await;
-        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
-            at: Instant::now(),
-        });
+        let _ = self
+            .core
+            .event_broadcast
+            .send(EngineEvent::EngineStopped { at: Instant::now() });
         self.core.event_task.abort();
         self.core.tts_task.abort();
         pipeline_result.map_err(anyhow::Error::from)?
@@ -429,9 +435,10 @@ impl RunningEngine {
     /// Stop capture and abort background tasks. Returns immediately.
     pub fn shutdown(mut self) -> Result<()> {
         self.core.source.stop()?;
-        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
-            at: Instant::now(),
-        });
+        let _ = self
+            .core
+            .event_broadcast
+            .send(EngineEvent::EngineStopped { at: Instant::now() });
         self.core.pipeline_task.abort();
         self.core.event_task.abort();
         self.core.tts_task.abort();
@@ -460,7 +467,11 @@ mod tests {
     impl VadProvider for ToggleVad {
         fn process(&mut self, _frame: &AudioFrame) -> Result<VadDecision> {
             self.flip = !self.flip;
-            let state = if self.flip { VadState::Speech } else { VadState::Silence };
+            let state = if self.flip {
+                VadState::Speech
+            } else {
+                VadState::Silence
+            };
             let p = if self.flip { 1.0 } else { 0.0 };
             Ok(VadDecision::new(state, p))
         }
@@ -494,7 +505,9 @@ mod tests {
             _abort: Arc<AtomicBool>,
         ) -> Result<()> {
             tokio::spawn(async move {
-                tx.send(LlmEvent::Token(TokenFrame::now("Hello"))).await.ok();
+                tx.send(LlmEvent::Token(TokenFrame::now("Hello")))
+                    .await
+                    .ok();
                 tx.send(LlmEvent::SentenceBoundary(TokenFrame::now("Hello.")))
                     .await
                     .ok();
@@ -577,8 +590,14 @@ mod tests {
 
         assert_eq!(observed.speech_started.load(AtomicOrdering::Relaxed), 1);
         assert_eq!(observed.speech_ended.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(observed.finals.lock().unwrap().as_slice(), &["hi.".to_string()]);
-        assert_eq!(observed.sentences.lock().unwrap().as_slice(), &["Hello.".to_string()]);
+        assert_eq!(
+            observed.finals.lock().unwrap().as_slice(),
+            &["hi.".to_string()]
+        );
+        assert_eq!(
+            observed.sentences.lock().unwrap().as_slice(),
+            &["Hello.".to_string()]
+        );
 
         let frames = sink.frames();
         assert!(!frames.is_empty(), "TTS audio never reached the sink");
@@ -719,11 +738,9 @@ mod tests {
                     .ok();
                 } else {
                     // Continuation: emit a normal sentence + EOS.
-                    tx.send(LlmEvent::Token(crate::media::TokenFrame::now(
-                        "It's 65°F.",
-                    )))
-                    .await
-                    .ok();
+                    tx.send(LlmEvent::Token(crate::media::TokenFrame::now("It's 65°F.")))
+                        .await
+                        .ok();
                     tx.send(LlmEvent::SentenceBoundary(crate::media::TokenFrame::now(
                         "It's 65°F.",
                     )))
@@ -761,11 +778,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((turn_id, call.call_id.clone()));
-                let _ = ctx.submit_tool_result(
-                    turn_id,
-                    &call.call_id,
-                    "65°F partly cloudy",
-                );
+                let _ = ctx.submit_tool_result(turn_id, &call.call_id, "65°F partly cloudy");
             }
         }
 
@@ -829,15 +842,30 @@ mod tests {
         }
 
         assert!(saw_tool_call, "LlmToolCall should reach broadcast");
-        assert!(saw_continuation_token,
-                "continuation LlmToken should reach broadcast after dispatch");
-        assert!(matches!(final_reason,
-                         Some(crate::inference::llm::FinishReason::EndOfStream)),
-                "final Finished should be EndOfStream, got {:?}", final_reason);
-        assert!(matches!(metrics_finish_reason,
-                         Some(crate::inference::llm::FinishReason::EndOfStream)),
-                "TurnMetrics.finish_reason should be EndOfStream");
-        assert_eq!(seen.lock().unwrap().len(), 1, "handler should see 1 tool call");
+        assert!(
+            saw_continuation_token,
+            "continuation LlmToken should reach broadcast after dispatch"
+        );
+        assert!(
+            matches!(
+                final_reason,
+                Some(crate::inference::llm::FinishReason::EndOfStream)
+            ),
+            "final Finished should be EndOfStream, got {:?}",
+            final_reason
+        );
+        assert!(
+            matches!(
+                metrics_finish_reason,
+                Some(crate::inference::llm::FinishReason::EndOfStream)
+            ),
+            "TurnMetrics.finish_reason should be EndOfStream"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "handler should see 1 tool call"
+        );
 
         engine.shutdown().expect("clean shutdown");
     }
@@ -890,8 +918,14 @@ mod tests {
                 _ => break,
             }
         }
-        assert!(matches!(error_finish, Some(crate::inference::llm::FinishReason::Error(_))),
-                "expected Finished{{Error}} on tool timeout, got {:?}", error_finish);
+        assert!(
+            matches!(
+                error_finish,
+                Some(crate::inference::llm::FinishReason::Error(_))
+            ),
+            "expected Finished{{Error}} on tool timeout, got {:?}",
+            error_finish
+        );
         engine.shutdown().expect("clean shutdown");
     }
 
@@ -930,9 +964,11 @@ mod tests {
                 _ => break,
             }
         }
-        assert!(probabilities.len() >= 3,
-                "expected ≥3 SpeechProbability events, got {}",
-                probabilities.len());
+        assert!(
+            probabilities.len() >= 3,
+            "expected ≥3 SpeechProbability events, got {}",
+            probabilities.len()
+        );
         for p in &probabilities {
             assert!((0.0..=1.0).contains(p), "probability out of range: {}", p);
         }
@@ -976,7 +1012,11 @@ mod tests {
                     assert_eq!(sentence, "Hello.");
                     started += 1;
                 }
-                Ok(Ok(EngineEvent::TtsChunkReady { samples, duration_ms, .. })) => {
+                Ok(Ok(EngineEvent::TtsChunkReady {
+                    samples,
+                    duration_ms,
+                    ..
+                })) => {
                     assert!(samples > 0);
                     assert!(duration_ms > 0);
                     chunks += 1;

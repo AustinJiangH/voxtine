@@ -19,7 +19,11 @@ pub struct TtsConfig {
 
 impl Default for TtsConfig {
     fn default() -> Self {
-        Self { model_path: String::new(), sample_rate: 16_000, voice: None }
+        Self {
+            model_path: String::new(),
+            sample_rate: 16_000,
+            voice: None,
+        }
     }
 }
 
