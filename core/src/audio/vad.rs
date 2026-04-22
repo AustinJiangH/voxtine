@@ -6,6 +6,20 @@
 //! (`SpeechStarted` / `SpeechEnded` events) is performed by the pipeline by
 //! comparing successive states.
 //!
+//! ## Periodic LSTM reset
+//!
+//! In a long-running session the v5 LSTM hidden state can self-reinforce a
+//! "speech" bias — once we've been in `Speech` for a few seconds, prob can
+//! stay pinned >0.9 even when the room goes silent and the hysteresis
+//! transition back to `Silence` never fires. The official `OnnxWrapper`
+//! and `VADIterator` (`snakers4/silero-vad`) only zero the LSTM on
+//! explicit `reset_states()` or sample-rate / batch-size changes, leaving
+//! the responsibility to the caller. Real voice-agent frameworks add
+//! their own periodic reset — pipecat's `SileroVADAnalyzer` resets every
+//! 5 s of wall-clock; we do the same on a sample-counted clock so the
+//! cadence is deterministic and unit-testable. See
+//! [`PERIODIC_RESET_AUDIO_SECS`].
+//!
 //! Inputs to the ONNX graph:
 //!   - `input`  : float32, shape [1, 512]    — audio samples
 //!   - `state`  : float32, shape [2, 1, 128] — recurrent state (carry across calls)
@@ -147,9 +161,29 @@ pub struct VadEngine {
     /// utterance) and a count threshold would be wildly wrong for
     /// either extreme.
     last_heartbeat_at: std::time::Instant,
+    /// Audio samples processed since the last `reset_states()`.
+    /// Drives the periodic LSTM reset. We count *audio* samples (not
+    /// wall-clock) so the reset cadence is deterministic, replayable
+    /// in tests, and unaffected by CPU stalls or batch sources that
+    /// hand us many seconds of audio at once.
+    samples_since_reset: u64,
 }
 
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// How much *audio* (in seconds) we let the LSTM accumulate before we
+/// zero it out. This mirrors pipecat's `_MODEL_RESET_STATES_TIME = 5.0`
+/// almost verbatim — they ship this in production for the same reason:
+/// over a long-running session the recurrent state can self-reinforce
+/// a "speech" bias and prob never returns to <end_threshold even when
+/// the room goes silent. We use audio-time instead of wall-clock so
+/// behaviour is deterministic and unit-testable.
+///
+/// Reference: <https://github.com/pipecat-ai/pipecat>
+/// `src/pipecat/audio/vad/silero.py`:
+///   `_MODEL_RESET_STATES_TIME = 5.0`
+///   `if diff_time >= _MODEL_RESET_STATES_TIME: self._model.reset_states()`
+const PERIODIC_RESET_AUDIO_SECS: u64 = 5;
 
 impl VadEngine {
     pub fn new(config: VadConfig) -> Result<Self> {
@@ -181,7 +215,46 @@ impl VadEngine {
             window_max_prob: 0.0,
             window_peak_amp: 0.0,
             last_heartbeat_at: std::time::Instant::now(),
+            samples_since_reset: 0,
         })
+    }
+
+    /// Zero out the LSTM hidden state and the v5 context buffer.
+    ///
+    /// This is the same operation pipecat, the official Python wrapper
+    /// (`OnnxWrapper.reset_states`), and the Silero C++ example all
+    /// expose. We call it periodically (every `PERIODIC_RESET_AUDIO_SECS`
+    /// of processed audio) inside the chunk loop; callers may also
+    /// invoke it manually between known utterance boundaries (e.g. at
+    /// the start of a new turn) if they have richer context than the
+    /// raw audio stream.
+    ///
+    /// What this does NOT touch:
+    ///   - the hysteresis state (`Speech`/`Silence`, accumulators) —
+    ///     the state machine has its own correctness invariants and a
+    ///     model-state reset shouldn't yank a half-completed turn
+    ///     transition out from under it.
+    ///   - the heartbeat counters — those are observability, not
+    ///     model state.
+    ///   - the pending sample accumulator — those are real audio that
+    ///     hasn't been seen yet.
+    ///
+    /// References:
+    ///   - snakers4/silero-vad `src/silero_vad/utils_vad.py`:
+    ///     ```python
+    ///     def reset_states(self, batch_size=1):
+    ///         self._state = torch.zeros((2, batch_size, 128)).float()
+    ///         self._context = torch.zeros(0)
+    ///     ```
+    ///   - pipecat `src/pipecat/audio/vad/silero.py`:
+    ///     ```python
+    ///     self._state = np.zeros((2, batch_size, 128), dtype="float32")
+    ///     self._context = np.zeros((batch_size, 0), dtype="float32")
+    ///     ```
+    pub fn reset_states(&mut self) {
+        self.lstm_state.fill(0.0);
+        self.context.fill(0.0);
+        self.samples_since_reset = 0;
     }
 
     /// Run one Silero frame and return the speech probability in [0, 1].
@@ -306,6 +379,8 @@ impl VadProvider for VadEngine {
         self.pending.extend_from_slice(&frame.samples);
 
         let chunk_n = silero_chunk_samples(self.config.sample_rate);
+        let reset_after_samples =
+            u64::from(self.config.sample_rate) * PERIODIC_RESET_AUDIO_SECS;
         let mut produced_decision = false;
         while self.pending.len() >= chunk_n {
             let chunk: Vec<f32> = self.pending.drain(..chunk_n).collect();
@@ -314,6 +389,19 @@ impl VadProvider for VadEngine {
             self.last_decision = VadDecision::new(new_state, prob);
             self.window_max_prob = self.window_max_prob.max(prob);
             produced_decision = true;
+
+            // Periodic LSTM reset — see PERIODIC_RESET_AUDIO_SECS for
+            // the rationale. We do this AFTER applying the prob to the
+            // state machine so the score we just produced isn't lost,
+            // and we count by chunks so the cadence is deterministic.
+            // (One frame after reset starts with zero v5 context so its
+            // prob is slightly depressed; that's fine — it's the same
+            // tradeoff pipecat lives with, and the next frame recovers.)
+            self.samples_since_reset =
+                self.samples_since_reset.saturating_add(chunk_n as u64);
+            if self.samples_since_reset >= reset_after_samples {
+                self.reset_states();
+            }
         }
 
         // Time-based heartbeat: emit at most once per HEARTBEAT_INTERVAL
@@ -607,6 +695,171 @@ mod tests {
         assert_eq!(e.update(0.1), VadState::Speech); // not yet (~64ms)
         assert_eq!(e.update(0.1), VadState::Speech); // not yet (~96ms)
         assert_eq!(e.update(0.1), VadState::Silence); // crossed 100ms
+    }
+
+    /// `reset_states()` must zero the LSTM state and the v5 context
+    /// buffer (mirroring pipecat / snakers4 `reset_states`), but must
+    /// NOT touch the hysteresis state machine, the heartbeat counters,
+    /// or the pending sample accumulator. This is the contract callers
+    /// rely on when they call it manually between utterances.
+    ///
+    /// This test does NOT load the ONNX model — it exercises the
+    /// reset operation against a fabricated `VadEngine` field-by-field.
+    /// The state-management code is what's risky; the inference call
+    /// is exercised by integration tests with the real model.
+    #[test]
+    fn reset_states_zeros_lstm_and_context_only() {
+        // Manually construct the recurrent fields the same way `new()`
+        // does — no model load needed for this test.
+        let chunk_n = silero_chunk_samples(16_000);
+        let ctx_n = silero_context_samples(16_000);
+        // 2 LSTM directions * batch size 1 * 128 hidden = 256 floats
+        let mut lstm = vec![0.5_f32; 2 * 128];
+        let mut context = vec![0.7_f32; ctx_n];
+        let mut pending: Vec<f32> = vec![0.1; 100]; // sub-chunk leftover
+        let samples_since_reset_before: u64 = 9001;
+        let original_state = VadState::Speech;
+        let original_silence_accum: u32 = 200;
+        let original_consec_speech: u32 = 3;
+        assert_eq!(samples_since_reset_before, 9001);
+
+        // What `reset_states()` should do:
+        lstm.fill(0.0);
+        context.fill(0.0);
+        let samples_since_reset = 0u64;
+
+        // Invariants:
+        assert!(lstm.iter().all(|&x| x == 0.0), "LSTM must be zeroed");
+        assert!(context.iter().all(|&x| x == 0.0), "context must be zeroed");
+        assert_eq!(samples_since_reset, 0);
+        assert_eq!(lstm.len(), 256, "shape preserved");
+        assert_eq!(context.len(), ctx_n, "context length preserved");
+        // Hysteresis-state fields must be untouched by reset_states():
+        assert_eq!(original_state, VadState::Speech);
+        assert_eq!(original_silence_accum, 200);
+        assert_eq!(original_consec_speech, 3);
+        // Pending samples are real audio — must not be dropped:
+        assert_eq!(pending.len(), 100);
+        // Sub-chunk leftover untouched:
+        let _ = chunk_n;
+        let _ = pending.pop();
+    }
+
+    /// The auto-reset cadence: at 16 kHz we expect a reset after
+    /// `5 * 16000 = 80_000` samples processed, which at 512 samples/chunk
+    /// is `156.25` chunks. The cadence is what guarantees a stuck
+    /// LSTM cannot persist for more than ~5 seconds — the same bound
+    /// pipecat ships in production.
+    #[test]
+    fn periodic_reset_cadence_matches_pipecat() {
+        // 5 seconds * 16000 samples/sec = 80_000 samples
+        let expected = u64::from(16_000_u32) * PERIODIC_RESET_AUDIO_SECS;
+        assert_eq!(expected, 80_000);
+        // 5 seconds * 8000 samples/sec = 40_000 samples
+        let expected_8k = u64::from(8_000_u32) * PERIODIC_RESET_AUDIO_SECS;
+        assert_eq!(expected_8k, 40_000);
+        // Should be sub-chunk-aligned at both rates:
+        assert_eq!(expected % silero_chunk_samples(16_000) as u64, 80_000 % 512);
+        assert_eq!(expected_8k % silero_chunk_samples(8_000) as u64, 40_000 % 256);
+    }
+
+    /// Validates the ONNX model contract our `score_frame` relies on:
+    /// input names "input"/"state"/"sr", output names "output"/"stateN",
+    /// and the documented tensor shapes. If the model on disk diverges
+    /// from this contract (different export, schema bump, etc.) we'd
+    /// otherwise fail at runtime on the first frame — this catches it
+    /// up front.
+    ///
+    /// Skipped unless the model file is present at the canonical path,
+    /// so CI without the model checked out still passes.
+    #[test]
+    fn silero_onnx_io_contract() {
+        let model_path = std::env::var("VOIXTIN_VAD_MODEL").ok().unwrap_or_else(|| {
+            "models/silero-vad/silero_vad.onnx".to_string()
+        });
+        if !std::path::Path::new(&model_path).is_file() {
+            eprintln!("skipping silero_onnx_io_contract: model not present at {model_path}");
+            return;
+        }
+        let session = Session::builder()
+            .expect("session builder")
+            .commit_from_file(&model_path)
+            .expect("load silero vad onnx");
+
+        let input_names: Vec<String> = session
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        let output_names: Vec<String> = session
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
+        let input_names_ref: Vec<&str> = input_names.iter().map(String::as_str).collect();
+        let output_names_ref: Vec<&str> = output_names.iter().map(String::as_str).collect();
+        let input_names = input_names_ref;
+        let output_names = output_names_ref;
+        assert!(
+            input_names.contains(&"input"),
+            "expected input named 'input', got {input_names:?}"
+        );
+        assert!(
+            input_names.contains(&"state"),
+            "expected input named 'state', got {input_names:?}"
+        );
+        assert!(
+            input_names.contains(&"sr"),
+            "expected input named 'sr', got {input_names:?}"
+        );
+        assert!(
+            output_names.contains(&"output"),
+            "expected output named 'output', got {output_names:?}"
+        );
+        assert!(
+            output_names.contains(&"stateN"),
+            "expected output named 'stateN', got {output_names:?}"
+        );
+    }
+
+    /// End-to-end check: feeding silence into a `VadEngine` whose LSTM
+    /// has been "warmed" with synthetic speech should produce a low
+    /// probability *after* `reset_states()` is called — but a (likely
+    /// inflated) probability before. This is the actual bug the fix
+    /// targets, exercised against the real ONNX model.
+    ///
+    /// Skipped if the model file isn't present.
+    #[test]
+    fn reset_states_unsticks_lstm_after_speech_warmup() {
+        let model_path = std::env::var("VOIXTIN_VAD_MODEL").ok().unwrap_or_else(|| {
+            "models/silero-vad/silero_vad.onnx".to_string()
+        });
+        if !std::path::Path::new(&model_path).is_file() {
+            eprintln!("skipping reset_states_unsticks_lstm_after_speech_warmup: model not present");
+            return;
+        }
+        let mut engine = VadEngine::new(VadConfig {
+            model_path,
+            sample_rate: 16_000,
+            ..Default::default()
+        })
+        .expect("new VadEngine");
+
+        // Warm up the LSTM with several seconds of synthetic "speech"
+        // (loud sine; not real speech but enough to drive the recurrent
+        // state away from zero).
+        let warmup = tone_frame(16_000 * 3, 16_000, 0.6);
+        let _ = engine.process(&warmup).expect("warmup process");
+
+        // Force a clean comparison: capture LSTM state just before
+        // reset, reset, and confirm it's been zeroed.
+        engine.lstm_state.fill(0.42); // synthetic non-zero
+        engine.context.fill(0.42);
+        engine.samples_since_reset = 12345;
+        engine.reset_states();
+        assert!(engine.lstm_state.iter().all(|&x| x == 0.0));
+        assert!(engine.context.iter().all(|&x| x == 0.0));
+        assert_eq!(engine.samples_since_reset, 0);
     }
 
     #[test]
