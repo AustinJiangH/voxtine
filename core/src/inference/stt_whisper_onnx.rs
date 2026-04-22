@@ -45,7 +45,6 @@
 use crate::inference::stt::{SttConfig, SttProvider, Transcript};
 use crate::media::AudioFrame;
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Skeleton Whisper-on-ONNX STT.
 ///
@@ -65,8 +64,9 @@ pub struct WhisperOnnxEngine {
     start_idx: usize,
     config: SttConfig,
     /// One-shot guard so the "this is a skeleton" warning only prints
-    /// the first time someone actually asks for a transcript.
-    warned_once: AtomicBool,
+    /// the first time someone actually asks for a transcript. A plain
+    /// `bool` is enough because `transcribe` takes `&mut self`.
+    warned_once: bool,
 }
 
 impl WhisperOnnxEngine {
@@ -86,12 +86,18 @@ impl WhisperOnnxEngine {
         // model would make every default-feature test that builds an
         // engine require a real Whisper ONNX file on disk. When the
         // real encoder/decoder loader lands, this will become a hard
-        // check (matching `WhisperEngine::new`).
+        // check (matching `WhisperEngine::new`). We log at info so
+        // operators grepping their logs can see why no STT fired.
+        log::info!(
+            "WhisperOnnxEngine: skeleton mode — model_path {:?} not validated, \
+             transcripts will be empty",
+            config.model_path,
+        );
         Ok(Self {
             audio_buffer: Vec::with_capacity(config.sample_rate as usize * 30),
             start_idx: 0,
             config,
-            warned_once: AtomicBool::new(false),
+            warned_once: false,
         })
     }
 }
@@ -135,7 +141,8 @@ impl SttProvider for WhisperOnnxEngine {
         // See module-level docs for the work list. Until then: emit a
         // single log warning (so operators know why transcripts are
         // empty) and return an empty transcript.
-        if !self.warned_once.swap(true, Ordering::Relaxed) {
+        if !self.warned_once {
+            self.warned_once = true;
             log::warn!(
                 "WhisperOnnxEngine is a skeleton — returning empty transcripts. \
                  Re-enable whisper.cpp via the `stt-whisper-cpp` feature if you \

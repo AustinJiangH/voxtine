@@ -62,3 +62,6 @@ encoding_rs = { version = "0.8", optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true
+# `serial_test` serialises tests that mutate process-wide env so they
+# don't trample each other under `cargo test`'s default thread pool.
+serial_test = "3"

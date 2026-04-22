@@ -44,6 +44,11 @@ pub enum SttBackend {
 
 impl SttProvider for SttBackend {
     fn push_audio(&mut self, frame: &AudioFrame) {
+        // `frame` is only consumed by the real backends; under
+        // --no-default-features (neither whisper feature on) the Mock
+        // arm is the only one and the parameter is unused.
+        #[cfg(not(any(feature = "stt-whisper-cpp", feature = "stt-whisper-onnx")))]
+        let _ = frame;
         match self {
             SttBackend::Mock { .. } => {}
             #[cfg(feature = "stt-whisper-cpp")]
@@ -114,6 +119,11 @@ pub enum SttChoice {
 
 impl SttChoice {
     pub fn build(&self, resolver: &ModelResolver) -> Result<SttBackend> {
+        // `resolver` is only consulted by feature-gated real backends;
+        // silence the warning under --no-default-features where only
+        // the Mock arm survives.
+        #[cfg(not(any(feature = "stt-whisper-cpp", feature = "stt-whisper-onnx")))]
+        let _ = resolver;
         match self {
             SttChoice::Mock { text } => Ok(SttBackend::Mock { text: text.clone() }),
             #[cfg(feature = "stt-whisper-cpp")]

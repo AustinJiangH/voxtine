@@ -150,6 +150,7 @@ fn default_llama_cpp_choice() -> Option<LlmChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
 
     #[test]
     fn mock_choice_builds_mock_backend() {
@@ -159,15 +160,19 @@ mod tests {
         assert_eq!(backend.capabilities().context_length, 2048);
     }
 
+    // The three tests below all read/write the VOIXTIN_LLM_MODEL env
+    // var. `cargo test` runs tests in parallel by default, so without
+    // serialisation two of these can interleave and flake (one resets
+    // the var while the other is asserting on its value). The
+    // `#[serial]` attribute puts them on a shared lock.
+
     #[test]
+    #[serial]
     fn default_platform_backend_without_env_is_mock() {
         // The env var drives the llama.cpp branch; with it unset we
         // must always land on the mock regardless of which features
         // are compiled in.
         let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
-        // SAFETY: tests in the same process; worst case we temporarily
-        // affect a concurrent test's view of this env var. The set/
-        // unset pair is symmetric.
         std::env::remove_var("VOIXTIN_LLM_MODEL");
         let choice = default_llm_for_platform();
         if let Some(v) = prev {
@@ -178,6 +183,7 @@ mod tests {
 
     #[cfg(feature = "llm-llama-cpp")]
     #[test]
+    #[serial]
     fn default_platform_picks_llama_when_env_points_at_gguf() {
         let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
         std::env::set_var("VOIXTIN_LLM_MODEL", "some-model.gguf");
@@ -191,6 +197,7 @@ mod tests {
 
     #[cfg(feature = "llm-llama-cpp")]
     #[test]
+    #[serial]
     fn default_platform_ignores_non_gguf_env() {
         let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
         std::env::set_var("VOIXTIN_LLM_MODEL", "foo.bin");

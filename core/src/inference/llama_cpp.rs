@@ -44,14 +44,32 @@ use tokio::sync::mpsc;
 /// be called exactly once per process and `llama_backend_free` never
 /// until shutdown. We cache the single init here so multiple engines
 /// (and the tests) can share it safely.
+///
+/// Two engines racing through `LlamaCppEngine::new` can both observe
+/// an empty `OnceLock`; the loser's `LlamaBackend::init()` then returns
+/// `BackendAlreadyInitialized`, which is benign — by the time we see
+/// it the winner has already populated the cell. We treat that error
+/// as a retry signal and re-fetch.
 fn backend() -> Result<&'static Mutex<LlamaBackend>> {
     static BACKEND: OnceLock<Mutex<LlamaBackend>> = OnceLock::new();
     if let Some(b) = BACKEND.get() {
         return Ok(b);
     }
-    let init = LlamaBackend::init().context("llama.cpp backend init failed")?;
-    let _ = BACKEND.set(Mutex::new(init));
-    Ok(BACKEND.get().expect("set succeeded above"))
+    match LlamaBackend::init() {
+        Ok(init) => {
+            let _ = BACKEND.set(Mutex::new(init));
+        }
+        Err(e) => {
+            // If we lost the init race the winner has populated the
+            // cell — hand that back. Any other error is a real failure.
+            if BACKEND.get().is_none() {
+                return Err(e).context("llama.cpp backend init failed");
+            }
+        }
+    }
+    Ok(BACKEND
+        .get()
+        .expect("backend is initialised on either arm above"))
 }
 
 /// Per-engine configuration. Anything not overridden falls back to
@@ -231,11 +249,27 @@ fn inference_body(
         .str_to_token(&prompt, add_bos)
         .context("tokenising prompt")?;
 
+    let prompt_len = tokens.len();
+    if prompt_len == 0 {
+        return Ok(FinishReason::EndOfStream);
+    }
+
     // --- 3. Construct a fresh per-generation context. We rebuild per
     // call because we're not yet wiring KV-cache continuity (that
     // lands in `feat/llm-kv-cache-continuity`).
+    //
+    // `n_batch` and `n_ubatch` must be at least `prompt_len`, otherwise
+    // `ctx.decode` rejects the submission (the context caps a single
+    // decode at `n_batch`, regardless of how big the `LlamaBatch`
+    // buffer is). Growing the context's batch size up front is simpler
+    // than chunking the prompt across multiple decodes and avoids
+    // splitting the KV write.
+    const DEFAULT_N_BATCH: u32 = 2048;
+    let n_batch = (prompt_len as u32).max(DEFAULT_N_BATCH);
     let backend_guard = backend()?.lock().expect("backend mutex poisoned");
-    let mut ctx_params = LlamaContextParams::default();
+    let mut ctx_params = LlamaContextParams::default()
+        .with_n_batch(n_batch)
+        .with_n_ubatch(n_batch);
     if let Some(n_ctx) = NonZeroU32::new(config.n_ctx) {
         ctx_params = ctx_params.with_n_ctx(Some(n_ctx));
     }
@@ -251,12 +285,7 @@ fn inference_body(
 
     // --- 4. Ingest the prompt tokens. Only the last token needs
     // logits enabled (that's the one we sample from).
-    let n_batch = ctx.n_batch() as usize;
-    let prompt_len = tokens.len();
-    if prompt_len == 0 {
-        return Ok(FinishReason::EndOfStream);
-    }
-    let mut batch = LlamaBatch::new(n_batch.max(prompt_len), 1);
+    let mut batch = LlamaBatch::new(n_batch as usize, 1);
     let last_idx = prompt_len - 1;
     for (pos, tok) in tokens.iter().enumerate() {
         batch
@@ -333,9 +362,17 @@ fn inference_body(
 fn build_sampler(sampling: &SamplingParams, seed: u32) -> LlamaSampler {
     // Order matches llama.cpp's default inference chain: penalties
     // first (before logits are flattened), then top-k / top-p /
-    // temp-shaping, then `dist` for the actual stochastic pick. A
-    // chain must end in a terminal sampler (dist / greedy / mirostat),
-    // else llama.cpp aborts at sample time.
+    // temp-shaping, then a terminal sampler (`greedy` for temp<=0,
+    // `dist(seed)` otherwise). Every chain MUST end in a terminal
+    // (dist / greedy / mirostat), else llama.cpp aborts at sample
+    // time.
+    //
+    // `temp <= 0` is the canonical "deterministic, pick argmax" knob
+    // across llama.cpp wrappers. Routing it to `greedy()` is cheaper
+    // and avoids undefined-behaviour in `temp(0.0) + dist(...)` (the
+    // softmax over logits / 0.0 is numerically meaningless).
+    let greedy = sampling.temperature <= 0.0;
+
     let mut parts: Vec<LlamaSampler> = Vec::with_capacity(6);
     if (sampling.repetition_penalty - 1.0).abs() > f32::EPSILON {
         // `penalty_last_n = 64` matches the llama.cpp CLI default.
@@ -346,14 +383,18 @@ fn build_sampler(sampling: &SamplingParams, seed: u32) -> LlamaSampler {
             0.0,
         ));
     }
-    if sampling.top_k > 0 {
-        parts.push(LlamaSampler::top_k(sampling.top_k as i32));
+    if !greedy {
+        if sampling.top_k > 0 {
+            parts.push(LlamaSampler::top_k(sampling.top_k as i32));
+        }
+        if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
+            parts.push(LlamaSampler::top_p(sampling.top_p, 1));
+        }
+        parts.push(LlamaSampler::temp(sampling.temperature));
+        parts.push(LlamaSampler::dist(seed));
+    } else {
+        parts.push(LlamaSampler::greedy());
     }
-    if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
-        parts.push(LlamaSampler::top_p(sampling.top_p, 1));
-    }
-    parts.push(LlamaSampler::temp(sampling.temperature));
-    parts.push(LlamaSampler::dist(seed));
     LlamaSampler::chain_simple(parts)
 }
 
@@ -366,14 +407,7 @@ fn used_chat_template(model: &LlamaModel) -> bool {
 /// 1. Model's built-in chat template (via `apply_chat_template`).
 /// 2. Plain `role: content\n` concatenation, ending in `assistant: `.
 fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
-    // Assemble the flat list including an optional system prompt.
-    let mut flat: Vec<(&str, String)> = Vec::with_capacity(request.messages.len() + 1);
-    if let Some(sys) = request.system_prompt.as_ref() {
-        flat.push(("system", sys.clone()));
-    }
-    for m in &request.messages {
-        flat.push((role_str(m.role), m.content.clone()));
-    }
+    let flat = flatten_messages(request);
 
     if let Ok(template) = model.chat_template(None) {
         if let Some(rendered) = render_with_template(model, &template, &flat) {
@@ -381,11 +415,28 @@ fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
         }
     }
 
-    // Fallback: plain concatenation. Leave a trailing `assistant: ` so
-    // the model continues the assistant turn rather than starting a
-    // new system/user turn.
+    fallback_prompt(&flat)
+}
+
+/// Flatten a request into an ordered `(role, content)` list, with the
+/// optional system prompt pushed to the front.
+fn flatten_messages(request: &GenerationRequest) -> Vec<(&'static str, String)> {
+    let mut flat: Vec<(&'static str, String)> = Vec::with_capacity(request.messages.len() + 1);
+    if let Some(sys) = request.system_prompt.as_ref() {
+        flat.push(("system", sys.clone()));
+    }
+    for m in &request.messages {
+        flat.push((role_str(m.role), m.content.clone()));
+    }
+    flat
+}
+
+/// Plain `role: content\n` concatenation that ends in `assistant: `.
+/// Used when the model has no embedded chat template, or when the
+/// template rejected one of our messages (null bytes, etc.).
+fn fallback_prompt(flat: &[(&'static str, String)]) -> String {
     let mut out = String::with_capacity(flat.iter().map(|(_, c)| c.len() + 16).sum());
-    for (role, content) in &flat {
+    for (role, content) in flat {
         out.push_str(role);
         out.push_str(": ");
         out.push_str(content);
@@ -398,7 +449,7 @@ fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
 fn render_with_template(
     model: &LlamaModel,
     template: &LlamaChatTemplate,
-    flat: &[(&str, String)],
+    flat: &[(&'static str, String)],
 ) -> Option<String> {
     let mut chat: Vec<LlamaChatMessage> = Vec::with_capacity(flat.len());
     for (role, content) in flat {
@@ -435,7 +486,7 @@ mod tests {
     use super::*;
     use crate::config::llm::{LlmBackend, LlmChoice};
     use crate::config::resolver::ModelResolver;
-    use crate::inference::llm::{GenerationRequest, LlmEvent};
+    use crate::inference::llm::{GenerationRequest, LlmEvent, Message, SamplingParams};
 
     #[test]
     fn default_config_has_sane_defaults() {
@@ -452,6 +503,118 @@ mod tests {
         assert_eq!(role_str(Role::User), "user");
         assert_eq!(role_str(Role::Assistant), "assistant");
         assert_eq!(role_str(Role::Tool), "tool");
+    }
+
+    // ------------------------------------------------------------
+    // Prompt fallback path. The chat-template route needs a real
+    // model to exercise, but the plain-text fallback is pure text
+    // manipulation and worth locking down.
+    // ------------------------------------------------------------
+
+    #[test]
+    fn flatten_messages_prepends_system_prompt() {
+        let req = GenerationRequest {
+            messages: vec![Message::user("hello")],
+            system_prompt: Some("be brief".into()),
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let flat = flatten_messages(&req);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].0, "system");
+        assert_eq!(flat[0].1, "be brief");
+        assert_eq!(flat[1].0, "user");
+        assert_eq!(flat[1].1, "hello");
+    }
+
+    #[test]
+    fn flatten_messages_without_system_keeps_messages_in_order() {
+        let req = GenerationRequest::from_user("hi");
+        let flat = flatten_messages(&req);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].0, "user");
+        assert_eq!(flat[0].1, "hi");
+    }
+
+    #[test]
+    fn fallback_prompt_ends_with_assistant_primer() {
+        let flat = vec![("user", "what is 2+2?".into())];
+        let out = fallback_prompt(&flat);
+        assert!(out.ends_with("assistant: "), "got: {out:?}");
+        assert!(out.contains("user: what is 2+2?\n"), "got: {out:?}");
+    }
+
+    #[test]
+    fn fallback_prompt_concatenates_turns_in_order() {
+        let flat = vec![
+            ("system", "be brief".into()),
+            ("user", "hi".into()),
+            ("assistant", "hello".into()),
+            ("user", "again".into()),
+        ];
+        let out = fallback_prompt(&flat);
+        let expected =
+            "system: be brief\nuser: hi\nassistant: hello\nuser: again\nassistant: ";
+        assert_eq!(out, expected);
+    }
+
+    // ------------------------------------------------------------
+    // Sampler chain construction. We can't introspect the chain
+    // llama-cpp-2 returns, but these tests pin down that every
+    // reasonable combination builds without panicking — including
+    // the degenerate "nothing but a terminal" cases where penalty,
+    // top-k, and top-p are all disabled, which previously could
+    // have left the chain empty.
+    // ------------------------------------------------------------
+
+    fn sp(temperature: f32, top_p: f32, top_k: usize, repetition_penalty: f32) -> SamplingParams {
+        SamplingParams {
+            temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+        }
+    }
+
+    #[test]
+    fn sampler_builds_with_default_params() {
+        let _ = build_sampler(&SamplingParams::default(), 42);
+    }
+
+    #[test]
+    fn sampler_builds_greedy_when_temperature_zero() {
+        let _ = build_sampler(&sp(0.0, 0.9, 40, 1.1), 42);
+    }
+
+    #[test]
+    fn sampler_builds_greedy_when_temperature_negative() {
+        let _ = build_sampler(&sp(-1.0, 0.9, 40, 1.1), 42);
+    }
+
+    #[test]
+    fn sampler_builds_with_penalties_disabled() {
+        let _ = build_sampler(&sp(0.7, 0.9, 40, 1.0), 42);
+    }
+
+    #[test]
+    fn sampler_builds_with_top_k_disabled() {
+        let _ = build_sampler(&sp(0.7, 0.9, 0, 1.1), 42);
+    }
+
+    #[test]
+    fn sampler_builds_with_top_p_neutral() {
+        // top_p == 1.0 is the "don't filter" value — must not push
+        // a top_p sampler, but the chain still needs a terminal.
+        let _ = build_sampler(&sp(0.7, 1.0, 40, 1.1), 42);
+    }
+
+    #[test]
+    fn sampler_builds_with_everything_disabled_but_greedy() {
+        // temp<=0 + no penalty + no top-k + neutral top-p → pure
+        // greedy. Chain must still be non-empty (greedy terminal).
+        let _ = build_sampler(&sp(0.0, 1.0, 0, 1.0), 42);
     }
 
     #[test]
