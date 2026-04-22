@@ -1,4 +1,4 @@
-//! PyO3 surface for the voixtin engine.
+//! `PyO3` surface for the voixtin engine.
 //!
 //! Public surface:
 //!
@@ -6,7 +6,7 @@
 //!   accepts concrete provider objects; `.run()` blocks until the
 //!   engine closes. Exactly one of `llm=` / `brain=` required.
 //! * Concrete providers: `EnergyVAD`, `MockSTT`, `MockLLM`, `SineTTS`.
-//!   Each holds an `Option<Backend>` consumed by VoiceSession.
+//!   Each holds an `Option<Backend>` consumed by `VoiceSession`.
 //!
 //! Compiled to `voixtin._core`. The pure-Python package at
 //! `python/voixtin/` re-exports with friendlier names.
@@ -402,8 +402,8 @@ impl VoiceSession {
 // ---------------------------------------------------------------------
 
 #[pyfunction]
-fn version() -> PyResult<String> {
-    Ok(env!("CARGO_PKG_VERSION").to_string())
+fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 #[pymodule]
