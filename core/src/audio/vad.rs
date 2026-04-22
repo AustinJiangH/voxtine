@@ -317,6 +317,7 @@ impl VadEngine {
 
     fn update_state(&mut self, prob: f32) -> VadState {
         let frame_ms = self.frame_duration_ms();
+        let prev_state = self.state;
         match self.state {
             VadState::Silence => {
                 if prob >= self.config.start_threshold {
@@ -340,6 +341,29 @@ impl VadEngine {
                     self.silence_ms_accum = 0;
                 }
             }
+        }
+        // Log transitions at info; per-chunk decisions at trace.
+        // Trace is rate-limited by tracing's filter, so the per-chunk
+        // log only fires when the operator opts in via
+        // RUST_LOG=voixtin_core::audio::vad=trace.
+        if prev_state != self.state {
+            tracing::info!(
+                from = ?prev_state,
+                to = ?self.state,
+                prob = format!("{prob:.3}"),
+                silence_accum_ms = self.silence_ms_accum,
+                start_thresh = format!("{:.2}", self.config.start_threshold),
+                end_thresh = format!("{:.2}", self.config.end_threshold),
+                "silero: state transition"
+            );
+        } else {
+            tracing::trace!(
+                state = ?self.state,
+                prob = format!("{prob:.3}"),
+                silence_accum_ms = self.silence_ms_accum,
+                consec_speech = self.consecutive_speech_frames,
+                "silero: chunk"
+            );
         }
         self.state
     }
@@ -400,6 +424,11 @@ impl VadProvider for VadEngine {
             self.samples_since_reset =
                 self.samples_since_reset.saturating_add(chunk_n as u64);
             if self.samples_since_reset >= reset_after_samples {
+                tracing::debug!(
+                    state = ?self.state,
+                    silence_accum_ms = self.silence_ms_accum,
+                    "silero: periodic LSTM reset firing"
+                );
                 self.reset_states();
             }
         }
