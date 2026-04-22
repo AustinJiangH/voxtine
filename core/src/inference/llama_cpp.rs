@@ -116,7 +116,7 @@ impl LlamaCppEngine {
             LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
 
         let model =
-            LlamaModel::load_from_file(&*backend_guard, &config.model_path, &model_params)
+            LlamaModel::load_from_file(&backend_guard, &config.model_path, &model_params)
                 .with_context(|| {
                     format!(
                         "loading GGUF model from {}",
@@ -245,7 +245,7 @@ fn inference_body(
             .with_n_threads_batch(config.threads);
     }
     let mut ctx = model
-        .new_context(&*backend_guard, ctx_params)
+        .new_context(&backend_guard, ctx_params)
         .context("allocating llama context")?;
     drop(backend_guard);
 
