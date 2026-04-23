@@ -12,6 +12,7 @@
 //! `mod.rs`. No changes here required.
 
 pub mod brain;
+pub mod denoise;
 pub mod llm;
 pub mod stt;
 pub mod tts;

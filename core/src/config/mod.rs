@@ -23,12 +23,14 @@
 //! // and returns a ready `EngineBuilder` / `BrainEngineBuilder`.
 //! ```
 
+pub mod denoise;
 pub mod llm;
 pub mod resolver;
 pub mod stt;
 pub mod tts;
 pub mod vad;
 
+pub use denoise::{DenoiseBackend, DenoiseChoice};
 pub use llm::{default_llm_for_platform, LlmBackend, LlmChoice};
 pub use resolver::ModelResolver;
 pub use stt::{SttBackend, SttChoice};
