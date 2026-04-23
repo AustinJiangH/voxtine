@@ -125,10 +125,23 @@ impl Resampler {
             });
         }
 
-        // Anti-alias cutoff: lower of the two Nyquists, expressed in the
-        // upsampled (L * input_rate) timeline. Leave 5% headroom so the
-        // transition band isn't pressed right against Nyquist.
-        let cutoff_normalised = 0.95 * 0.5 * (1.0f32.min(up as f32 / down as f32));
+        // Anti-alias cutoff: the lower of the two Nyquists, expressed
+        // in the upsampled (L × input_rate) timeline.
+        //
+        // Intermediate sample rate = L * input_rate (= M * output_rate).
+        //   * Input Nyquist in intermediate-normalised = 1 / (2 * L)
+        //   * Output Nyquist in intermediate-normalised = 1 / (2 * M)
+        // Hence the filter's cutoff (cycles per intermediate sample) must
+        // be ≤ 1 / (2 * max(L, M)). 5% headroom keeps the transition
+        // band off Nyquist.
+        //
+        // Earlier version used `0.5 * min(1, L/M)` which gave the right
+        // answer ONLY when M >= L (downsample / same rate). For
+        // upsampling (L > M, e.g. 22050 → 48000) `min(1, L/M) = 1` and
+        // the cutoff ended up at ~0.475 — wildly above the input
+        // Nyquist, so images around multiples of L×fs_in leaked through
+        // untouched and produced audible hash / noise.
+        let cutoff_normalised = 0.95 * 0.5 / up.max(down) as f32;
 
         // Filter length: target ~33 taps per output phase for integer
         // downsample, scale up a bit for fractional ratios where the
