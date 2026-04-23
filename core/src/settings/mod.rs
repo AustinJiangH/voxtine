@@ -94,14 +94,22 @@ impl Settings {
             channels: self.audio.capture_channels,
         };
 
-        Ok(EngineConfig::new()
+        let mut cfg = EngineConfig::new()
             .with_vad(vad::build_choice(&self.vad, &self.models)?)
             .with_stt(stt::build_choice(&self.stt, &self.models)?)
             .with_llm(llm::build_choice(&self.llm, &self.models)?)
             .with_tts(tts::build_choice(&self.tts, &self.models)?)
             .with_capture(capture)
             .with_playback(playback)
-            .with_model_resolver(resolver))
+            .with_model_resolver(resolver);
+        // LlmSettings carries the system prompt as a plain String for
+        // serde-friendliness; the empty default means "no prompt." Map
+        // accordingly so a frontend that clears the field doesn't end
+        // up sending an empty system message to the model.
+        if !self.llm.system_prompt.is_empty() {
+            cfg = cfg.with_system_prompt(self.llm.system_prompt.clone());
+        }
+        Ok(cfg)
     }
 }
 

@@ -826,15 +826,77 @@ fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
 
 /// Flatten a request into an ordered `(role, content)` list, with the
 /// optional system prompt pushed to the front.
+///
+/// For assistant messages that carry `tool_calls`, the calls are
+/// appended to the content as JSON-shaped `<tool_call>{...}</tool_call>`
+/// markers. This is the lowest-common-denominator encoding for chat
+/// templates that don't support structured tool_calls fields directly
+/// (every chat template we use today is in that bucket — none of the
+/// llama-cpp template paths thread tool_calls through). The marker
+/// shape matches what Hermes-2/3 and Llama-3.1+ use natively, so the
+/// model recognises it. For models that don't natively understand the
+/// markers, they degrade to plain text the model can still read.
+///
+/// Empty assistant content with tool_calls is rendered as just the
+/// markers (no leading newline) — matches the convention where an
+/// assistant turn that responds *only* through tool calls has no
+/// free-text reply.
 fn flatten_messages(request: &GenerationRequest) -> Vec<(&'static str, String)> {
     let mut flat: Vec<(&'static str, String)> = Vec::with_capacity(request.messages.len() + 1);
     if let Some(sys) = request.system_prompt.as_ref() {
         flat.push(("system", sys.clone()));
     }
     for m in &request.messages {
-        flat.push((role_str(m.role), m.content.clone()));
+        let content = if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+            render_assistant_with_tool_calls(&m.content, &m.tool_calls)
+        } else {
+            m.content.clone()
+        };
+        flat.push((role_str(m.role), content));
     }
     flat
+}
+
+/// Render an assistant message's free-text content + its tool_calls
+/// into a single string the chat template will pass through. Format:
+///
+/// ```text
+/// <free text, if any>
+/// <tool_call>{"name":"<name>","arguments":<arguments>}</tool_call>
+/// <tool_call>{...}</tool_call>
+/// ```
+///
+/// `arguments` is inlined verbatim because it's already a JSON-encoded
+/// string (per `ToolCall::arguments` docs). If a backend ever produces
+/// non-JSON arguments the marker still parses as text — the model just
+/// sees the raw string.
+fn render_assistant_with_tool_calls(text: &str, calls: &[crate::inference::llm::ToolCall]) -> String {
+    let mut out = String::with_capacity(text.len() + calls.len() * 64);
+    out.push_str(text);
+    for call in calls {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("<tool_call>{\"name\":\"");
+        // Escape only what the tool_call marker structurally needs: name
+        // is a bare JSON string. Names containing quotes or backslashes
+        // are pathological and not produced by any spec-conforming tool
+        // schema, but escape them anyway so the marker stays parseable.
+        for c in call.name.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                _ => out.push(c),
+            }
+        }
+        out.push_str("\",\"arguments\":");
+        // arguments is the JSON-encoded args object. Inline verbatim;
+        // if it isn't valid JSON the model still sees the literal
+        // content, which is useful for debugging.
+        out.push_str(&call.arguments);
+        out.push_str("}</tool_call>");
+    }
+    out
 }
 
 /// Plain `role: content\n` concatenation that ends in `assistant: `.
@@ -982,6 +1044,133 @@ mod tests {
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].0, "user");
         assert_eq!(flat[0].1, "hi");
+    }
+
+    #[test]
+    fn flatten_messages_renders_assistant_tool_calls_into_content() {
+        use crate::inference::llm::ToolCall;
+        let assistant = Message::assistant_with_tool_calls(
+            "let me check",
+            vec![ToolCall {
+                call_id: "c1".into(),
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            }],
+        );
+        let req = GenerationRequest {
+            messages: vec![Message::user("weather"), assistant],
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let flat = flatten_messages(&req);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[1].0, "assistant");
+        // Assistant content: free text + the tool_call marker on a new
+        // line. The model's chat template sees this as the assistant's
+        // turn — including its decision to call a tool.
+        assert!(
+            flat[1].1.starts_with("let me check"),
+            "free text should come first, got: {}",
+            flat[1].1
+        );
+        assert!(
+            flat[1].1.contains(r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#),
+            "tool_call marker should be appended; got: {}",
+            flat[1].1
+        );
+    }
+
+    #[test]
+    fn flatten_messages_renders_empty_text_with_only_tool_calls() {
+        use crate::inference::llm::ToolCall;
+        let assistant = Message::assistant_with_tool_calls(
+            "",
+            vec![ToolCall {
+                call_id: "c1".into(),
+                name: "search".into(),
+                arguments: r#"{"q":"rust"}"#.into(),
+            }],
+        );
+        let req = GenerationRequest {
+            messages: vec![assistant],
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let flat = flatten_messages(&req);
+        assert_eq!(flat.len(), 1);
+        // No leading newline — the marker is the entire content.
+        assert_eq!(
+            flat[0].1,
+            r#"<tool_call>{"name":"search","arguments":{"q":"rust"}}</tool_call>"#
+        );
+    }
+
+    #[test]
+    fn flatten_messages_renders_multiple_tool_calls_separated_by_newlines() {
+        use crate::inference::llm::ToolCall;
+        let assistant = Message::assistant_with_tool_calls(
+            "looking up both",
+            vec![
+                ToolCall {
+                    call_id: "c1".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Paris"}"#.into(),
+                },
+                ToolCall {
+                    call_id: "c2".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Tokyo"}"#.into(),
+                },
+            ],
+        );
+        let req = GenerationRequest {
+            messages: vec![assistant],
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let flat = flatten_messages(&req);
+        let content = &flat[0].1;
+        assert!(content.starts_with("looking up both\n"), "got: {content}");
+        // Each tool_call marker on its own line.
+        let marker_count = content.matches("<tool_call>").count();
+        assert_eq!(marker_count, 2, "expected 2 tool_call markers, got: {content}");
+        // Calls preserved in order.
+        let paris_pos = content.find("Paris").expect("Paris marker");
+        let tokyo_pos = content.find("Tokyo").expect("Tokyo marker");
+        assert!(
+            paris_pos < tokyo_pos,
+            "tool_calls must render in declared order"
+        );
+    }
+
+    #[test]
+    fn flatten_messages_skips_tool_call_marker_when_calls_empty() {
+        // Plain assistant message (no tool_calls) must render exactly
+        // its content — adding empty markers would confuse templates.
+        let assistant = Message::assistant("plain reply");
+        let req = GenerationRequest {
+            messages: vec![assistant],
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let flat = flatten_messages(&req);
+        assert_eq!(flat[0].1, "plain reply");
+        assert!(
+            !flat[0].1.contains("<tool_call>"),
+            "no marker should appear when tool_calls is empty"
+        );
     }
 
     #[test]

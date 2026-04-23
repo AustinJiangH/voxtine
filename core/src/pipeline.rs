@@ -1,7 +1,7 @@
 use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::llm::{
-    FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, ToolCall,
+    FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams, ToolCall,
 };
 use crate::inference::stt::SttProvider;
 use crate::inference::stt::worker::{self, SttCommand, SttResult};
@@ -180,6 +180,20 @@ where
     /// Speech-end context awaiting its matching final `SttResult`.
     /// `None` outside of a turn.
     pending_final: Option<PendingFinal>,
+    /// Optional system prompt prepended to every LLM request.
+    system_prompt: Option<String>,
+    /// Sampling params applied to every LLM request.
+    sampling: SamplingParams,
+    /// Rolling conversation history (user + assistant turns, oldest first).
+    /// Shared with the spawned LLM tasks so they can commit user/assistant
+    /// messages after launch succeeds and after the model finishes
+    /// naturally. Speculative runs only commit on the commit path; aborted
+    /// runs commit nothing.
+    history: Arc<StdMutex<Vec<Message>>>,
+    /// Cap on history length (counts each message). Oldest dropped first.
+    /// `None` = unbounded; the caller is responsible for staying inside
+    /// the model's context window.
+    history_limit: Option<usize>,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -207,6 +221,10 @@ where
             next_stt_request_id: 0,
             partial_in_flight: false,
             pending_final: None,
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            history: Arc::new(StdMutex::new(Vec::new())),
+            history_limit: None,
         }
     }
 
@@ -216,6 +234,34 @@ where
     pub fn with_speculation(mut self, enabled: bool) -> Self {
         self.speculation_enabled = enabled;
         self
+    }
+
+    /// Prepend this system prompt to every LLM request the pipeline
+    /// dispatches. Mirrors `LlmBrain::with_system_prompt` so Direct mode
+    /// and Agent mode behave the same way.
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Override the default sampling params for every LLM request the
+    /// pipeline dispatches.
+    pub fn with_sampling(mut self, sampling: SamplingParams) -> Self {
+        self.sampling = sampling;
+        self
+    }
+
+    /// Cap rolling history at this many messages (user + assistant each
+    /// count as one). Oldest dropped first when the limit is exceeded.
+    pub fn with_history_limit(mut self, n: usize) -> Self {
+        self.history_limit = Some(n);
+        self
+    }
+
+    /// Number of messages in the rolling conversation history. Useful
+    /// for tests and for surfacing "context fullness" to a UI.
+    pub fn history_len(&self) -> usize {
+        self.history.lock().unwrap().len()
     }
 
     /// Enable tool-call dispatch. The forwarder for a normal turn
@@ -532,6 +578,10 @@ where
                         Some(false),
                         self.tool_result_bus.clone(),
                         self.tool_timeout,
+                        self.system_prompt.clone(),
+                        self.sampling.clone(),
+                        self.history.clone(),
+                        self.history_limit,
                     )
                     .await?;
                 }
@@ -547,6 +597,10 @@ where
                     None,
                     self.tool_result_bus.clone(),
                     self.tool_timeout,
+                    self.system_prompt.clone(),
+                    self.sampling.clone(),
+                    self.history.clone(),
+                    self.history_limit,
                 )
                 .await?;
             }
@@ -623,13 +677,23 @@ where
         let first_sentence_at = Arc::new(StdMutex::new(None));
         let decision = Arc::new(Notify::new());
 
+        // Build the request from history + the speculative user message.
+        // The user message is NOT yet committed to history — speculation
+        // may abort if the partial doesn't match the final transcript,
+        // in which case the user message is recorded by the
+        // `spawn_normal_llm_run` fall-through path instead.
+        let user_message = Message::user(text.clone());
+        let request = build_request_with_history(
+            &self.history,
+            self.history_limit,
+            self.system_prompt.clone(),
+            self.sampling.clone(),
+            user_message.clone(),
+        );
+
         let mut llm = self.llm.lock().await;
         let (llm_tx, llm_rx) = mpsc::channel::<LlmEvent>(32);
-        llm.generate_stream(
-            GenerationRequest::from_user(text.clone()),
-            llm_tx,
-            abort_flag.clone(),
-        )?;
+        llm.generate_stream(request, llm_tx, abort_flag.clone())?;
         drop(llm);
 
         let controller = self.barge_in.clone();
@@ -647,6 +711,9 @@ where
             first_token_at: first_token_at.clone(),
             first_sentence_at: first_sentence_at.clone(),
             decision: decision.clone(),
+            history: self.history.clone(),
+            history_limit: self.history_limit,
+            user_message,
         });
 
         self.speculation = Some(Speculation {
@@ -670,6 +737,19 @@ where
 /// bus, builds a continuation `GenerationRequest`, and re-launches
 /// the LLM with the same `turn_id`. Tokens from the continuation flow
 /// through as if it were one generation.
+///
+/// History semantics: the full conversation history is prepended to
+/// the request so the model has cross-turn context. *Nothing* commits
+/// to history until natural finish (EOS or MaxTokens). On natural
+/// finish we append the user message + the structured turn segments
+/// (assistant-with-tool-calls + tool results + final assistant text)
+/// in one atomic batch so the next turn sees the full structure.
+/// Barge-in, error, and tool-timeout outcomes commit nothing — those
+/// turns "didn't happen" from the model's perspective, which is the
+/// right model: a barge-in means the user moved on, and a tool-timeout
+/// or backend error means the assistant never produced a coherent
+/// reply.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     llm: Arc<Mutex<L>>,
     user_text: String,
@@ -681,12 +761,23 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     speculation_hit: Option<bool>,
     tool_result_bus: Option<ToolResultBus>,
     tool_timeout: Duration,
+    system_prompt: Option<String>,
+    sampling: SamplingParams,
+    history: Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
     let abort_signal = barge.abort_flag();
     let controller = barge;
 
-    let initial_request = GenerationRequest::from_user(user_text);
+    let user_message = Message::user(user_text);
+    let initial_request = build_request_with_history(
+        &history,
+        history_limit,
+        system_prompt,
+        sampling,
+        user_message.clone(),
+    );
     let (initial_tx, initial_rx) = mpsc::channel::<LlmEvent>(32);
     {
         let mut guard = llm.lock().await;
@@ -708,6 +799,14 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         let mut first_sentence_at: Option<Instant> = None;
         let mut assistant_text_so_far = String::new();
         let mut pending_calls: Vec<ToolCall> = Vec::new();
+        // Structured per-turn segments: each in-turn tool dispatch
+        // produces an `assistant_with_tool_calls` segment + one
+        // `tool` segment per call. The final assistant reply (if any)
+        // gets appended on natural finish. All segments commit together
+        // to history at natural finish, with the user message at the
+        // front — preserving the full sequence so the next turn sees
+        // structurally what happened in this turn.
+        let mut turn_segments: Vec<Message> = Vec::new();
 
         'turn: loop {
             while let Some(event) = llm_rx.recv().await {
@@ -765,11 +864,34 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                             .await;
                             match dispatch_result {
                                 ToolDispatchOutcome::Complete(results) => {
-                                    let cont = build_continuation_request(
+                                    // Structured commit of this segment:
+                                    // an assistant message that lists the
+                                    // tool calls it requested, followed
+                                    // by one tool-result message per call.
+                                    // These join `turn_segments` and are
+                                    // included in the continuation
+                                    // request alongside everything from
+                                    // earlier in the turn — the model
+                                    // sees the full chain.
+                                    let calls_for_segment = pending_calls.clone();
+                                    turn_segments.push(Message::assistant_with_tool_calls(
+                                        std::mem::take(&mut assistant_text_so_far),
+                                        calls_for_segment,
+                                    ));
+                                    for call in &pending_calls {
+                                        let result = results
+                                            .get(&call.call_id)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        turn_segments
+                                            .push(Message::tool(result, &call.call_id));
+                                    }
+                                    let cont = build_continuation_request_with_segments(
                                         &current_request,
-                                        &assistant_text_so_far,
-                                        &pending_calls,
-                                        &results,
+                                        &history,
+                                        history_limit,
+                                        &user_message,
+                                        &turn_segments,
                                     );
                                     let (cont_tx, cont_rx) = mpsc::channel::<LlmEvent>(32);
                                     let launch_result = {
@@ -800,7 +922,6 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                     current_request = cont;
                                     llm_rx = cont_rx;
                                     pending_calls.clear();
-                                    assistant_text_so_far.clear();
                                     continue 'turn;
                                 }
                                 ToolDispatchOutcome::Aborted => return,
@@ -820,6 +941,35 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                     return;
                                 }
                             }
+                        }
+                        // Natural finish (or error from a backend that
+                        // returned a non-tool Finished). On EOS or
+                        // MaxTokens, atomically commit the user message
+                        // + every accumulated turn segment + the final
+                        // assistant reply. Any other reason (Error,
+                        // ToolCall-without-dispatch) leaves history
+                        // untouched — the turn didn't really produce a
+                        // reply, so the next turn shouldn't see one.
+                        if matches!(reason, FinishReason::EndOfStream | FinishReason::MaxTokens)
+                        {
+                            // Push the final assistant segment if any
+                            // text accumulated since the last tool
+                            // dispatch (or the whole turn if there was
+                            // no dispatch at all).
+                            if !assistant_text_so_far.is_empty() {
+                                turn_segments.push(Message::assistant(std::mem::take(
+                                    &mut assistant_text_so_far,
+                                )));
+                            }
+                            // Atomic batch: lock once, push everything.
+                            // (The lock is uncontended — the pipeline
+                            // doesn't peek at history mid-turn.)
+                            commit_turn_to_history(
+                                &history,
+                                history_limit,
+                                user_message.clone(),
+                                std::mem::take(&mut turn_segments),
+                            );
                         }
                         emit_finished_with_metrics(
                             &event_tx,
@@ -889,27 +1039,111 @@ async fn await_tool_results(
     ToolDispatchOutcome::Complete(results)
 }
 
-fn build_continuation_request(
-    original: &GenerationRequest,
-    assistant_text_so_far: &str,
-    pending: &[ToolCall],
-    results: &HashMap<String, String>,
+/// Build a `GenerationRequest` from rolling history + a fresh user
+/// message. The history is cloned (we don't want the LLM call to hold
+/// the lock across an async/spawn boundary) and the user message is
+/// appended in the returned messages list — but NOT pushed into history
+/// itself. Callers commit the user message to history separately, after
+/// `generate_stream` returns Ok.
+fn build_request_with_history(
+    history: &Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    system_prompt: Option<String>,
+    sampling: SamplingParams,
+    user_message: Message,
 ) -> GenerationRequest {
-    let mut messages = original.messages.clone();
-    if !assistant_text_so_far.is_empty() {
-        messages.push(Message::assistant(assistant_text_so_far));
-    }
-    for call in pending {
-        let result = results.get(&call.call_id).cloned().unwrap_or_default();
-        messages.push(Message::tool(result, &call.call_id));
+    let mut messages = {
+        let h = history.lock().unwrap();
+        h.clone()
+    };
+    messages.push(user_message);
+    if let Some(limit) = history_limit {
+        if messages.len() > limit {
+            let drop = messages.len() - limit;
+            messages.drain(0..drop);
+        }
     }
     GenerationRequest {
         messages,
-        system_prompt: original.system_prompt.clone(),
-        sampling: original.sampling.clone(),
-        max_tokens: original.max_tokens,
-        stop: original.stop.clone(),
-        tools: original.tools.clone(),
+        system_prompt,
+        sampling,
+        max_tokens: None,
+        stop: Vec::new(),
+        tools: Vec::new(),
+    }
+}
+
+/// Append `msg` to history and trim to `history_limit` from the front.
+fn push_history_with_limit(
+    history: &Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    msg: Message,
+) {
+    let mut h = history.lock().unwrap();
+    h.push(msg);
+    if let Some(limit) = history_limit {
+        if h.len() > limit {
+            let drop = h.len() - limit;
+            h.drain(0..drop);
+        }
+    }
+}
+
+/// Build a continuation request after a tool dispatch. Messages are
+/// re-derived from scratch — history snapshot + the (uncommitted) user
+/// message + every segment accumulated in the turn so far — so the
+/// model sees the full structure: prior turns, this turn's user input,
+/// and every assistant/tool exchange that's happened in the turn.
+///
+/// `template` is the originating request, used only for the
+/// non-message fields (system_prompt, sampling, tools, max_tokens,
+/// stop) — its `messages` field is intentionally ignored because we're
+/// rebuilding from authoritative state.
+fn build_continuation_request_with_segments(
+    template: &GenerationRequest,
+    history: &Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    user_message: &Message,
+    turn_segments: &[Message],
+) -> GenerationRequest {
+    let mut messages: Vec<Message> = history.lock().unwrap().clone();
+    messages.push(user_message.clone());
+    messages.extend(turn_segments.iter().cloned());
+    if let Some(limit) = history_limit {
+        if messages.len() > limit {
+            let drop = messages.len() - limit;
+            messages.drain(0..drop);
+        }
+    }
+    GenerationRequest {
+        messages,
+        system_prompt: template.system_prompt.clone(),
+        sampling: template.sampling.clone(),
+        max_tokens: template.max_tokens,
+        stop: template.stop.clone(),
+        tools: template.tools.clone(),
+    }
+}
+
+/// Atomically commit a completed turn to history: the user message,
+/// followed by every accumulated turn segment (assistant-with-calls,
+/// tool results, final assistant text). Trim to `history_limit` once
+/// at the end. Holding the lock for the whole batch is safe — the
+/// pipeline doesn't read history mid-turn, so there's no contention.
+fn commit_turn_to_history(
+    history: &Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    user_message: Message,
+    turn_segments: Vec<Message>,
+) {
+    let mut h = history.lock().unwrap();
+    h.push(user_message);
+    h.extend(turn_segments);
+    if let Some(limit) = history_limit {
+        if h.len() > limit {
+            let drop = h.len() - limit;
+            h.drain(0..drop);
+        }
     }
 }
 
@@ -961,6 +1195,14 @@ struct SpeculationForwarderArgs {
     first_token_at: Arc<StdMutex<Option<Instant>>>,
     first_sentence_at: Arc<StdMutex<Option<Instant>>>,
     decision: Arc<Notify>,
+    /// Conversation history shared with the pipeline. Speculation
+    /// commits both `user_message` and the final assistant text
+    /// here on the commit + natural-finish path. Aborted speculations
+    /// commit nothing — the fall-through `spawn_normal_llm_run` handles
+    /// history for the actual final transcript.
+    history: Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    user_message: Message,
 }
 
 /// The forwarder has two phases: Buffering (before commit/abort) and
@@ -984,10 +1226,18 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
         first_token_at,
         first_sentence_at,
         decision,
+        history,
+        history_limit,
+        user_message,
     } = args;
 
     tokio::spawn(async move {
         let mut committed = false;
+        // Full assistant text accumulated across both Buffering and
+        // Passthrough phases. Committed to history iff the forwarder
+        // reaches a natural finish (EndOfStream / MaxTokens) in the
+        // committed state.
+        let mut assistant_text = String::new();
         loop {
             tokio::select! {
                 () = decision.notified() => {
@@ -1033,7 +1283,16 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                 }
                                 notified.await;
                             }
-                            // Commit landed after llm_rx closed. Drain.
+                            // Commit landed after llm_rx closed. Drain
+                            // and commit history (the LLM emitted a
+                            // complete reply during the user's silence;
+                            // user_message becomes the turn's input,
+                            // assistant_text the turn's reply).
+                            push_history_with_limit(
+                                &history,
+                                history_limit,
+                                user_message.clone(),
+                            );
                             commit_and_drain(
                                 &event_tx,
                                 &buffered,
@@ -1044,6 +1303,9 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                 &first_token_at,
                                 &first_sentence_at,
                                 &controller,
+                                &history,
+                                history_limit,
+                                std::mem::take(&mut assistant_text),
                             )
                             .await;
                             return;
@@ -1054,12 +1316,16 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                     }
 
                     // Record first-time stamps regardless of commit state.
+                    // Also accumulate token text — we need the full
+                    // assistant reply for history if the run commits and
+                    // finishes naturally.
                     match &event {
                         LlmEvent::Token(t) => {
                             let mut slot = first_token_at.lock().unwrap();
                             if slot.is_none() {
                                 *slot = Some(t.emitted_at);
                             }
+                            assistant_text.push_str(&t.text);
                         }
                         LlmEvent::SentenceBoundary(s) => {
                             let mut slot = first_sentence_at.lock().unwrap();
@@ -1077,6 +1343,15 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                         // subsequent turn_id_slot load sees the id
                         // that was published alongside the commit.
                         committed = true;
+                        // Commit the speculative user message NOW that we
+                        // know the speculation matched the final transcript.
+                        // (Aborts return early before this block, so
+                        // history is never polluted on a miss.)
+                        push_history_with_limit(
+                            &history,
+                            history_limit,
+                            user_message.clone(),
+                        );
                         let drained: Vec<LlmEvent> = {
                             let mut buf = buffered.lock().unwrap();
                             std::mem::take(&mut *buf)
@@ -1101,6 +1376,17 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                         }
                         match event {
                             LlmEvent::Finished { reason } => {
+                                if matches!(
+                                    reason,
+                                    FinishReason::EndOfStream | FinishReason::MaxTokens
+                                ) && !assistant_text.is_empty()
+                                {
+                                    push_history_with_limit(
+                                        &history,
+                                        history_limit,
+                                        Message::assistant(std::mem::take(&mut assistant_text)),
+                                    );
+                                }
                                 emit_finished(
                                     &event_tx,
                                     turn_id,
@@ -1131,6 +1417,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_and_drain(
     event_tx: &mpsc::Sender<PipelineEvent>,
     buffered: &Arc<StdMutex<Vec<LlmEvent>>>,
@@ -1141,6 +1428,9 @@ async fn commit_and_drain(
     first_token_at: &Arc<StdMutex<Option<Instant>>>,
     first_sentence_at: &Arc<StdMutex<Option<Instant>>>,
     controller: &BargeInController,
+    history: &Arc<StdMutex<Vec<Message>>>,
+    history_limit: Option<usize>,
+    assistant_text_so_far: String,
 ) {
     let turn_id = turn_id_slot.load(Ordering::Relaxed);
     if controller.generation() != turn_id {
@@ -1151,7 +1441,11 @@ async fn commit_and_drain(
         std::mem::take(&mut *buf)
     };
     let mut finish_reason: Option<FinishReason> = None;
+    let mut assistant_text = assistant_text_so_far;
     for ev in drained {
+        if let LlmEvent::Token(t) = &ev {
+            assistant_text.push_str(&t.text);
+        }
         if let LlmEvent::Finished { reason } = ev {
             finish_reason = Some(reason);
             continue;
@@ -1163,6 +1457,11 @@ async fn commit_and_drain(
         }
     }
     if let Some(reason) = finish_reason {
+        if matches!(reason, FinishReason::EndOfStream | FinishReason::MaxTokens)
+            && !assistant_text.is_empty()
+        {
+            push_history_with_limit(history, history_limit, Message::assistant(assistant_text));
+        }
         emit_finished(
             event_tx,
             turn_id,
@@ -1936,6 +2235,552 @@ mod tests {
         assert!(
             token_texts.contains(&"Hi"),
             "buffered speculation tokens should be drained to event stream, got {token_texts:?}"
+        );
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    // ---- Multi-turn history tests ---------------------------------------
+
+    /// STT provider that returns a different transcript per `transcribe`
+    /// call, drawing from a queue. Used by the multi-turn history tests
+    /// so each turn's user message is distinct (and thus traceable into
+    /// the next turn's request.messages).
+    struct SequenceStt {
+        transcripts: Arc<StdMutex<Vec<String>>>,
+        next: Arc<AtomicUsize>,
+    }
+    impl SttProvider for SequenceStt {
+        fn push_audio(&mut self, _frame: &AudioFrame) {}
+        fn clear_buffer(&mut self) {}
+        fn set_start_offset(&mut self) {}
+        fn transcribe(&mut self, _is_final: bool) -> Result<Transcript> {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let text = self
+                .transcripts
+                .lock()
+                .unwrap()
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("transcript-{i}"));
+            Ok(Transcript::now(text, true))
+        }
+    }
+
+    /// LLM that records every `GenerationRequest` it receives (so tests
+    /// can assert what messages / system_prompt the pipeline sent) and
+    /// emits a per-turn reply from a queue.
+    struct CapturingLlm {
+        requests: Arc<StdMutex<Vec<GenerationRequest>>>,
+        replies: Arc<StdMutex<Vec<String>>>,
+        next: Arc<AtomicUsize>,
+    }
+    impl LlmProvider for CapturingLlm {
+        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+            mock_capabilities("CapturingLlm")
+        }
+        fn generate_stream(
+            &mut self,
+            request: GenerationRequest,
+            tx: mpsc::Sender<LlmEvent>,
+            _abort: Arc<AtomicBool>,
+        ) -> Result<()> {
+            self.requests.lock().unwrap().push(request);
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| format!("reply-{i}"));
+            tokio::spawn(async move {
+                tx.send(LlmEvent::Token(TokenFrame::now(reply))).await.ok();
+                tx.send(LlmEvent::Finished {
+                    reason: FinishReason::EndOfStream,
+                })
+                .await
+                .ok();
+            });
+            Ok(())
+        }
+    }
+
+    /// Run one turn through the pipeline and wait for `TurnMetrics` to
+    /// fire (the unambiguous "turn is over" signal).
+    async fn drive_one_turn(
+        vad_handle: &Arc<Mutex<ToggleMockVad>>,
+        audio_tx: &mpsc::Sender<AudioFrame>,
+        rx: &mut mpsc::Receiver<PipelineEvent>,
+    ) {
+        // Speech start.
+        {
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
+        }
+        audio_tx.send(frame(512)).await.unwrap();
+        assert!(
+            await_event(rx, Duration::from_millis(500), |e| matches!(
+                e,
+                PipelineEvent::SpeechStarted { .. }
+            ))
+            .await,
+            "expected SpeechStarted"
+        );
+        // Speech end.
+        {
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
+        }
+        audio_tx.send(frame(512)).await.unwrap();
+        // Wait for the turn to wrap up (TurnMetrics is the last event).
+        assert!(
+            await_event(rx, Duration::from_millis(1000), |e| matches!(
+                e,
+                PipelineEvent::TurnMetrics(_)
+            ))
+            .await,
+            "expected TurnMetrics within timeout"
+        );
+    }
+
+    /// Two-turn integration test: confirm the second turn's
+    /// `GenerationRequest.messages` carries the first turn's user
+    /// message AND the first turn's assistant reply. This is the
+    /// regression test for the bug where Direct mode launched every
+    /// LLM call as a fresh `from_user(text)` and the model had no
+    /// cross-turn context.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_passes_history_across_turns() {
+        let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
+        let llm = CapturingLlm {
+            requests: requests.clone(),
+            replies: Arc::new(StdMutex::new(vec!["reply-A".into(), "reply-B".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec!["hello".into(), "follow up".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(
+            captured.len(),
+            2,
+            "expected exactly 2 LLM launches, got {}",
+            captured.len()
+        );
+
+        // Turn 1: just the new user message.
+        assert_eq!(captured[0].messages.len(), 1);
+        assert_eq!(captured[0].messages[0].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[0].messages[0].content, "hello");
+
+        // Turn 2: prior user + prior assistant + new user.
+        assert_eq!(
+            captured[1].messages.len(),
+            3,
+            "turn 2 must include prior user + prior assistant + new user, got {:?}",
+            captured[1]
+                .messages
+                .iter()
+                .map(|m| (m.role, m.content.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(captured[1].messages[0].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[1].messages[0].content, "hello");
+        assert_eq!(
+            captured[1].messages[1].role,
+            crate::inference::llm::Role::Assistant
+        );
+        assert_eq!(captured[1].messages[1].content, "reply-A");
+        assert_eq!(captured[1].messages[2].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[1].messages[2].content, "follow up");
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    /// `Pipeline::with_system_prompt` sets the request's `system_prompt`
+    /// field on every launch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_passes_system_prompt_to_llm() {
+        let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
+        let llm = CapturingLlm {
+            requests: requests.clone(),
+            replies: Arc::new(StdMutex::new(vec!["ok".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec!["hi".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false)
+            .with_system_prompt("be terse");
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].system_prompt.as_deref(),
+            Some("be terse"),
+            "system_prompt must reach the LLM"
+        );
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    /// `with_history_limit(n)` caps the messages handed to the LLM.
+    /// Drive 3 turns with a limit of 2: by turn 3 the pipeline should
+    /// have dropped the oldest messages so the request carries only
+    /// the most-recent 2.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_history_respects_limit() {
+        let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
+        let llm = CapturingLlm {
+            requests: requests.clone(),
+            replies: Arc::new(StdMutex::new(vec![
+                "r1".into(),
+                "r2".into(),
+                "r3".into(),
+            ])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec![
+                "u1".into(),
+                "u2".into(),
+                "u3".into(),
+            ])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false)
+            .with_history_limit(2);
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 3);
+        // Turn 3's request must be capped at 2 messages — the limit
+        // applies post-append, so the oldest get dropped.
+        assert_eq!(
+            captured[2].messages.len(),
+            2,
+            "history_limit=2 should clamp messages handed to the LLM, got {:?}",
+            captured[2]
+                .messages
+                .iter()
+                .map(|m| (m.role, m.content.clone()))
+                .collect::<Vec<_>>()
+        );
+        // The most-recent assistant + new user must be what's kept
+        // (turn-2 assistant "r2" + turn-3 user "u3").
+        assert_eq!(captured[2].messages[0].content, "r2");
+        assert_eq!(captured[2].messages[1].content, "u3");
+
+        drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    // ---- Helper fn unit tests -------------------------------------------
+
+    #[test]
+    fn helper_build_request_with_history_appends_user_message() {
+        let history = Arc::new(StdMutex::new(vec![
+            Message::user("u1".to_string()),
+            Message::assistant("a1".to_string()),
+        ]));
+        let req = build_request_with_history(
+            &history,
+            None,
+            Some("system".to_string()),
+            SamplingParams::default(),
+            Message::user("u2".to_string()),
+        );
+        assert_eq!(req.system_prompt.as_deref(), Some("system"));
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[0].content, "u1");
+        assert_eq!(req.messages[1].content, "a1");
+        assert_eq!(req.messages[2].content, "u2");
+        // Helper must NOT mutate the source history; that's the
+        // caller's responsibility (they commit only after launch
+        // succeeds).
+        assert_eq!(history.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn helper_build_request_with_history_caps_at_limit() {
+        let history = Arc::new(StdMutex::new(vec![
+            Message::user("u1".to_string()),
+            Message::assistant("a1".to_string()),
+            Message::user("u2".to_string()),
+            Message::assistant("a2".to_string()),
+        ]));
+        let req = build_request_with_history(
+            &history,
+            Some(2),
+            None,
+            SamplingParams::default(),
+            Message::user("u3".to_string()),
+        );
+        // 4 historical + 1 new = 5; capped to 2 keeps the last 2.
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].content, "a2");
+        assert_eq!(req.messages[1].content, "u3");
+    }
+
+    #[test]
+    fn helper_push_history_with_limit_drops_oldest() {
+        let history = Arc::new(StdMutex::new(vec![
+            Message::user("u1".to_string()),
+            Message::assistant("a1".to_string()),
+        ]));
+        push_history_with_limit(&history, Some(2), Message::user("u2".to_string()));
+        let h = history.lock().unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].content, "a1");
+        assert_eq!(h[1].content, "u2");
+    }
+
+    #[test]
+    fn helper_push_history_with_limit_no_cap_grows_unbounded() {
+        let history = Arc::new(StdMutex::new(Vec::new()));
+        for i in 0..10 {
+            push_history_with_limit(&history, None, Message::user(format!("u{i}")));
+        }
+        assert_eq!(history.lock().unwrap().len(), 10);
+    }
+
+    // ---- Structured tool-call history tests -----------------------------
+
+    /// LLM mock: first `generate_stream` emits a tool call + Finished{ToolCall};
+    /// every subsequent call emits a final reply + Finished{EndOfStream}.
+    /// Captures every received request so tests can assert on what the
+    /// continuation saw.
+    struct ToolCallingLlm {
+        requests: Arc<StdMutex<Vec<GenerationRequest>>>,
+        next: Arc<AtomicUsize>,
+        tool_call: ToolCall,
+        final_text: String,
+    }
+    impl LlmProvider for ToolCallingLlm {
+        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+            mock_capabilities("ToolCallingLlm")
+        }
+        fn generate_stream(
+            &mut self,
+            request: GenerationRequest,
+            tx: mpsc::Sender<LlmEvent>,
+            _abort: Arc<AtomicBool>,
+        ) -> Result<()> {
+            self.requests.lock().unwrap().push(request);
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            let call = self.tool_call.clone();
+            let final_text = self.final_text.clone();
+            tokio::spawn(async move {
+                if n == 0 {
+                    tx.send(LlmEvent::Token(TokenFrame::now("checking"))).await.ok();
+                    tx.send(LlmEvent::ToolCall(call)).await.ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: FinishReason::ToolCall,
+                    })
+                    .await
+                    .ok();
+                } else {
+                    tx.send(LlmEvent::Token(TokenFrame::now(final_text))).await.ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: FinishReason::EndOfStream,
+                    })
+                    .await
+                    .ok();
+                }
+            });
+            Ok(())
+        }
+    }
+
+    /// A turn that goes through tool dispatch must commit the full
+    /// structured chain to history: user → assistant_with_tool_calls →
+    /// tool result → final assistant. The next turn's request must see
+    /// all four. This is the regression test for tool-call structure
+    /// being dropped from cross-turn history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tool_call_turn_commits_structured_history() {
+        let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
+        let llm = ToolCallingLlm {
+            requests: requests.clone(),
+            next: Arc::new(AtomicUsize::new(0)),
+            tool_call: ToolCall {
+                call_id: "call_paris".into(),
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            },
+            final_text: "It's 20C in Paris.".into(),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec!["weather".into(), "thanks".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
+        let (bus, _bus_rx) = tokio::sync::broadcast::channel::<ToolResultSubmission>(8);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false)
+            .with_tool_dispatch(bus.clone(), Duration::from_secs(2));
+        let history_handle = pipeline.history.clone();
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        // Spawn a tool handler: when an LlmToolCall arrives on the event
+        // stream, submit a canned result via the bus. This drives the
+        // pipeline's tool-dispatch loop forward.
+        let bus_for_handler = bus.clone();
+        let handler = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let PipelineEvent::LlmToolCall { call, turn_id, .. } = ev {
+                    let _ = bus_for_handler.send(ToolResultSubmission {
+                        turn_id,
+                        call_id: call.call_id,
+                        result: "20C sunny".into(),
+                    });
+                }
+            }
+        });
+
+        // Drive turn 1 (the tool-dispatch turn).
+        {
+            let mut g = vad_handle.lock().await;
+            g.is_speech = true;
+        }
+        audio_tx.send(frame(512)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut g = vad_handle.lock().await;
+            g.is_speech = false;
+        }
+        audio_tx.send(frame(512)).await.unwrap();
+
+        // Wait for history to grow to 4 (user + assistant_with_calls +
+        // tool result + final assistant). Polling rather than relying on
+        // a specific event because TurnMetrics fires after the commit
+        // but ordering across mpsc + spawned task isn't deterministic.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if history_handle.lock().unwrap().len() >= 4 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let h = history_handle.lock().unwrap().clone();
+                panic!(
+                    "history did not reach 4 messages within timeout. Got {}: {:?}",
+                    h.len(),
+                    h.iter()
+                        .map(|m| (m.role, m.content.clone(), m.tool_calls.len()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let history = history_handle.lock().unwrap().clone();
+        assert_eq!(history.len(), 4, "expected 4 messages, got {history:?}");
+
+        // Position 0: user input.
+        assert_eq!(history[0].role, crate::inference::llm::Role::User);
+        assert_eq!(history[0].content, "weather");
+
+        // Position 1: assistant with the tool call structurally captured.
+        assert_eq!(history[1].role, crate::inference::llm::Role::Assistant);
+        assert_eq!(history[1].content, "checking");
+        assert_eq!(
+            history[1].tool_calls.len(),
+            1,
+            "tool_calls must be preserved on the assistant message"
+        );
+        assert_eq!(history[1].tool_calls[0].call_id, "call_paris");
+        assert_eq!(history[1].tool_calls[0].name, "get_weather");
+
+        // Position 2: tool result with matching call_id.
+        assert_eq!(history[2].role, crate::inference::llm::Role::Tool);
+        assert_eq!(history[2].content, "20C sunny");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_paris"));
+
+        // Position 3: final assistant reply (no tool calls).
+        assert_eq!(history[3].role, crate::inference::llm::Role::Assistant);
+        assert_eq!(history[3].content, "It's 20C in Paris.");
+        assert!(history[3].tool_calls.is_empty());
+
+        // The continuation request (request #2) must include the
+        // structured chain so the model knows what tool result it just
+        // received. Without this the second LLM call would see only
+        // "user said weather, assistant said checking" and would have
+        // no idea how to respond — that's the bug we're fixing here.
+        let captured = requests.lock().unwrap().clone();
+        assert!(captured.len() >= 2, "expected at least 2 LLM calls");
+        let cont = &captured[1];
+        assert_eq!(
+            cont.messages.len(),
+            3,
+            "continuation must include user + assistant_with_calls + tool_result"
+        );
+        assert_eq!(cont.messages[0].content, "weather");
+        assert_eq!(cont.messages[1].content, "checking");
+        assert_eq!(cont.messages[1].tool_calls.len(), 1);
+        assert_eq!(cont.messages[2].role, crate::inference::llm::Role::Tool);
+        assert_eq!(cont.messages[2].content, "20C sunny");
+
+        drop(audio_tx);
+        handler.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    /// Default `Pipeline::new` reports zero history before any turn
+    /// runs, then increments by 2 after a clean turn (user + assistant).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_history_len_grows_on_clean_turn() {
+        let llm = CapturingLlm {
+            requests: Arc::new(StdMutex::new(Vec::new())),
+            replies: Arc::new(StdMutex::new(vec!["ok".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec!["hi".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false);
+        // Capture the history Arc BEFORE moving the pipeline into the
+        // background task — Pipeline doesn't expose history after
+        // run_loop consumes it.
+        let history_handle = pipeline.history.clone();
+        assert_eq!(history_handle.lock().unwrap().len(), 0);
+
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+
+        // Give the spawned LLM task a moment to commit assistant text.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let len = history_handle.lock().unwrap().len();
+        assert_eq!(
+            len, 2,
+            "one clean turn should record one user + one assistant message (got {len})"
         );
 
         drop(audio_tx);

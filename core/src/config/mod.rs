@@ -58,6 +58,13 @@ pub struct EngineConfig {
     pub playback: PlaybackConfig,
     pub tool_timeout: Duration,
     pub model_resolver: ModelResolver,
+    /// System prompt prepended to every LLM request the pipeline runs.
+    /// `None` = no system prompt. Forwarded to `EngineBuilder` and from
+    /// there to `Pipeline::with_system_prompt`.
+    pub system_prompt: Option<String>,
+    /// Cap on the rolling conversation history kept by the pipeline.
+    /// `None` = unbounded. Forwarded to `EngineBuilder::with_history_limit`.
+    pub history_limit: Option<usize>,
 }
 
 impl EngineConfig {
@@ -73,6 +80,8 @@ impl EngineConfig {
             playback: PlaybackConfig::default(),
             tool_timeout: Duration::from_secs(30),
             model_resolver: ModelResolver::new(),
+            system_prompt: None,
+            history_limit: None,
         }
     }
 
@@ -108,6 +117,14 @@ impl EngineConfig {
         self.model_resolver = r;
         self
     }
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+    pub fn with_history_limit(mut self, n: usize) -> Self {
+        self.history_limit = Some(n);
+        self
+    }
 
     /// Build a Direct-mode `EngineBuilder`. The LLM drives the
     /// response; pipeline-level speculation and engine-side tool
@@ -119,7 +136,15 @@ impl EngineConfig {
         let stt = self.stt.build(&self.model_resolver)?;
         let llm = self.llm.build(&self.model_resolver)?;
         let tts = self.tts.build(&self.model_resolver)?;
-        Ok(EngineBuilder::new(vad, stt, llm, tts).with_tool_timeout(self.tool_timeout))
+        let mut builder =
+            EngineBuilder::new(vad, stt, llm, tts).with_tool_timeout(self.tool_timeout);
+        if let Some(prompt) = self.system_prompt {
+            builder = builder.with_system_prompt(prompt);
+        }
+        if let Some(limit) = self.history_limit {
+            builder = builder.with_history_limit(limit);
+        }
+        Ok(builder)
     }
 
     /// Build an Agent-mode `BrainEngineBuilder`. The supplied Brain

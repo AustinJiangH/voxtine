@@ -37,6 +37,14 @@ pub struct Message {
     /// `tool_call_id` field that OpenAI-shaped APIs expect; backends
     /// with their own tool conventions can ignore it.
     pub tool_call_id: Option<String>,
+    /// For assistant messages, the tool calls the assistant requested
+    /// in this turn. Empty for non-assistant messages and for assistant
+    /// messages that didn't invoke any tool. Backends that natively
+    /// understand tool calls render this structurally; backends without
+    /// native support fall back to embedding `<tool_call>{json}</tool_call>`
+    /// markers in `content` at flatten-time so the chat template still
+    /// sees the calls (most modern templates accept this shape).
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl Message {
@@ -45,6 +53,7 @@ impl Message {
             role: Role::System,
             content: content.into(),
             tool_call_id: None,
+            tool_calls: Vec::new(),
         }
     }
     pub fn user(content: impl Into<String>) -> Self {
@@ -52,6 +61,7 @@ impl Message {
             role: Role::User,
             content: content.into(),
             tool_call_id: None,
+            tool_calls: Vec::new(),
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -59,6 +69,21 @@ impl Message {
             role: Role::Assistant,
             content: content.into(),
             tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+    /// Assistant message that invoked one or more tool calls. `content`
+    /// is the assistant's free-text reply (often empty when the model
+    /// responds entirely through tool calls); `calls` is the list of
+    /// invocations the model emitted. Used both within-turn (to build
+    /// continuation requests) and cross-turn (the structured history
+    /// of what the assistant did in prior turns).
+    pub fn assistant_with_tool_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: calls,
         }
     }
     /// Tool result message. `call_id` matches the `LlmEvent::ToolCall.call_id`
@@ -68,6 +93,7 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             tool_call_id: Some(call_id.into()),
+            tool_calls: Vec::new(),
         }
     }
 }

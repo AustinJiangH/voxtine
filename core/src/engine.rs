@@ -120,6 +120,12 @@ where
     /// `None` leaves the source untouched (caller guarantees the rates
     /// match — e.g. a test harness injecting 16 kHz directly).
     target_capture_rate: Option<u32>,
+    /// System prompt prepended to every LLM request the pipeline runs.
+    /// Forwarded to `Pipeline::with_system_prompt`.
+    system_prompt: Option<String>,
+    /// Cap on how many history messages the pipeline keeps for the LLM.
+    /// Forwarded to `Pipeline::with_history_limit`.
+    history_limit: Option<usize>,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -140,7 +146,26 @@ where
             keep_alive: Vec::new(),
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             target_capture_rate: Some(16_000),
+            system_prompt: None,
+            history_limit: None,
         }
+    }
+
+    /// Set a system prompt the pipeline will prepend to every LLM
+    /// request. Without this, Direct mode runs with no system prompt
+    /// and no cross-turn history persona — set it for any
+    /// conversational use case.
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Cap on rolling history length (user + assistant messages). Oldest
+    /// dropped first. `None` (default) is unbounded — caller must keep
+    /// the conversation inside the LLM's context window.
+    pub fn with_history_limit(mut self, n: usize) -> Self {
+        self.history_limit = Some(n);
+        self
     }
 
     /// Set the sample rate at which the pipeline should receive audio.
@@ -269,8 +294,14 @@ where
         let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
         let (tool_result_bus, _) =
             broadcast::channel::<ToolResultSubmission>(TOOL_RESULT_BROADCAST_CAPACITY);
-        let pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
+        let mut pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
             .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout);
+        if let Some(prompt) = self.system_prompt {
+            pipeline = pipeline.with_system_prompt(prompt);
+        }
+        if let Some(limit) = self.history_limit {
+            pipeline = pipeline.with_history_limit(limit);
+        }
         let barge = pipeline.barge_in();
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
