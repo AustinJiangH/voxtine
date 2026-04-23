@@ -311,94 +311,120 @@ where
                 let sink_for_emit = Arc::clone(&synth_sink);
                 let broadcast_for_emit = synth_broadcast.clone();
                 let turn_id = req.turn_id;
-                let mut chunks_emitted = 0usize;
-                // Most TTS backends (Piper especially) synthesize at
-                // their own native rate (22050 Hz for many voices,
-                // 24000 for some). The playback sink is typically
-                // 48000 Hz (cpal default). Without resampling,
-                // `push_frame` rejects the mismatch and the audio
-                // vanishes. We build a stateful resampler lazily on
-                // the first frame — stateful so filter delay carries
-                // across frames inside a single utterance (no clicks
-                // at chunk boundaries).
-                let sink_rate = sink_for_emit.sample_rate();
-                let mut resampler: Option<(u32, Resampler)> = None;
-                let synth_result = tts.synthesize_stream(&req.text, &mut |frame| {
-                    if barge_for_emit.generation() != turn_id {
-                        return false;
-                    }
 
-                    let out_frame = if frame.sample_rate == sink_rate {
-                        frame
-                    } else {
-                        let src_rate = frame.sample_rate;
-                        // Build / rebuild the resampler if this is the
-                        // first frame or the source rate changed
-                        // (shouldn't happen in practice but cheap to
-                        // handle).
-                        let need_rebuild = resampler
-                            .as_ref()
-                            .map_or(true, |(r, _)| *r != src_rate);
-                        if need_rebuild {
-                            match Resampler::new(src_rate, sink_rate) {
-                                Ok(r) => resampler = Some((src_rate, r)),
-                                Err(e) => {
-                                    log::warn!(
-                                        "tts resampler init failed ({src_rate}→{sink_rate}): {e}"
-                                    );
-                                    return false;
+                // Hand the synthesis off to the blocking-thread pool.
+                // ORT/Kokoro is CPU-bound synchronous work that can run
+                // for 5-14 s on a long sentence; running it inline on
+                // an async worker pinned that worker, and on machines
+                // with few async workers it competed with the audio
+                // loop — observed as multi-second heartbeat gaps and
+                // dead barge-in mid-response. spawn_blocking moves it
+                // onto tokio's blocking pool (default 512 threads,
+                // grows on demand), which is exactly what voixful does
+                // with its dedicated `tts-worker` OS thread.
+                //
+                // We move `tts` in and recover it from the join so the
+                // next iteration can reuse the same engine (no model
+                // reload). Most TTS backends (Piper especially)
+                // synthesize at their own native rate (22050 Hz for
+                // many voices, 24000 for some). The playback sink is
+                // typically 48000 Hz (cpal default). The stateful
+                // resampler is built lazily on the first frame so
+                // filter delay carries across frames inside a single
+                // utterance (no clicks at chunk boundaries).
+                let sink_rate = sink_for_emit.sample_rate();
+                let req_text = req.text;
+                let join = tokio::task::spawn_blocking(move || {
+                    let mut chunks_emitted = 0usize;
+                    let mut resampler: Option<(u32, Resampler)> = None;
+                    let synth_result = tts.synthesize_stream(&req_text, &mut |frame| {
+                        if barge_for_emit.generation() != turn_id {
+                            return false;
+                        }
+
+                        let out_frame = if frame.sample_rate == sink_rate {
+                            frame
+                        } else {
+                            let src_rate = frame.sample_rate;
+                            let need_rebuild = resampler
+                                .as_ref()
+                                .map_or(true, |(r, _)| *r != src_rate);
+                            if need_rebuild {
+                                match Resampler::new(src_rate, sink_rate) {
+                                    Ok(r) => resampler = Some((src_rate, r)),
+                                    Err(e) => {
+                                        log::warn!(
+                                            "tts resampler init failed ({src_rate}→{sink_rate}): {e}"
+                                        );
+                                        return false;
+                                    }
                                 }
                             }
-                        }
-                        let (_, rs) = resampler.as_mut().unwrap();
-                        let samples = rs.process(&frame.samples);
-                        if samples.is_empty() {
-                            // Resampler may buffer the first few input
-                            // samples while its filter fills. Return
-                            // true to keep the stream going; no frame
-                            // to push yet.
-                            return true;
-                        }
-                        AudioFrame::new_mono(samples, sink_rate)
-                    };
+                            let (_, rs) = resampler.as_mut().unwrap();
+                            let samples = rs.process(&frame.samples);
+                            if samples.is_empty() {
+                                return true;
+                            }
+                            AudioFrame::new_mono(samples, sink_rate)
+                        };
 
-                    let pushed_samples = out_frame.samples.len();
-                    let pushed_duration_ms = out_frame.duration().as_millis() as u32;
-                    if let Err(e) = sink_for_emit.push_frame(&out_frame) {
-                        log::warn!("tts frame rejected by sink: {e}");
-                        return false;
-                    }
-                    chunks_emitted += 1;
-                    let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
-                        turn_id,
-                        samples: pushed_samples,
-                        duration_ms: pushed_duration_ms,
-                        at: Instant::now(),
-                    });
-                    true
-                });
-                // Flush any remaining samples stuck in the resampler's
-                // filter delay (typically ~33 samples at the tail of
-                // the utterance — otherwise they're lost at EOS).
-                if let Some((_, mut rs)) = resampler {
-                    let tail = rs.flush();
-                    if !tail.is_empty() && barge_for_emit.generation() == turn_id {
-                        let tail_frame = AudioFrame::new_mono(tail, sink_rate);
-                        let _ = sink_for_emit.push_frame(&tail_frame);
-                    }
-                }
-                match synth_result {
-                    Ok(()) if chunks_emitted > 0 => {
-                        let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
+                        let pushed_samples = out_frame.samples.len();
+                        let pushed_duration_ms = out_frame.duration().as_millis() as u32;
+                        if let Err(e) = sink_for_emit.push_frame(&out_frame) {
+                            log::warn!("tts frame rejected by sink: {e}");
+                            return false;
+                        }
+                        chunks_emitted += 1;
+                        let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
                             turn_id,
+                            samples: pushed_samples,
+                            duration_ms: pushed_duration_ms,
                             at: Instant::now(),
                         });
+                        true
+                    });
+
+                    // Flush any remaining samples stuck in the
+                    // resampler's filter delay (typically ~33 samples
+                    // at the tail — otherwise they're lost at EOS).
+                    if let Some((_, mut rs)) = resampler {
+                        let tail = rs.flush();
+                        if !tail.is_empty() && barge_for_emit.generation() == turn_id {
+                            let tail_frame = AudioFrame::new_mono(tail, sink_rate);
+                            let _ = sink_for_emit.push_frame(&tail_frame);
+                        }
                     }
-                    Ok(()) => {
-                        // No chunks emitted — barge-in landed before
-                        // the first chunk. Nothing to "complete".
+
+                    (tts, synth_result, chunks_emitted)
+                })
+                .await;
+
+                match join {
+                    Ok((returned_tts, synth_result, chunks_emitted)) => {
+                        tts = returned_tts;
+                        match synth_result {
+                            Ok(()) if chunks_emitted > 0 => {
+                                let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
+                                    turn_id,
+                                    at: Instant::now(),
+                                });
+                            }
+                            Ok(()) => {
+                                // No chunks emitted — barge-in landed
+                                // before the first chunk. Nothing to
+                                // "complete".
+                            }
+                            Err(e) => log::warn!("tts synth failed: {e}"),
+                        }
                     }
-                    Err(e) => log::warn!("tts synth failed: {e}"),
+                    Err(join_err) => {
+                        // spawn_blocking panicked or was cancelled. The
+                        // moved `tts` is gone — the worker can't
+                        // recover, so exit the loop. The next sentence
+                        // would just hit the same panic anyway.
+                        log::error!("tts spawn_blocking failed: {join_err}");
+                        break;
+                    }
                 }
             }
         });
