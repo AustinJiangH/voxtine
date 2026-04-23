@@ -631,7 +631,7 @@ impl WhisperOnnxEngine {
 
         let mel_filters = Arc::new(build_mel_filterbank(model_config.n_mels));
 
-        Ok(Self {
+        let mut engine = Self {
             audio_buffer: Vec::with_capacity(config.sample_rate as usize * 30),
             start_idx: 0,
             config,
@@ -643,7 +643,44 @@ impl WhisperOnnxEngine {
             window: Arc::new(hann_window()),
             tokens,
             _kv_merged: kv_merged,
-        })
+        };
+
+        // Pre-warm the encoder+decoder sessions so ORT's ~600 MB
+        // BFCArena allocations happen at construction instead of on
+        // the first transcribe call. We can't use `transcribe()`
+        // directly because the RMS gate would short-circuit on silence
+        // — so we drive the encoder/decoder path manually with a
+        // synthetic tone that has speech-like amplitude. Discard the
+        // result; there's no side-effect on `start_idx` /
+        // `audio_buffer` because we don't touch them.
+        let warmup_started = std::time::Instant::now();
+        let warmup_audio: Vec<f32> = {
+            let sr = engine.config.sample_rate;
+            let step = std::f32::consts::TAU * 440.0 / sr as f32;
+            (0..sr as usize).map(|n| 0.2 * (n as f32 * step).sin()).collect()
+        };
+        let mel = log_mel_spectrogram(
+            &warmup_audio,
+            &engine.mel_filters,
+            &engine.window,
+            engine.model_config.n_mels,
+        );
+        match engine.run_encoder(mel).and_then(|(h, s)| engine.run_decoder(h, s)) {
+            Ok(_) => {
+                tracing::info!(
+                    ms = warmup_started.elapsed().as_millis() as u64,
+                    "stt-onnx: warmup complete"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "stt-onnx: warmup failed (engine still usable, first real call will retry)"
+                );
+            }
+        }
+
+        Ok(engine)
     }
 
     /// Run the encoder. Returns `(last_hidden_state, shape)` as an

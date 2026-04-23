@@ -192,47 +192,61 @@ fn env_or_join(root: &Path, var: &str, default_rel: &str) -> PathBuf {
 // Pretty-printing handler
 // ---------------------------------------------------------------------
 
+/// Pipeline-event handler that logs through `tracing::info!` (so every
+/// line carries the subscriber's timestamp + coloured level label,
+/// exactly like the other engine logs do). Distinctive emoji prefixes
+/// make the user/assistant/latency events trivially scannable amid
+/// ORT and engine chatter:
+///
+/// * 🎙  user speech starts
+/// * 🔚  user speech ends
+/// * 💭  partial (in-flight) transcript
+/// * 📝  final user utterance
+/// * 🤖  assistant sentence
+/// * ⏱  per-turn latency metrics
 struct DemoHandler;
 
 impl AgentHandler for DemoHandler {
     fn on_speech_started(&mut self) {
-        eprintln!("\n[pipeline] speech started");
+        tracing::info!(target: "talking_demo", "🎙  speech started");
     }
 
     fn on_speech_ended(&mut self) {
-        eprintln!("[pipeline] speech ended");
+        tracing::info!(target: "talking_demo", "🔚  speech ended");
     }
 
     fn on_partial_transcript(&mut self, text: &str) {
         if !text.trim().is_empty() {
-            eprintln!("[pipeline] partial: {text}");
+            tracing::info!(target: "talking_demo", "💭  partial: {text}");
         }
     }
 
     fn on_final_transcript(&mut self, text: &str) {
-        eprintln!("[pipeline] final:   {text}");
+        tracing::info!(target: "talking_demo", "📝  user:    {text}");
     }
 
-    fn on_token(&mut self, text: &str) {
-        // Stream raw tokens to stderr as they arrive so the user can see
-        // the LLM thinking. No newline until `on_sentence` fires.
-        eprint!("{text}");
+    fn on_token(&mut self, _text: &str) {
+        // Raw token-by-token stream deliberately suppressed in the
+        // tracing handler — each token would produce its own
+        // timestamped log line, drowning the useful events. The
+        // sentence-level log below is what stays readable.
     }
 
     fn on_sentence(&mut self, text: &str) {
-        eprintln!("\n[pipeline] sentence: {text}");
+        tracing::info!(target: "talking_demo", "🤖  bot:     {text}");
     }
 
     fn on_turn_metrics(&mut self, m: &TurnMetrics) {
         let fmt_ms = |d: Option<std::time::Duration>| -> String {
             d.map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()))
         };
-        eprintln!(
-            "[metrics] turn {} | ttft {} | first sentence {} | llm total {} ms",
-            m.turn_id,
-            fmt_ms(m.llm_ttft),
-            fmt_ms(m.llm_first_sentence),
-            m.llm_total.as_millis()
+        tracing::info!(
+            target: "talking_demo",
+            turn = m.turn_id,
+            ttft = %fmt_ms(m.llm_ttft),
+            first_sentence = %fmt_ms(m.llm_first_sentence),
+            llm_total_ms = m.llm_total.as_millis() as u64,
+            "⏱  turn metrics"
         );
     }
 }

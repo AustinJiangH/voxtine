@@ -202,7 +202,7 @@ impl VadEngine {
         }
         let context_len = silero_context_samples(config.sample_rate);
         let chunk_len = silero_chunk_samples(config.sample_rate);
-        Ok(Self {
+        let mut engine = Self {
             session,
             config,
             state: VadState::Silence,
@@ -216,7 +216,35 @@ impl VadEngine {
             window_peak_amp: 0.0,
             last_heartbeat_at: std::time::Instant::now(),
             samples_since_reset: 0,
-        })
+        };
+
+        // Pre-warm the ORT session so the first-call allocations
+        // (ONNX Runtime lazily grows its arena on the first forward
+        // pass) happen at construction instead of on the first real
+        // audio frame. Silero-tiny is small but still takes ~20 ms
+        // to allocate its workspace — shifting that to startup keeps
+        // the hot path predictable. Discard the decision; we also
+        // zero the state afterwards so warmup doesn't taint the
+        // recurrent context.
+        let warmup_started = std::time::Instant::now();
+        let silence = vec![0.0f32; chunk_len];
+        match engine.score_frame(&silence) {
+            Ok(_) => {
+                engine.reset_states();
+                tracing::info!(
+                    ms = warmup_started.elapsed().as_millis() as u64,
+                    "silero: warmup complete"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "silero: warmup failed (engine still usable, first real frame will retry)"
+                );
+            }
+        }
+
+        Ok(engine)
     }
 
     /// Zero out the LSTM hidden state and the v5 context buffer.

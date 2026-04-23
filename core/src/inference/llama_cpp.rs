@@ -265,13 +265,77 @@ impl LlamaCppEngine {
             }
         }
 
-        Ok(Self {
+        let engine = Self {
             cmd_tx,
             worker: Some(worker),
             capabilities,
             last_abort: None,
             panic_msg,
-        })
+        };
+
+        // Pre-warm the worker with a throwaway generation so the
+        // first real turn doesn't pay the per-generation context /
+        // sampler / KV-cache init cost. This also confirms the
+        // worker can round-trip a Generate end-to-end before we
+        // return — if llama.cpp is going to fail, better to fail
+        // here than on the user's first utterance.
+        engine.warmup();
+
+        Ok(engine)
+    }
+
+    /// Run a tiny end-to-end generation to pay the lazy-init cost.
+    /// The output is discarded; we drain the event stream until we
+    /// see a `Finished` so we know the worker is idle again before
+    /// handing the engine back to the caller.
+    fn warmup(&self) {
+        let warmup_started = std::time::Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<LlmEvent>(16);
+        let abort = Arc::new(AtomicBool::new(false));
+        let request = GenerationRequest::from_user("Hi").with_max_tokens(1);
+        if self
+            .cmd_tx
+            .send(WorkerCmd::Generate {
+                request,
+                tx,
+                abort,
+            })
+            .is_err()
+        {
+            log::warn!(
+                "llama.cpp: warmup send failed (worker already exited, first real turn will retry)"
+            );
+            return;
+        }
+
+        // Drain warmup events on a short-lived current-thread runtime
+        // so we don't require the caller to be inside a tokio context.
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("llama.cpp: warmup runtime build failed: {e}");
+                return;
+            }
+        };
+        rt.block_on(async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, LlmEvent::Finished { .. }) {
+                    break;
+                }
+            }
+        });
+        // After warmup, clear the KV-cache so the first real turn
+        // doesn't carry "Hi / warmup-response" as conversational
+        // history. `reset_conversation` sends a Reset command to the
+        // worker; harmless no-op if the worker has already shut down.
+        let _ = self.cmd_tx.send(WorkerCmd::Reset);
+        log::info!(
+            "llama.cpp: warmup complete ({} ms)",
+            warmup_started.elapsed().as_millis()
+        );
     }
 }
 
