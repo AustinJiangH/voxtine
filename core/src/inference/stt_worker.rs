@@ -170,8 +170,13 @@ pub async fn run<S: SttProvider + Send + 'static>(
                                 failed: false,
                             },
                             Ok(Err(e)) => {
+                                // `{e:#}` prints the full anyhow error
+                                // chain (top context + root cause),
+                                // otherwise only the outermost context
+                                // shows and diagnosing the actual ORT
+                                // / model-shape error is impossible.
                                 log::warn!(
-                                    "stt_worker: transcribe(is_final={is_final}) returned error: {e}"
+                                    "stt_worker: transcribe(is_final={is_final}) returned error: {e:#}"
                                 );
                                 SttResult {
                                     request_id,
