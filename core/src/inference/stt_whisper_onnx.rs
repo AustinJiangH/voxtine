@@ -875,7 +875,23 @@ impl SttProvider for WhisperOnnxEngine {
     }
 
     fn set_start_offset(&mut self) {
-        self.start_idx = self.audio_buffer.len();
+        // Silero v5 needs 2+ consecutive 32 ms chunks above the
+        // start threshold before it transitions Silence→Speech, and
+        // the probability typically takes 1-2 chunks to rise from
+        // background to >0.80. That means the word onset is ~100–
+        // 150 ms in the past by the time `SpeechStarted` fires. If
+        // we set start_idx to the current tail, those samples (and
+        // with them the first phoneme or two) are dropped from the
+        // utterance the encoder sees — exactly the "told that one"
+        // instead of "I already told you that one" truncation we
+        // observed in the field.
+        //
+        // 200 ms of pre-roll is generous enough to capture the
+        // onset across speakers + ambient noise levels, while still
+        // small enough that any pre-speech silence at the head is
+        // shorter than Whisper's natural silence-handling tolerance.
+        const PRE_ROLL_SAMPLES: usize = 3_200; // 200 ms @ 16 kHz
+        self.start_idx = self.audio_buffer.len().saturating_sub(PRE_ROLL_SAMPLES);
     }
 
     fn clear_buffer(&mut self) {
