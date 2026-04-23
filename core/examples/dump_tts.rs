@@ -39,9 +39,9 @@ use std::path::PathBuf;
 
 use voixtin_core::inference::tts::TtsProvider;
 #[cfg(feature = "tts-kokoro")]
-use voixtin_core::inference::tts_kokoro::{KokoroConfig, KokoroTts};
+use voixtin_core::inference::tts::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "tts-piper")]
-use voixtin_core::inference::tts_piper::{PiperConfig, PiperTts};
+use voixtin_core::inference::tts::piper::{PiperConfig, PiperTts};
 
 fn write_wav_mono_f32(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     // Minimal PCM-16 WAV writer. Clips to [-1, 1] and quantises. Keeps

@@ -1,4 +1,4 @@
-use crate::audio::buffer::RingBuffer;
+use crate::audio::core::buffer::RingBuffer;
 use crate::audio::AudioLevel;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};

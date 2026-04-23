@@ -6,7 +6,7 @@
 //! `AudioFrame`s into the pipeline. `CapturingSink` collects every
 //! frame the engine synthesises plus flush counts.
 
-use crate::audio::barge_in::Flushable;
+use crate::audio::core::barge_in::Flushable;
 use crate::audio::io::{AudioSink, AudioSource};
 use crate::media::AudioFrame;
 use anyhow::{anyhow, Result};

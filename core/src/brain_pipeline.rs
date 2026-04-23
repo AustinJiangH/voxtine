@@ -13,7 +13,7 @@
 //! `LlmToken` (from the `SentenceAccumulator`) / `LlmSentence` /
 //! `LlmFinished` / `TurnMetrics`.
 
-use crate::audio::barge_in::BargeInController;
+use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::brain::Brain;
 use crate::inference::llm::FinishReason;

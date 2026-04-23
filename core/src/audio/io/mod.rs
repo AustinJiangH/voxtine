@@ -26,7 +26,7 @@
 //! `Box<dyn AudioSource>` + `Arc<dyn AudioSink>`, so any backend
 //! plugs in at the `EngineBuilder::with_source` / `with_sink` boundary.
 
-use crate::audio::barge_in::Flushable;
+use crate::audio::core::barge_in::Flushable;
 use crate::media::AudioFrame;
 use anyhow::Result;
 use tokio::sync::mpsc;

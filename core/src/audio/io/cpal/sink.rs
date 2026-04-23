@@ -17,7 +17,7 @@
 //! `sample_rate()` / `channels()` after construction to learn what the
 //! sink is actually running at.
 
-use crate::audio::barge_in::Flushable;
+use crate::audio::core::barge_in::Flushable;
 use crate::audio::io::{AudioSink, PlaybackConfig};
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn handle_implements_flushable_and_clears_via_barge_in() {
-        use crate::audio::barge_in::BargeInController;
+        use crate::audio::core::barge_in::BargeInController;
         let h = PlaybackHandle::new(16_000, 2);
         h.push(&[0.0; 128]);
         assert_eq!(h.pending_samples(), 128);

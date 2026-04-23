@@ -1,4 +1,4 @@
-use crate::audio::barge_in::BargeInController;
+use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::llm::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, ToolCall,
