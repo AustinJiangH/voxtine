@@ -17,7 +17,7 @@
 //! | Env var                 | Default                                          |
 //! |-------------------------|--------------------------------------------------|
 //! | `VOIXTIN_MODEL_DIR`     | `./models/` (models root)                        |
-//! | `VOIXTIN_WHISPER_MODEL` | `whisper-large-v3-turbo/` (a directory, not a file) |
+//! | `VOIXTIN_WHISPER_MODEL` | `whisper-base.en/` (a directory, not a file)  |
 //! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
 //! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
 //! | `VOIXTIN_KOKORO_MODEL`  | `kokoro/model_quantized.onnx`                    |
@@ -72,11 +72,15 @@
 //!
 //! Download targets (HuggingFace / GitHub direct):
 //!
+//! - `Xenova/whisper-base.en` → the `onnx/` dir as `models/whisper-base.en/`
+//!   (74M params, int8-quantised, ~76 MB). Sweet spot for CPU local:
+//!   noticeably better than tiny.en with <300 ms transcribe latency
+//!   on a 1-second clip.
 //! - `onnx-community/whisper-large-v3-turbo` → `models/whisper-large-v3-turbo/`
-//!   (`encoder_model.onnx`, `decoder_model.onnx`, `tokenizer.json`,
-//!   `preprocessor_config.json`). ~1.1 GB RAM; auto-detects 128 mels
-//!   + multilingual. The smaller `Xenova/whisper-tiny.en` works too as
-//!   `models/whisper-tiny.en/`; override via `VOIXTIN_WHISPER_MODEL`.
+//!   (809M params). Best quality; multi-second transcribe latency on
+//!   CPU FP32. Auto-detects 128 mels + multilingual. Override with
+//!   `VOIXTIN_WHISPER_MODEL=whisper-large-v3-turbo` if you have a GPU
+//!   build of ORT or are willing to trade latency for accuracy.
 //! - `snakers4/silero-vad` → `src/silero_vad/data/silero_vad.onnx`
 //! - `Qwen/Qwen2.5-0.5B-Instruct-GGUF` → `qwen2.5-0.5b-instruct-q4_k_m.gguf`
 //! - `rhasspy/piper-voices` → any `phoneme_type: "text"` voice. The only
@@ -115,7 +119,7 @@ use voixtin_core::pipeline::TurnMetrics;
 // ---------------------------------------------------------------------
 
 const DEFAULT_MODELS_DIR: &str = "models";
-const DEFAULT_WHISPER_DIR: &str = "whisper-large-v3-turbo";
+const DEFAULT_WHISPER_DIR: &str = "whisper-base.en";
 const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
 const DEFAULT_LLM_FILE: &str = "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf";
 const DEFAULT_PIPER_VOICE: &str = "piper/uk_UA-ukrainian_tts-medium/voice.onnx";
