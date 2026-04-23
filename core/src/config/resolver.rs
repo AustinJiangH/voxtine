@@ -10,9 +10,12 @@
 //!   1. Absolute path passed verbatim.
 //!   2. Directories listed in `VOIXTIN_MODEL_PATH` (`;` separated on
 //!      Windows, `:` on Unix).
-//!   3. `./models/` relative to CWD.
-//!   4. Platform cache dir: `~/.cache/voixtin/models/` on Unix,
-//!      `%LOCALAPPDATA%\voixtin\models\` on Windows.
+//!   3. `./models/` relative to CWD (legacy / dev-tree fallback).
+//!   4. Platform cache dir — see [`platform_cache_dir`]. This is the
+//!      *default* install location for downloaded models:
+//!      * Linux:   `~/.cache/voixtin/models/`
+//!      * macOS:   `~/Library/Caches/voixtin/models/`
+//!      * Windows: `%LOCALAPPDATA%\voixtin\Cache\models\`
 //!   5. Any paths the caller added via `with_path`.
 //!
 //! V1 only resolves existing files. Downloading-on-first-run (via
@@ -112,19 +115,34 @@ impl Default for ModelResolver {
     }
 }
 
-fn platform_cache_dir() -> Option<PathBuf> {
+/// The platform-conventional location for cached model files.
+///
+/// * Linux:   `~/.cache/voixtin/models/` (XDG basedir convention)
+/// * macOS:   `~/Library/Caches/voixtin/models/` (Apple convention)
+/// * Windows: `%LOCALAPPDATA%\voixtin\Cache\models\`
+///
+/// Returns `None` only if the relevant env var (`HOME` /
+/// `LOCALAPPDATA`) is unset — vanishingly rare on a normal
+/// desktop install. The path is *not* created here; callers that
+/// want an existing directory should `fs::create_dir_all` it.
+pub fn platform_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Caches/voixtin/models"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/voixtin/models"))
+    }
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("voixtin").join("models"))
+            .map(|base| PathBuf::from(base).join("voixtin").join("Cache").join("models"))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            Some(PathBuf::from(home).join(".cache/voixtin/models"))
-        } else {
-            None
-        }
+        None
     }
 }
 

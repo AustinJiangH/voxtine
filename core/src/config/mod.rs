@@ -32,7 +32,7 @@ pub mod vad;
 
 pub use denoise::{DenoiseBackend, DenoiseChoice};
 pub use llm::{default_llm_for_platform, LlmBackend, LlmChoice};
-pub use resolver::ModelResolver;
+pub use resolver::{platform_cache_dir, ModelResolver};
 pub use stt::{SttBackend, SttChoice};
 pub use tts::{default_tts_for_platform, TtsBackend, TtsChoice};
 pub use vad::{VadBackend, VadChoice};

@@ -16,7 +16,7 @@
 //!
 //! | Env var                 | Default                                          |
 //! |-------------------------|--------------------------------------------------|
-//! | `VOIXTIN_MODEL_DIR`     | `./models/` (models root)                        |
+//! | `VOIXTIN_MODEL_DIR`     | `./models/` if it exists (dev tree), else the platform cache dir: `~/.cache/voixtin/models/` (Linux), `~/Library/Caches/voixtin/models/` (macOS), `%LOCALAPPDATA%\voixtin\Cache\models\` (Windows). Created on first use. |
 //! | `VOIXTIN_WHISPER_MODEL` | `whisper-base.en/` (a directory, not a file)  |
 //! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
 //! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
@@ -109,7 +109,7 @@ use std::path::{Path, PathBuf};
 
 use voixtin_core::audio::{AudioDriverConfig, PlaybackConfig};
 use voixtin_core::config::{
-    EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
+    platform_cache_dir, EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
 };
 use voixtin_core::engine::AgentHandler;
 use voixtin_core::pipeline::TurnMetrics;
@@ -118,7 +118,12 @@ use voixtin_core::pipeline::TurnMetrics;
 // Model-path resolution
 // ---------------------------------------------------------------------
 
-const DEFAULT_MODELS_DIR: &str = "models";
+/// Legacy fallback for in-tree dev: if `./models/` exists in cwd
+/// we use it. Otherwise the demo defaults to the platform cache
+/// dir (`~/.cache/voixtin/models/` on Linux, the Apple-Caches
+/// equivalent on macOS, `%LOCALAPPDATA%\voixtin\Cache\models\`
+/// on Windows). Set `VOIXTIN_MODEL_DIR` to override either.
+const LEGACY_MODELS_DIR: &str = "models";
 const DEFAULT_WHISPER_DIR: &str = "whisper-base.en";
 const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
 const DEFAULT_LLM_FILE: &str = "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf";
@@ -139,9 +144,24 @@ struct ModelPaths {
 
 impl ModelPaths {
     fn resolve() -> Result<Self> {
-        let models_root = env::var_os("VOIXTIN_MODEL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_MODELS_DIR));
+        let models_root = match env::var_os("VOIXTIN_MODEL_DIR") {
+            Some(explicit) => PathBuf::from(explicit),
+            None => default_models_root(),
+        };
+
+        // Create the cache directory on first use so a clean install
+        // doesn't fail on canonicalize() with "no such file". Best-
+        // effort: an explicit VOIXTIN_MODEL_DIR pointing at a
+        // non-existent path will still error below — that's user input,
+        // they should know about the typo.
+        if !models_root.exists() {
+            if let Err(e) = std::fs::create_dir_all(&models_root) {
+                eprintln!(
+                    "warning: could not create models dir {:?}: {e}",
+                    models_root
+                );
+            }
+        }
 
         let models_root = models_root
             .canonicalize()
@@ -206,6 +226,21 @@ fn parse_env_f32(var: &str) -> Option<f32> {
             None
         }
     }
+}
+
+/// Pick the models root when the user hasn't set `VOIXTIN_MODEL_DIR`.
+///
+/// Prefers `./models/` if it exists in the current working directory
+/// (the in-tree dev convention — saves checked-out repos from
+/// having to symlink), otherwise falls back to the platform cache
+/// dir (`platform_cache_dir`). The cache dir is created on first
+/// use by the caller; we don't materialise it here.
+fn default_models_root() -> PathBuf {
+    let dev_tree = PathBuf::from(LEGACY_MODELS_DIR);
+    if dev_tree.is_dir() {
+        return dev_tree;
+    }
+    platform_cache_dir().unwrap_or(dev_tree)
 }
 
 fn env_or_join(root: &Path, var: &str, default_rel: &str) -> PathBuf {
