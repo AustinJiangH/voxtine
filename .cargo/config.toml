@@ -20,7 +20,7 @@ CXXFLAGS = "-utf-8"
 #   cargo cl          → clippy -p voixtin-core --all-targets
 #
 # Full-stack (all real backends, cold build ~5 min, warm ~20 s):
-#   cargo t-all       → test with stt-whisper-onnx,llm-llama-cpp,tts-piper
+#   cargo t-all       → test with stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro
 #   cargo c-all       → check with ^
 #   cargo cl-all      → clippy with ^ --all-targets
 #   cargo demo        → run the end-to-end talking_demo in release mode
@@ -30,8 +30,8 @@ CXXFLAGS = "-utf-8"
 t         = "test -p voixtin-core"
 c         = "check -p voixtin-core"
 cl        = "clippy -p voixtin-core --all-targets"
-t-all     = "test -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
-c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
-cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper --all-targets"
-demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
-demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper"
+t-all     = "test -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
+c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
+cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro --all-targets"
+demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
+demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
