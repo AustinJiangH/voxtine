@@ -1,0 +1,721 @@
+//! Kokoro-on-ONNX TTS backend.
+//!
+//! Gated behind the `tts-kokoro` Cargo feature. Uses `ort` (already in
+//! the tree for Silero VAD + ONNX Whisper + Piper) + `misaki-rs`
+//! (pure-Rust grapheme-to-phoneme; we deliberately disable its optional
+//! `espeak` feature so we don't re-introduce the native-C dep the rest
+//! of the crate goes out of its way to avoid).
+//!
+//! # Why Kokoro
+//!
+//! The existing [`super::tts_piper`] backend only supports Piper voices
+//! whose `phoneme_type == "text"` — a single obscure Ukrainian voice at
+//! the time of writing. Feeding that voice English produces
+//! unrecognisable audio (every ASCII letter is outside its Cyrillic
+//! `phoneme_id_map` and silently dropped, per upstream Piper
+//! convention). `Kokoro-82M` is a VITS-family ONNX voice with native
+//! English support that tokenises via **phoneme IDs** (178-entry vocab
+//! drawn from a roughly-IPA alphabet), so we need a G2P front-end but
+//! not an external phonemiser.
+//!
+//! # Model format
+//!
+//! Three artefacts per voice pack:
+//!
+//! * `model.onnx` (any quantisation — `model_q8f16.onnx` ships at ~86 MB
+//!   and runs in comfortably under 2× realtime on a laptop CPU).
+//! * `voices/<name>.bin` — raw packed `f32`, shape `(510, 256)`. One
+//!   style vector per *input-token-count* bucket; `voice[n]` is the
+//!   256-dim style conditioning to use when the token sequence is
+//!   length `n+1` (framed with pad 0 on each end). Despite the HF repo
+//!   flagging these as "safe pickle" files, they are literally
+//!   `f32.tobytes()` output — no pickle header.
+//! * `config.json` (optional, embedded in this module) — the 178-entry
+//!   phoneme-to-ID map. We keep a static copy rather than parsing it at
+//!   load time because the vocab is part of the model contract, not a
+//!   per-voice setting, and shipping it inline lets the backend work
+//!   against the onnx + .bin alone.
+//!
+//! # ONNX I/O
+//!
+//! Inputs (exactly three — names must match the HF export):
+//!
+//! * `input_ids` — int64, shape `(1, L)`. Phoneme token IDs, framed
+//!   with pad `0` at both ends.
+//! * `style` — float32, shape `(1, 256)`. Selected from the voice
+//!   `.bin` by input-length bucket.
+//! * `speed` — float32, shape `(1,)`. `1.0` = upstream default.
+//!
+//! Output: a single f32 tensor of shape `(1, samples)` at **24 000 Hz**.
+
+#![cfg(feature = "tts-kokoro")]
+
+use crate::inference::tts::TtsProvider;
+use crate::media::AudioFrame;
+use anyhow::{Context, Result};
+use ort::session::Session;
+use ort::value::Tensor;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Kokoro-82M v1.0 output sample rate — fixed by the model.
+const KOKORO_SAMPLE_RATE: u32 = 24_000;
+
+/// Style-vector file layout. These are part of the Kokoro v1.0 contract
+/// and will change (for instance the token-bucket count) only across
+/// major model revisions.
+const STYLE_BUCKETS: usize = 510;
+const STYLE_DIM: usize = 256;
+
+/// Maximum input sequence we submit to the ONNX session, after
+/// framing. `input_ids` is declared as `(1, ≤512)` upstream; we stay a
+/// touch under that to leave head-room for the two pad tokens and for
+/// any single-character overflow between the G2P chunker and the
+/// tokeniser.
+const MAX_INPUT_TOKENS: usize = 510;
+
+/// User-facing configuration for the Kokoro backend.
+#[derive(Debug, Clone)]
+pub struct KokoroConfig {
+    /// Path to the `model*.onnx` file. Either the file itself, or a
+    /// directory containing exactly one `*.onnx` (the loader figures
+    /// out which).
+    pub model_path: PathBuf,
+    /// Directory containing `voices/*.bin` (or the voices directory
+    /// itself). If `model_path` is a directory, defaults to
+    /// `<model_dir>/voices`.
+    pub voices_dir: Option<PathBuf>,
+    /// Which voice to use. Matches a file `voices/<voice>.bin`. If
+    /// `None`, picks `af_heart` (the HF-default US female voice) when
+    /// available, otherwise the first `.bin` alphabetically.
+    pub voice: Option<String>,
+    /// Playback speed. `1.0` = native rate; `>1.0` = faster.
+    pub speed: f32,
+    /// British English (`true`) vs American English (`false`).
+    pub british_english: bool,
+}
+
+impl Default for KokoroConfig {
+    fn default() -> Self {
+        Self {
+            model_path: PathBuf::new(),
+            voices_dir: None,
+            voice: None,
+            speed: 1.0,
+            british_english: false,
+        }
+    }
+}
+
+/// Phoneme→ID map for Kokoro v1.0. Built from HuggingFace
+/// `hexgrad/Kokoro-82M/config.json`'s `vocab` entry. Held as a static
+/// so the backend can be re-instantiated cheaply. Any phoneme not in
+/// this map (e.g. misaki's IPA stress marker mid-word on an unusual
+/// grapheme) is silently dropped — matching what the upstream JS
+/// tokeniser does.
+fn phoneme_vocab() -> &'static HashMap<&'static str, i64> {
+    static VOCAB: OnceLock<HashMap<&'static str, i64>> = OnceLock::new();
+    VOCAB.get_or_init(|| {
+        // Extracted from onnx-community/Kokoro-82M-v1.0-ONNX config.json.
+        // Keep this in the order that file uses; values are the
+        // token ids the model's embedding table expects.
+        let pairs: &[(&str, i64)] = &[
+            (";", 1),
+            (":", 2),
+            (",", 3),
+            (".", 4),
+            ("!", 5),
+            ("?", 6),
+            ("—", 9),
+            ("…", 10),
+            ("\"", 11),
+            ("(", 12),
+            (")", 13),
+            ("\u{201C}", 14),
+            ("\u{201D}", 15),
+            (" ", 16),
+            ("\u{0303}", 17),
+            ("ʣ", 18),
+            ("ʥ", 19),
+            ("ʦ", 20),
+            ("ʨ", 21),
+            ("ᵝ", 22),
+            ("ꭧ", 23),
+            ("A", 24),
+            ("I", 25),
+            ("O", 31),
+            ("Q", 33),
+            ("S", 35),
+            ("T", 36),
+            ("W", 39),
+            ("Y", 41),
+            ("ᵊ", 42),
+            ("a", 43),
+            ("b", 44),
+            ("c", 45),
+            ("d", 46),
+            ("e", 47),
+            ("f", 48),
+            ("h", 50),
+            ("i", 51),
+            ("j", 52),
+            ("k", 53),
+            ("l", 54),
+            ("m", 55),
+            ("n", 56),
+            ("o", 57),
+            ("p", 58),
+            ("q", 59),
+            ("r", 60),
+            ("s", 61),
+            ("t", 62),
+            ("u", 63),
+            ("v", 64),
+            ("w", 65),
+            ("x", 66),
+            ("y", 67),
+            ("z", 68),
+            ("ɑ", 69),
+            ("ɐ", 70),
+            ("ɒ", 71),
+            ("æ", 72),
+            ("β", 75),
+            ("ɔ", 76),
+            ("ɕ", 77),
+            ("ç", 78),
+            ("ɖ", 80),
+            ("ð", 81),
+            ("ʤ", 82),
+            ("ə", 83),
+            ("ɚ", 85),
+            ("ɛ", 86),
+            ("ɜ", 87),
+            ("ɟ", 90),
+            ("ɡ", 92),
+            ("ɥ", 99),
+            ("ɨ", 101),
+            ("ɪ", 102),
+            ("ʝ", 103),
+            ("ɯ", 110),
+            ("ɰ", 111),
+            ("ŋ", 112),
+            ("ɳ", 113),
+            ("ɲ", 114),
+            ("ɴ", 115),
+            ("ø", 116),
+            ("ɸ", 118),
+            ("θ", 119),
+            ("œ", 120),
+            ("ɹ", 123),
+            ("ɾ", 125),
+            ("ɻ", 126),
+            ("ʁ", 128),
+            ("ɽ", 129),
+            ("ʂ", 130),
+            ("ʃ", 131),
+            ("ʈ", 132),
+            ("ʧ", 133),
+            ("ʊ", 135),
+            ("ʋ", 136),
+            ("ʌ", 138),
+            ("ɣ", 139),
+            ("ɤ", 140),
+            ("χ", 142),
+            ("ʎ", 143),
+            ("ʒ", 147),
+            ("ʔ", 148),
+            ("ˈ", 156),
+            ("ˌ", 157),
+            ("ː", 158),
+            ("ʰ", 162),
+            ("ʲ", 164),
+            ("↓", 169),
+            ("→", 171),
+            ("↗", 172),
+            ("↘", 173),
+            ("ᵻ", 177),
+        ];
+        pairs.iter().copied().collect()
+    })
+}
+
+/// Voice style-tensor. Owns the `(510, 256)` f32 buffer.
+struct VoiceStyle {
+    data: Vec<f32>,
+}
+
+impl VoiceStyle {
+    fn load(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("read voice file {path:?}"))?;
+        let expected_bytes = STYLE_BUCKETS * STYLE_DIM * std::mem::size_of::<f32>();
+        if bytes.len() != expected_bytes {
+            anyhow::bail!(
+                "KokoroTts: voice file {:?} has {} bytes, expected {} ({}x{} f32)",
+                path,
+                bytes.len(),
+                expected_bytes,
+                STYLE_BUCKETS,
+                STYLE_DIM
+            );
+        }
+        // Raw packed f32 little-endian. Kokoro voices are written from
+        // numpy's `.tobytes()` so the layout is row-major
+        // (bucket, dim) — no header to skip.
+        let mut data = Vec::with_capacity(STYLE_BUCKETS * STYLE_DIM);
+        for chunk in bytes.chunks_exact(4) {
+            let arr: [u8; 4] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            data.push(f32::from_le_bytes(arr));
+        }
+        Ok(Self { data })
+    }
+
+    /// Style vector for a framed token sequence of length `len`. The
+    /// upstream convention selects `voice[min(len - 1, STYLE_BUCKETS - 1)]`,
+    /// so a length-1 input (just the leading pad) picks bucket 0.
+    fn vector_for_len(&self, len: usize) -> &[f32] {
+        let bucket = len.saturating_sub(1).min(STYLE_BUCKETS - 1);
+        let start = bucket * STYLE_DIM;
+        &self.data[start..start + STYLE_DIM]
+    }
+}
+
+pub struct KokoroTts {
+    session: Session,
+    style: VoiceStyle,
+    config: KokoroConfig,
+    g2p: misaki_rs::G2P,
+}
+
+impl KokoroTts {
+    pub fn new(config: KokoroConfig) -> Result<Self> {
+        let onnx_path = resolve_onnx_path(&config.model_path)?;
+        let voices_root = resolve_voices_dir(&onnx_path, config.voices_dir.as_deref())?;
+        let voice_path = pick_voice_path(&voices_root, config.voice.as_deref())?;
+
+        log::info!(
+            "KokoroTts: loading onnx={:?} voice={:?}",
+            onnx_path,
+            voice_path
+        );
+
+        let session = Session::builder()?
+            .commit_from_file(&onnx_path)
+            .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))?;
+
+        let input_names: Vec<_> = session.inputs().iter().map(|i| i.name().to_string()).collect();
+        for want in ["input_ids", "style", "speed"] {
+            if !input_names.iter().any(|n| n == want) {
+                anyhow::bail!(
+                    "KokoroTts: ONNX model at {:?} is missing expected input `{}` (have {:?})",
+                    onnx_path,
+                    want,
+                    input_names
+                );
+            }
+        }
+
+        let style = VoiceStyle::load(&voice_path)?;
+        let lang = if config.british_english {
+            misaki_rs::Language::EnglishGB
+        } else {
+            misaki_rs::Language::EnglishUS
+        };
+        let g2p = misaki_rs::G2P::new(lang);
+
+        Ok(Self {
+            session,
+            style,
+            config,
+            g2p,
+        })
+    }
+
+    /// Phonemise `text` via misaki-rs, then map to Kokoro token IDs.
+    /// Unknown phonemes (e.g. a misaki emit outside the 178-vocab)
+    /// are skipped rather than aborting — this matches the reference
+    /// JS tokeniser's behaviour on oddball inputs. A misaki error
+    /// here (typically the OOV fallback failing) is reported as "no
+    /// tokens" so synth falls through to an empty frame rather than
+    /// poisoning the whole pipeline.
+    fn text_to_token_ids(&self, text: &str) -> Vec<i64> {
+        let phonemes = match self.g2p.g2p(text) {
+            Ok((p, _tokens)) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, preview = preview(text).as_str(), "tts-kokoro: misaki g2p failed");
+                return Vec::new();
+            }
+        };
+        let vocab = phoneme_vocab();
+        let mut ids: Vec<i64> = Vec::with_capacity(phonemes.len());
+        // Framing: leading + trailing 0. The `input_ids` ends up as
+        // [0, ids..., 0] which matches the Python reference.
+        ids.push(0);
+        // Walk grapheme-by-grapheme (multi-byte characters like `ˈ`,
+        // `ʧ`, `ə` are single entries in the vocab).
+        for ch in phonemes.chars() {
+            let mut buf = [0u8; 4];
+            let key = ch.encode_utf8(&mut buf);
+            if let Some(&id) = vocab.get(key as &str) {
+                ids.push(id);
+                if ids.len() >= MAX_INPUT_TOKENS {
+                    // Stop rather than truncate-and-lose-the-trailer;
+                    // we still attach the end-pad below.
+                    break;
+                }
+            }
+        }
+        ids.push(0);
+        ids
+    }
+
+    fn run_once(&mut self, text: &str) -> Result<AudioFrame> {
+        let started_at = std::time::Instant::now();
+        let ids = self.text_to_token_ids(text);
+        // Length 2 means just the framing pads — nothing to say.
+        if ids.len() <= 2 {
+            tracing::debug!(
+                preview = preview(text).as_str(),
+                "tts-kokoro: no phonemes resolved, returning empty frame"
+            );
+            return Ok(AudioFrame::new_mono(Vec::new(), KOKORO_SAMPLE_RATE));
+        }
+
+        let token_n = ids.len();
+        let l = ids.len() as i64;
+        let input_ids = Tensor::from_array(([1_i64, l], ids.clone()))
+            .context("build Kokoro input_ids tensor")?;
+
+        let style_vec = self.style.vector_for_len(token_n).to_vec();
+        // Kokoro quantised exports declare `style` as rank 2 (1, 256);
+        // the docs on HF claim `(1, 1, 256)` but the checked-in ONNX
+        // disagrees. Match the checked-in contract.
+        let style_tensor = Tensor::from_array(([1_i64, STYLE_DIM as i64], style_vec))
+            .context("build Kokoro style tensor")?;
+
+        let speed = Tensor::from_array(([1_i64], vec![self.config.speed]))
+            .context("build Kokoro speed tensor")?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![
+                "input_ids" => input_ids,
+                "style" => style_tensor,
+                "speed" => speed,
+            ])
+            .context("Kokoro session run")?;
+
+        // Upstream names the sole output `waveform`; older ONNX exports
+        // sometimes drop that and leave it as index 0. Match either.
+        let out_value = outputs
+            .iter()
+            .next()
+            .map(|(_, v)| v)
+            .context("Kokoro session produced no outputs")?;
+        let (shape, data) = out_value
+            .try_extract_tensor::<f32>()
+            .context("extract Kokoro output tensor")?;
+        let shape_vec: Vec<i64> = shape.as_ref().to_vec();
+        if shape_vec.is_empty()
+            || shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1)
+        {
+            anyhow::bail!(
+                "unexpected Kokoro output shape {:?} (want leading dims all 1)",
+                shape_vec
+            );
+        }
+        let samples = data.to_vec();
+        let sample_n = samples.len();
+        let audio_ms = (sample_n as f64 * 1000.0 / KOKORO_SAMPLE_RATE as f64) as u64;
+        tracing::debug!(
+            preview = preview(text).as_str(),
+            tokens = token_n,
+            samples = sample_n,
+            audio_ms = audio_ms,
+            ms = started_at.elapsed().as_millis() as u64,
+            "tts-kokoro: synthesized"
+        );
+        Ok(AudioFrame::new_mono(samples, KOKORO_SAMPLE_RATE))
+    }
+}
+
+impl TtsProvider for KokoroTts {
+    fn sample_rate(&self) -> u32 {
+        KOKORO_SAMPLE_RATE
+    }
+
+    fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
+        self.run_once(text)
+    }
+
+    fn synthesize_stream(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AudioFrame) -> bool,
+    ) -> Result<()> {
+        // Mirror PiperTts: split on sentence terminators so multi-
+        // sentence replies emit their first audio chunk sooner.
+        let chunks = split_sentences(text);
+        for chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            let frame = self.run_once(chunk)?;
+            if frame.samples.is_empty() {
+                continue;
+            }
+            if !emit(frame) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn preview(text: &str) -> String {
+    let mut s: String = text.chars().take(40).collect();
+    if text.chars().count() > 40 {
+        s.push('…');
+    }
+    s
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？') {
+            let end = idx + ch.len_utf8();
+            let piece = text[start..end].trim();
+            if !piece.is_empty() {
+                out.push(piece);
+            }
+            start = end;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    if out.is_empty() {
+        out.push(trimmed);
+    }
+    out
+}
+
+fn resolve_onnx_path(path: &Path) -> Result<PathBuf> {
+    if !path.exists() {
+        anyhow::bail!("KokoroTts: model path {:?} does not exist", path);
+    }
+    if path.is_dir() {
+        let mut onnx: Option<PathBuf> = None;
+        for entry in std::fs::read_dir(path)
+            .with_context(|| format!("read_dir {path:?}"))?
+            .flatten()
+        {
+            let p = entry.path();
+            if p.extension().map(|e| e == "onnx").unwrap_or(false) {
+                if onnx.is_some() {
+                    anyhow::bail!(
+                        "KokoroTts: directory {:?} contains multiple .onnx files; point \
+                         model_path at a specific one",
+                        path
+                    );
+                }
+                onnx = Some(p);
+            }
+        }
+        return onnx.ok_or_else(|| {
+            anyhow::anyhow!("KokoroTts: no .onnx file found in directory {:?}", path)
+        });
+    }
+    if path.extension().map(|e| e == "onnx").unwrap_or(false) {
+        return Ok(path.to_path_buf());
+    }
+    anyhow::bail!(
+        "KokoroTts: {:?} is neither a .onnx file nor a directory containing one",
+        path
+    )
+}
+
+fn resolve_voices_dir(onnx_path: &Path, override_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = override_dir {
+        if !dir.is_dir() {
+            anyhow::bail!(
+                "KokoroTts: voices_dir override {:?} is not a directory",
+                dir
+            );
+        }
+        return Ok(dir.to_path_buf());
+    }
+    // Prefer `<onnx_parent>/voices`, fall back to `<onnx_parent>` so a
+    // flat directory layout (all files in one place) works too.
+    let parent = onnx_path.parent().unwrap_or_else(|| Path::new("."));
+    let nested = parent.join("voices");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    if parent.is_dir() {
+        return Ok(parent.to_path_buf());
+    }
+    anyhow::bail!(
+        "KokoroTts: could not locate a voices directory near {:?}",
+        onnx_path
+    );
+}
+
+fn pick_voice_path(dir: &Path, name: Option<&str>) -> Result<PathBuf> {
+    if let Some(n) = name {
+        let p = dir.join(format!("{n}.bin"));
+        if p.is_file() {
+            return Ok(p);
+        }
+        anyhow::bail!(
+            "KokoroTts: voice {:?} not found at {:?}",
+            n,
+            p
+        );
+    }
+    let default = dir.join("af_heart.bin");
+    if default.is_file() {
+        return Ok(default);
+    }
+    // Fall back to the alphabetically-first `.bin` in the dir.
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read_dir {dir:?}"))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "bin").unwrap_or(false))
+        .collect();
+    files.sort();
+    if let Some(p) = files.into_iter().next() {
+        return Ok(p);
+    }
+    anyhow::bail!("KokoroTts: no `.bin` voice files in {:?}", dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_sensible() {
+        let c = KokoroConfig::default();
+        assert!((c.speed - 1.0).abs() < 1e-9);
+        assert!(!c.british_english);
+        assert!(c.voice.is_none());
+        assert_eq!(c.model_path, PathBuf::new());
+    }
+
+    #[test]
+    fn phoneme_vocab_covers_misaki_english_inventory() {
+        // Misaki's 49-phoneme English inventory. If this ever drifts
+        // (e.g. a new misaki release introduces a phoneme we don't map),
+        // Kokoro will silently drop that phoneme at synth time — we'd
+        // rather fail here so the regression is obvious.
+        let misaki_en = [
+            "ˈ", "ˌ", // stress
+            "b", "d", "f", "h", "j", "k", "l", "m", "n", "p", "s", "t", "v", "w", "z",
+            "ɡ", "ŋ", "ɹ", "ʃ", "ʒ", "ð", "θ", "ʤ", "ʧ", // consonants
+            "ə", "i", "u", "ɑ", "ɔ", "ɛ", "ɜ", "ɪ", "ʊ", "ʌ", // vowels
+            "A", "I", "W", "Y", // diphthongs
+            "ᵊ", // custom
+            "æ", "O", "ᵻ", "ɾ", // American-only
+            "a", "Q", "ɒ", "ː", // British-only
+        ];
+        let vocab = phoneme_vocab();
+        for p in misaki_en {
+            assert!(
+                vocab.contains_key(p),
+                "Kokoro vocab is missing misaki phoneme {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn style_vector_bucket_selection() {
+        let data = vec![0.5f32; STYLE_BUCKETS * STYLE_DIM];
+        let style = VoiceStyle { data };
+        // len=1 (just BOS) -> bucket 0
+        let v0 = style.vector_for_len(1);
+        assert_eq!(v0.len(), STYLE_DIM);
+        // len past the end -> clamped to last bucket
+        let v_clamp = style.vector_for_len(STYLE_BUCKETS + 50);
+        assert_eq!(v_clamp.len(), STYLE_DIM);
+    }
+
+    #[test]
+    fn split_sentences_behaves_like_piper() {
+        // Mirror the Piper backend's contract so both feel the same
+        // from the orchestrator's perspective.
+        let out = split_sentences("Hi. How are you? Fine!");
+        assert_eq!(out, vec!["Hi.", "How are you?", "Fine!"]);
+        assert!(split_sentences("   ").is_empty());
+        let single = split_sentences("no terminator");
+        assert_eq!(single, vec!["no terminator"]);
+    }
+
+    #[test]
+    fn resolve_onnx_path_rejects_missing() {
+        let bogus = std::env::temp_dir().join("voixtin-kokoro-nope.onnx");
+        let _ = std::fs::remove_file(&bogus);
+        let err = resolve_onnx_path(&bogus).unwrap_err();
+        assert!(format!("{err}").contains("does not exist"));
+    }
+
+    #[test]
+    fn new_rejects_missing_model() {
+        let cfg = KokoroConfig {
+            model_path: PathBuf::from("definitely/does/not/exist.onnx"),
+            ..KokoroConfig::default()
+        };
+        // `unwrap_err()` requires `Debug` on the Ok variant, but
+        // `KokoroTts` doesn't implement it — matching the old Piper
+        // test helper rather than forcing a Debug bound on a type
+        // that wraps a non-Debug `ort::Session`.
+        let err = match KokoroTts::new(cfg) {
+            Ok(_) => panic!("expected an error for a missing model path"),
+            Err(e) => e,
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("does not exist"), "got: {msg}");
+    }
+
+    /// Env-gated inference smoke. Mirrors the Piper backend's
+    /// equivalent. If `VOIXTIN_KOKORO_MODEL` points at the Kokoro ONNX
+    /// (file or directory), synthesise a short English sentence and
+    /// assert the resulting audio has non-trivial amplitude. This is
+    /// the regression guard for "does the voice still sound like
+    /// English when fed English text."
+    #[test]
+    fn env_gated_inference_smoke() {
+        let Some(model) = std::env::var_os("VOIXTIN_KOKORO_MODEL") else {
+            return;
+        };
+        let voices_dir = std::env::var_os("VOIXTIN_KOKORO_VOICES").map(PathBuf::from);
+        let cfg = KokoroConfig {
+            model_path: PathBuf::from(model),
+            voices_dir,
+            ..KokoroConfig::default()
+        };
+        let mut engine = KokoroTts::new(cfg).expect("KokoroTts constructs with a real voice");
+        assert_eq!(engine.sample_rate(), KOKORO_SAMPLE_RATE);
+        let frame = engine
+            .synthesize("Hello, how are you today?")
+            .expect("synthesize returns audio");
+        assert_eq!(frame.sample_rate, KOKORO_SAMPLE_RATE);
+        assert!(!frame.samples.is_empty(), "expected non-empty audio");
+        let peak = frame
+            .samples
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            peak > 0.05,
+            "expected peak > 0.05 (real speech); got {peak:.4}"
+        );
+    }
+}

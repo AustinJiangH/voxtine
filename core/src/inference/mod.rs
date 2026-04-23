@@ -9,5 +9,7 @@ pub mod stt_whisper_cpp;
 #[cfg(feature = "stt-whisper-onnx")]
 pub mod stt_whisper_onnx;
 pub mod tts;
+#[cfg(feature = "tts-kokoro")]
+pub mod tts_kokoro;
 #[cfg(feature = "tts-piper")]
 pub mod tts_piper;

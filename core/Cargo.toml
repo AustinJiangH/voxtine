@@ -44,15 +44,37 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 #   are a follow-up (we deliberately don't pull in espeak-ng native
 #   bindings — the MSVC build pain isn't worth it for a first backend).
 #   Pulls serde_json for parsing the `*.onnx.json` voice config.
+# * `tts-kokoro` — opt-in. Runs `hexgrad/Kokoro-82M` through `ort`.
+#   Kokoro is an ONNX VITS-family English voice with much better
+#   quality than any `phoneme_type: "text"` Piper voice. The model
+#   wants phoneme token IDs, so we pair it with `misaki-rs` (pure-Rust
+#   G2P; `default-features = false` disables its optional espeak-ng
+#   fallback so we don't re-introduce the native-C dep that `tts-piper`
+#   avoids). Voice style is supplied as a 510×256 f32 tensor stored as
+#   a raw `.bin` (the HF `voices/*.bin` files — these are raw packed
+#   f32, not pickles, despite the repo's metadata suggesting otherwise).
 tts-piper = ["dep:serde_json"]
+tts-kokoro = ["dep:misaki-rs"]
 
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`
 # without the right flags fails with a clear message instead of a
-# wall of cfg-gated type errors.
+# wall of cfg-gated type errors. Both TTS backends are listed so the
+# demo can pick Kokoro when present and fall back to Piper/sine
+# otherwise; the `tts-kokoro` dep is small (misaki-rs is pure Rust),
+# so bundling both doesn't inflate the demo build meaningfully.
 [[example]]
 name = "talking_demo"
-required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper"]
+required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper", "tts-kokoro"]
+
+# Diagnostic: synthesise a known sentence through whichever TTS
+# backend is compiled + pointed at by env vars, then dump the WAV +
+# report sample statistics. Covers both backends so we can compare
+# quantitative output characteristics side by side (see Phase 1
+# verification in the repo history).
+[[example]]
+name = "dump_tts"
+required-features = ["tts-kokoro"]
 
 [dependencies]
 tokio.workspace = true
@@ -94,6 +116,12 @@ encoding_rs = { version = "0.8", optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 # STFT / FFT for the Whisper mel-spectrogram front-end.
 rustfft = { version = "6", optional = true }
+# Pure-Rust grapheme-to-phoneme for the `tts-kokoro` backend. Disabled
+# default features to skip the optional espeak-ng fallback — that
+# fallback would pull in the exact native-C toolchain we dodge
+# elsewhere. OOV words will be spelled letter-by-letter instead, which
+# is an acceptable tradeoff for common English.
+misaki-rs = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true

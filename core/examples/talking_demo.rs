@@ -20,8 +20,10 @@
 //! | `VOIXTIN_WHISPER_MODEL` | `whisper-tiny.en/` (a directory, not a file)    |
 //! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
 //! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
+//! | `VOIXTIN_KOKORO_MODEL`  | `kokoro/model_quantized.onnx`                    |
+//! | `VOIXTIN_KOKORO_VOICE`  | `af_heart` (US female, HF default)               |
 //! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
-//! | `VOIXTIN_DEMO_TTS`      | `piper` if voice file exists, else `sine`       |
+//! | `VOIXTIN_DEMO_TTS`      | `kokoro` if its ONNX exists, else `piper` if its voice exists, else `sine` |
 //! | `VOIXTIN_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
 //! | `VOIXTIN_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
 //! | `VOIXTIN_DEMO_GAIN`     | Linear capture gain (default `1.0`)             |
@@ -55,14 +57,15 @@
 //!
 //! # Caveats
 //!
-//! - **Ukrainian Piper voice.** `uk_UA-ukrainian_tts-medium` is the
-//!   only `phoneme_type: "text"` voice in the Piper catalog — the
-//!   common English ones are `phoneme_type: "espeak"`, which needs
-//!   native espeak-ng that voixtin deliberately avoids on Windows.
-//!   So the TTS produces audio, but the English reply gets mapped to
-//!   Ukrainian phonemes. Set `VOIXTIN_DEMO_TTS=sine` for a clean
-//!   audio check if you want to confirm playback end-to-end without
-//!   the language mismatch.
+//! - **TTS voice choice.** Prefer Kokoro — it's the only English
+//!   option in this tree that actually produces recognisable English.
+//!   The bundled Ukrainian Piper voice
+//!   (`uk_UA-ukrainian_tts-medium`) is the only `phoneme_type: "text"`
+//!   voice in Piper's catalog, and it has zero ASCII-alpha entries in
+//!   its `phoneme_id_map`. Feeding it English yields sub-200ms bursts
+//!   of pad-token babble — audible but unintelligible. Install Kokoro
+//!   instead (or keep the Piper voice, but expect nonsense).
+//!   `VOIXTIN_DEMO_TTS=sine` still works as a clean audio-out check.
 //! - **Wear headphones.** The VAD retriggers on its own output
 //!   otherwise (no AEC yet).
 
@@ -86,6 +89,7 @@ const DEFAULT_WHISPER_DIR: &str = "whisper-tiny.en";
 const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
 const DEFAULT_LLM_FILE: &str = "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf";
 const DEFAULT_PIPER_VOICE: &str = "piper/uk_UA-ukrainian_tts-medium/voice.onnx";
+const DEFAULT_KOKORO_MODEL: &str = "kokoro/model_quantized.onnx";
 
 /// Absolute path to each model artefact the demo needs. Populated from
 /// env vars + defaults; checked on startup so we can print a single
@@ -96,6 +100,7 @@ struct ModelPaths {
     vad_file: PathBuf,
     llm_file: PathBuf,
     piper_voice: PathBuf,
+    kokoro_model: PathBuf,
 }
 
 impl ModelPaths {
@@ -112,6 +117,7 @@ impl ModelPaths {
         let vad_file = env_or_join(&models_root, "VOIXTIN_VAD_MODEL", DEFAULT_VAD_FILE);
         let llm_file = env_or_join(&models_root, "VOIXTIN_LLM_MODEL", DEFAULT_LLM_FILE);
         let piper_voice = env_or_join(&models_root, "VOIXTIN_PIPER_VOICE", DEFAULT_PIPER_VOICE);
+        let kokoro_model = env_or_join(&models_root, "VOIXTIN_KOKORO_MODEL", DEFAULT_KOKORO_MODEL);
 
         Ok(Self {
             models_root,
@@ -119,6 +125,7 @@ impl ModelPaths {
             vad_file,
             llm_file,
             piper_voice,
+            kokoro_model,
         })
     }
 
@@ -234,20 +241,43 @@ impl AgentHandler for DemoHandler {
 // Main
 // ---------------------------------------------------------------------
 
-fn choose_tts(piper_voice: &Path) -> TtsChoice {
-    // Priority: explicit env override > Piper if voice file present >
-    // sine fallback. Sine is always a safe default — hearable audio
-    // without any model file.
+fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
+    // Priority: explicit env override > Kokoro (recognisable English) >
+    // Piper (only if a text-type voice is on disk — the Ukrainian
+    // default yields babble) > sine. Sine is always a safe fallback —
+    // hearable audio without any model file.
     let env_choice = env::var("VOIXTIN_DEMO_TTS")
         .ok()
         .map(|s| s.to_ascii_lowercase());
     let want_sine = matches!(env_choice.as_deref(), Some("sine" | "sine_tone"));
     let want_piper = matches!(env_choice.as_deref(), Some("piper"));
+    let want_kokoro = matches!(env_choice.as_deref(), Some("kokoro"));
 
     if want_sine {
         return TtsChoice::Sine {
             sample_rate: 48_000,
         };
+    }
+
+    let kokoro_available = kokoro_model.is_file();
+    if kokoro_available && !want_piper {
+        // Explicit Kokoro request OR implicit preference (when
+        // available and no override). `voice` resolves from env later
+        // via the Kokoro backend itself.
+        let kokoro_voice = env::var("VOIXTIN_KOKORO_VOICE").ok();
+        return TtsChoice::Kokoro {
+            model: kokoro_model.to_string_lossy().into_owned(),
+            voices_dir: None,
+            voice: kokoro_voice,
+            speed: 1.0,
+            british_english: false,
+        };
+    }
+    if want_kokoro && !kokoro_available {
+        eprintln!(
+            "[warn] VOIXTIN_DEMO_TTS=kokoro but {:?} is missing — falling back to piper/sine",
+            kokoro_model
+        );
     }
 
     let piper_available = piper_voice.is_file();
@@ -319,7 +349,7 @@ async fn main() -> Result<()> {
         seed: 0xFFFF_FFFF,
         threads: 0,
     };
-    let tts = choose_tts(&paths.piper_voice);
+    let tts = choose_tts(&paths.kokoro_model, &paths.piper_voice);
 
     // Print the resolved configuration before building so a misread
     // env var doesn't leave the user wondering which model loaded.
@@ -329,6 +359,9 @@ async fn main() -> Result<()> {
     eprintln!("  STT:  Whisper @ {:?}", paths.whisper_dir);
     eprintln!("  LLM:  llama.cpp @ {:?}", paths.llm_file);
     match &tts {
+        TtsChoice::Kokoro { model, voice, .. } => {
+            eprintln!("  TTS:  Kokoro  @ {model:?} (voice={:?})", voice);
+        }
         TtsChoice::Piper { model, .. } => {
             eprintln!("  TTS:  Piper   @ {model:?}");
         }

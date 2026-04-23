@@ -5,6 +5,8 @@ use crate::inference::tts::{SineToneTts, TtsProvider};
 use crate::media::AudioFrame;
 use anyhow::Result;
 
+#[cfg(feature = "tts-kokoro")]
+use crate::inference::tts_kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "tts-piper")]
 use crate::inference::tts_piper::{PiperConfig, PiperTts};
 
@@ -17,8 +19,11 @@ pub enum TtsBackend {
     /// otherwise inflate the enum's stack footprint for every caller.
     #[cfg(feature = "tts-piper")]
     Piper(Box<PiperTts>),
-    // Future:
-    //   #[cfg(feature = "tts-kokoro")] Kokoro(KokoroTts),
+    /// Kokoro-on-ONNX backend. Boxed for the same stack-footprint
+    /// reason as `Piper` — Kokoro carries an `ort::Session`, a
+    /// 510×256 f32 style tensor, and a misaki G2P engine.
+    #[cfg(feature = "tts-kokoro")]
+    Kokoro(Box<KokoroTts>),
 }
 
 impl TtsProvider for TtsBackend {
@@ -27,6 +32,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Sine(t) => t.sample_rate(),
             #[cfg(feature = "tts-piper")]
             TtsBackend::Piper(t) => t.sample_rate(),
+            #[cfg(feature = "tts-kokoro")]
+            TtsBackend::Kokoro(t) => t.sample_rate(),
         }
     }
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
@@ -34,6 +41,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Sine(t) => t.synthesize(text),
             #[cfg(feature = "tts-piper")]
             TtsBackend::Piper(t) => t.synthesize(text),
+            #[cfg(feature = "tts-kokoro")]
+            TtsBackend::Kokoro(t) => t.synthesize(text),
         }
     }
     fn synthesize_stream(
@@ -45,6 +54,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Sine(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "tts-piper")]
             TtsBackend::Piper(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "tts-kokoro")]
+            TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
         }
     }
 }
@@ -68,15 +79,29 @@ pub enum TtsChoice {
         noise_scale: f32,
         noise_w: f32,
     },
-    // Future:
-    //   #[cfg(feature = "tts-kokoro")] Kokoro { model: String, voice: Option<String> },
+    /// Kokoro voice. `model` resolves to a Kokoro `.onnx` file or the
+    /// directory holding it; `voices_dir` resolves to the companion
+    /// `voices/` folder (defaults to a `voices/` sibling of the model
+    /// or the model's own directory, whichever exists). `voice` picks
+    /// one of the 54 shipped styles by stem (`"af_heart"`, `"am_adam"`,
+    /// …); `None` picks `af_heart` if present. `speed` maps to the
+    /// model's `speed` input; `british_english` flips the misaki G2P
+    /// dialect.
+    #[cfg(feature = "tts-kokoro")]
+    Kokoro {
+        model: String,
+        voices_dir: Option<String>,
+        voice: Option<String>,
+        speed: f32,
+        british_english: bool,
+    },
 }
 
 impl TtsChoice {
     pub fn build(&self, resolver: &ModelResolver) -> Result<TtsBackend> {
         // `resolver` is only consulted by feature-gated real backends;
         // silence the warning under builds that compile none of them.
-        #[cfg(not(feature = "tts-piper"))]
+        #[cfg(not(any(feature = "tts-piper", feature = "tts-kokoro")))]
         let _ = resolver;
         match self {
             TtsChoice::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
@@ -98,6 +123,29 @@ impl TtsChoice {
                 };
                 let engine = PiperTts::new(cfg)?;
                 Ok(TtsBackend::Piper(Box::new(engine)))
+            }
+            #[cfg(feature = "tts-kokoro")]
+            TtsChoice::Kokoro {
+                model,
+                voices_dir,
+                voice,
+                speed,
+                british_english,
+            } => {
+                let model_path = resolver.resolve(model)?;
+                let voices_resolved = match voices_dir {
+                    Some(d) => Some(resolver.resolve(d)?),
+                    None => None,
+                };
+                let cfg = KokoroConfig {
+                    model_path,
+                    voices_dir: voices_resolved,
+                    voice: voice.clone(),
+                    speed: *speed,
+                    british_english: *british_english,
+                };
+                let engine = KokoroTts::new(cfg)?;
+                Ok(TtsBackend::Kokoro(Box::new(engine)))
             }
         }
     }
