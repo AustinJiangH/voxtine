@@ -69,11 +69,72 @@ impl CpalAudioSource {
     /// the device's default input configuration is used. Callers read
     /// `sample_rate()` for the actual capture rate. `config.gain` IS
     /// honoured (see [`AudioDriverConfig::gain`]).
+    ///
+    /// Device selection defers to cpal's default, which is typically
+    /// the OS's chosen input. On Windows this picks up whichever
+    /// endpoint Windows considers "default" — often a driver-managed
+    /// one with built-in DSP (AEC, AGC, noise suppression). That DSP
+    /// will duck the mic during simultaneous playback, which kills
+    /// barge-in. See [`new_with_name`] to pick a specific device.
     pub fn new(config: AudioDriverConfig) -> Result<Self> {
+        Self::new_with_name(config, None)
+    }
+
+    /// Like [`new`] but pick a device whose name contains
+    /// `name_substring` (case-insensitive). Falls back to the default
+    /// device if no match is found (with a warning). Useful for
+    /// overriding Windows's default pick when its DSP is interfering
+    /// with barge-in.
+    pub fn new_with_name(
+        config: AudioDriverConfig,
+        name_substring: Option<&str>,
+    ) -> Result<Self> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .context("No input audio device available")?;
+
+        // Enumerate every input device up front so the log shows what
+        // the user could have picked. Makes diagnosing "wrong default
+        // endpoint" issues a one-run affair.
+        let available = Self::enumerate_inputs(&host);
+        log::info!("Available input devices ({}):", available.len());
+        for (idx, (name, cfg)) in available.iter().enumerate() {
+            log::info!(
+                "  [{idx}] {name} — default {} Hz, {} ch, {:?}",
+                cfg.sample_rate().0,
+                cfg.channels(),
+                cfg.sample_format()
+            );
+        }
+
+        let device = match name_substring {
+            Some(wanted) => {
+                let needle = wanted.to_lowercase();
+                let mut chosen: Option<Device> = None;
+                if let Ok(iter) = host.input_devices() {
+                    for d in iter {
+                        if let Ok(n) = d.name() {
+                            if n.to_lowercase().contains(&needle) {
+                                log::info!("Matched input device by name substring: {n}");
+                                chosen = Some(d);
+                                break;
+                            }
+                        }
+                    }
+                }
+                match chosen {
+                    Some(d) => d,
+                    None => {
+                        log::warn!(
+                            "No input device name contains {wanted:?}; falling back to default"
+                        );
+                        host.default_input_device()
+                            .context("No input audio device available")?
+                    }
+                }
+            }
+            None => host
+                .default_input_device()
+                .context("No input audio device available")?,
+        };
 
         log::info!("Using audio device: {}", device.name().unwrap_or_default());
 
@@ -106,6 +167,21 @@ impl CpalAudioSource {
         }
 
         Ok(devices)
+    }
+
+    fn enumerate_inputs(host: &cpal::Host) -> Vec<(String, SupportedStreamConfig)> {
+        let mut out: Vec<(String, SupportedStreamConfig)> = Vec::new();
+        let Ok(iter) = host.input_devices() else {
+            return out;
+        };
+        for d in iter {
+            let name = d.name().unwrap_or_else(|_| "<unnamed>".into());
+            match d.default_input_config() {
+                Ok(cfg) => out.push((name, cfg)),
+                Err(e) => log::debug!("skipping {name}: {e}"),
+            }
+        }
+        out
     }
 
     /// Channel count the underlying device is producing. Samples sent

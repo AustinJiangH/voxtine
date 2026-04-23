@@ -27,9 +27,35 @@
 //! | `VOIXTIN_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
 //! | `VOIXTIN_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
 //! | `VOIXTIN_DEMO_GAIN`     | Linear capture gain (default `1.0`)             |
+//! | `VOIXTIN_INPUT_DEVICE`  | Substring to match against available input device names (default: OS default) |
 //!
 //! Per-file env vars may hold either an absolute path (used as-is)
 //! or a relative path (joined under the resolved models root).
+//!
+//! Barge-in not firing during TTS playback:
+//!
+//! Symptom: during the bot's response, `peak_amp` in the `silero:
+//! heartbeat` lines stays near zero (0.01–0.03) even when you're
+//! speaking loudly. The VAD sees noise-floor PCM and never fires
+//! `SpeechStarted`, so `barge_in.trigger()` is never reached.
+//!
+//! Root cause on Windows is almost always driver-level DSP — the
+//! "Communications" endpoint (and many Surface / laptop mic drivers)
+//! applies AEC/AGC that ducks the mic whenever speakers are playing.
+//! The fix is to pick an input endpoint that doesn't do that.
+//!
+//! 1. Run the demo. The startup log now enumerates every input
+//!    device cpal can see. Pick one that is NOT labelled
+//!    "Communications" / "Microphone Array (AEC)" / similar —
+//!    prefer a raw endpoint or an external USB mic.
+//! 2. Re-run with `VOIXTIN_INPUT_DEVICE="<substring of name>"`.
+//!    Match is case-insensitive and substring-based.
+//! 3. During the next TTS response, speak. `peak_amp` should spike
+//!    to 0.1+ and barge-in should flush the sink mid-response.
+//!
+//! If no endpoint behaves, the only remaining fix is software AEC
+//! against our known playback signal — a larger change tracked
+//! separately.
 //!
 //! Tuning a quiet mic (e.g. Surface laptops):
 //!
@@ -405,9 +431,14 @@ async fn main() -> Result<()> {
         ..AudioDriverConfig::default()
     };
 
+    let input_device = env::var("VOIXTIN_INPUT_DEVICE").ok();
+    if let Some(name) = &input_device {
+        eprintln!("  input device hint: {name:?}");
+    }
+
     let builder = cfg.build_direct().context("building engine")?;
     let engine = builder
-        .cpal(capture, PlaybackConfig::default())
+        .cpal_with_input(capture, PlaybackConfig::default(), input_device.as_deref())
         .context("configuring audio defaults")?
         .run(DemoHandler)?;
 

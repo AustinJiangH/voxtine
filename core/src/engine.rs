@@ -209,6 +209,27 @@ where
         Ok(self)
     }
 
+    /// Same as [`cpal`] but lets the caller pick a specific input
+    /// device by a case-insensitive name substring (output still uses
+    /// default). Primary use case: working around Windows picking a
+    /// DSP-enabled "Communications" endpoint that nukes the mic
+    /// during simultaneous TTS playback. When `None`, behaves like
+    /// [`cpal`].
+    pub fn cpal_with_input(
+        mut self,
+        capture: AudioDriverConfig,
+        playback: PlaybackConfig,
+        input_device_name: Option<&str>,
+    ) -> Result<Self> {
+        let source = CpalAudioSource::new_with_name(capture, input_device_name)?;
+        let sink = CpalPlaybackSink::new(playback)?;
+        let handle = sink.handle();
+        self.source = Some(Box::new(source));
+        self.sink = Some(Arc::new(handle));
+        self.keep_alive.push(Box::new(sink));
+        Ok(self)
+    }
+
     /// Build and start the engine.
     pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
         let raw_source = self.source.ok_or_else(|| {
