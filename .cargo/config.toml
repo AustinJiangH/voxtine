@@ -9,6 +9,24 @@ CFLAGS = "-utf-8"
 CXXFLAGS = "-utf-8"
 
 # ---------------------------------------------------------------------
+# DirectML / system ORT — STUB. Uncomment to enable the
+# `gpu-directml` Cargo feature with the Microsoft NuGet (1.24.2,
+# matches what pyke `ort` 2.0.0-rc.12 wraps). Requires the NuGet
+# extracted at the path below — see `scripts/install-ort-dlls.ps1`
+# for the one-time fetch + extract snippet.
+#
+# Why commented out: forcing ORT_STRATEGY=system applies to every
+# build, not just `--features gpu-directml`. Keeping it inactive
+# means a clean clone of the repo can `cargo build` against pyke's
+# default prebuilts with zero setup. Flip these on when you're
+# ready to experiment with the GPU path on Windows. See
+# `2026-04-23 ORT Runtime Crate (Considered, Deferred).md` for
+# context on the deferred design + Mac CoreML follow-up.
+#
+# ORT_STRATEGY = "system"
+# ORT_LIB_LOCATION = "C:\\Users\\ab12a\\AppData\\Local\\voixtin\\Cache\\onnxruntime-directml\\1.24.2\\extracted\\runtimes\\win-x64\\native"
+
+# ---------------------------------------------------------------------
 # Convenience aliases. llama.cpp's native compile is ~3–5 minutes on
 # a cold MSVC cache, so most day-to-day iteration should stay on the
 # default feature set (mock LLM + ONNX Whisper STT) and only pull the
@@ -35,3 +53,9 @@ c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts
 cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro --all-targets"
 demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
 demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
+
+# DirectML variants — STUB. Uncomment after enabling the env vars
+# above + running `powershell -File scripts\install-ort-dlls.ps1`
+# once per fresh `target/` directory.
+# demo-gpu  = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,gpu-directml"
+# t-gpu     = "test --release -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,gpu-directml"
