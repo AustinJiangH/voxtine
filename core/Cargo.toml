@@ -32,7 +32,7 @@ llm-openvino = []
 #   a private copy of ggml; **cannot coexist with `llm-llama-cpp`** in
 #   the same binary without link errors. Kept available for users who
 #   only need STT and accept the tradeoff.
-stt-whisper-onnx = ["dep:tokenizers", "dep:rustfft"]
+stt-whisper-onnx = ["dep:tokenizers", "dep:rustfft", "dep:serde_json"]
 stt-whisper-cpp = ["dep:whisper-rs"]
 
 # TTS backends.
@@ -64,10 +64,10 @@ log.workspace = true
 # elsewhere keep working: tracing-subscriber bridges them via its
 # default `tracing-log` feature.
 tracing.workspace = true
-# `serde_json` is only needed by the Piper voice-config parser, so
-# it's optional and gated by `tts-piper`. (`tokenizers` transitively
-# pulls it when `stt-whisper-onnx` is enabled — which is the default
-# — but that's a private transitive, not a direct dep.)
+# `serde_json` is used by the Piper voice-config parser AND by the
+# Whisper preprocessor-config loader (reads `feature_size` / mel-bin
+# count at model load). Optional so builds without either feature
+# don't pay the dep cost.
 serde_json = { workspace = true, optional = true }
 
 cpal = "0.15"

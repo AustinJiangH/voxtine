@@ -65,8 +65,12 @@ const WHISPER_SAMPLE_RATE: u32 = 16_000;
 const N_FFT: usize = 400;
 /// STFT hop. 10 ms at 16 kHz.
 const HOP_LENGTH: usize = 160;
-/// Number of mel bands.
-const N_MELS: usize = 80;
+/// Default number of mel bands (Whisper v1 / v2 / all `.en` sizes and
+/// large-v1 / v2). **large-v3 and turbo use 128** — we detect that
+/// from the model's `preprocessor_config.json` at load time and
+/// override this on the engine. The filterbank and log-mel code take
+/// `n_mels` as a parameter; this const just sets the fallback.
+const DEFAULT_N_MELS: usize = 80;
 /// Whisper always processes exactly 30 seconds of audio.
 const CHUNK_LENGTH_S: usize = 30;
 /// Number of samples in a 30-second chunk.
@@ -115,21 +119,25 @@ fn mel_to_hz_slaney(m: f32) -> f32 {
     }
 }
 
-/// Build the `(N_MELS, N_FFT/2 + 1)` mel filterbank for
+/// Build the `(n_mels, N_FFT/2 + 1)` mel filterbank for
 /// `sr = 16000`, `n_fft = 400`, `fmin = 0`, `fmax = 8000`. Triangular
 /// bins, **Slaney** mel scale, **Slaney** area-normalisation —
-/// matching `librosa.filters.mel(...)` defaults exactly so the
+/// matching `librosa.filters.mel(n_mels=n_mels)` exactly so the
 /// features we hand to Whisper's encoder line up with what the model
 /// was trained on. Row-major (`row * (N_FFT/2+1) + col`).
-fn build_mel_filterbank() -> Vec<f32> {
+///
+/// `n_mels` is a model-dependent parameter: 80 for Whisper v1 / v2 /
+/// all `.en` sizes / large-v1 / v2; **128 for large-v3 and turbo**.
+/// Read from `preprocessor_config.json::feature_size` at load time.
+fn build_mel_filterbank(n_mels: usize) -> Vec<f32> {
     let n_bins = N_FFT / 2 + 1; // 201
     let fmin = 0.0f32;
     let fmax = (WHISPER_SAMPLE_RATE as f32) / 2.0; // 8000
     let mel_min = hz_to_mel_slaney(fmin);
     let mel_max = hz_to_mel_slaney(fmax);
 
-    // N_MELS + 2 equally-spaced points in mel space -> convert back to Hz.
-    let n_points = N_MELS + 2;
+    // n_mels + 2 equally-spaced points in mel space -> convert back to Hz.
+    let n_points = n_mels + 2;
     let mut hz_points = Vec::with_capacity(n_points);
     for i in 0..n_points {
         let m = mel_min + (mel_max - mel_min) * (i as f32) / ((n_points - 1) as f32);
@@ -142,8 +150,8 @@ fn build_mel_filterbank() -> Vec<f32> {
         bin_freqs.push((k as f32) * (WHISPER_SAMPLE_RATE as f32) / (N_FFT as f32));
     }
 
-    let mut filters = vec![0.0f32; N_MELS * n_bins];
-    for m in 0..N_MELS {
+    let mut filters = vec![0.0f32; n_mels * n_bins];
+    for m in 0..n_mels {
         let left = hz_points[m];
         let centre = hz_points[m + 1];
         let right = hz_points[m + 2];
@@ -171,7 +179,10 @@ fn hann_window() -> Vec<f32> {
 
 /// Compute the Whisper log-mel spectrogram for `audio`. Pads or
 /// truncates to exactly 30 s (`N_SAMPLES` samples) before STFT. Output
-/// shape is `(N_MELS, N_FRAMES)` in row-major f32.
+/// shape is `(n_mels, N_FRAMES)` in row-major f32. `n_mels` is a
+/// model-dependent parameter (80 for v1/v2/.en, 128 for v3/turbo);
+/// the filterbank passed in must have been built with the same
+/// `n_mels`.
 ///
 /// **Centering**: OpenAI's reference (`whisper/audio.py`) calls
 /// `torch.stft(..., center=True)` (the default), which reflect-pads
@@ -204,7 +215,12 @@ fn hann_window() -> Vec<f32> {
 /// `stft[..., :-1]` to drop the trailing frame, leaving exactly
 /// `N_FRAMES = 3000`. We simply iterate `0..N_FRAMES`, which is
 /// equivalent.
-fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec<f32> {
+fn log_mel_spectrogram(
+    audio: &[f32],
+    filterbank: &[f32],
+    window: &[f32],
+    n_mels: usize,
+) -> Vec<f32> {
     // Pad / truncate to N_SAMPLES.
     let mut padded = Vec::with_capacity(N_SAMPLES);
     if audio.len() >= N_SAMPLES {
@@ -235,7 +251,13 @@ fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec
     debug_assert_eq!(centered.len(), N_SAMPLES + N_FFT);
 
     let n_bins = N_FFT / 2 + 1;
-    let mut mel_spec = vec![0.0f32; N_MELS * N_FRAMES];
+    debug_assert_eq!(
+        filterbank.len(),
+        n_mels * n_bins,
+        "filterbank shape ({}) doesn't match n_mels={n_mels}",
+        filterbank.len()
+    );
+    let mut mel_spec = vec![0.0f32; n_mels * N_FRAMES];
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(N_FFT);
@@ -263,14 +285,14 @@ fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec
             power[k] = c.re * c.re + c.im * c.im;
         }
 
-        // filterbank @ power — (N_MELS x n_bins) * (n_bins,) -> (N_MELS,)
-        for m in 0..N_MELS {
+        // filterbank @ power — (n_mels x n_bins) * (n_bins,) -> (n_mels,)
+        for m in 0..n_mels {
             let row = &filterbank[m * n_bins..(m + 1) * n_bins];
             let mut acc = 0.0f32;
             for k in 0..n_bins {
                 acc += row[k] * power[k];
             }
-            // Row-major (N_MELS, N_FRAMES): (m, t) -> m * N_FRAMES + t.
+            // Row-major (n_mels, N_FRAMES): (m, t) -> m * N_FRAMES + t.
             mel_spec[m * N_FRAMES + t] = acc;
         }
     }
@@ -300,6 +322,69 @@ fn log_mel_spectrogram(audio: &[f32], filterbank: &[f32], window: &[f32]) -> Vec
 // Model loading helpers.
 // ---------------------------------------------------------------------
 
+/// Model-specific configuration discovered at load time. Auto-detected
+/// from the files that accompany every HuggingFace / Xenova / onnx-
+/// community Whisper export (`preprocessor_config.json` and the
+/// tokenizer itself). Callers never specify these — they're read from
+/// the model directory and plumbed through the engine.
+///
+/// This keeps one source of truth for "what this specific model
+/// requires"; the rest of the code just asks the config what to do
+/// rather than sprinkling `if size == "tiny" { 80 } else { ... }`
+/// branches around.
+#[derive(Debug, Clone)]
+struct WhisperModelConfig {
+    /// Number of mel filterbank bands.
+    ///
+    /// * 80 — Whisper v1 / v2 / all `.en` sizes / large-v1 / large-v2.
+    /// * 128 — large-v3 and turbo.
+    ///
+    /// Read from `preprocessor_config.json::feature_size`. Defaults
+    /// to [`DEFAULT_N_MELS`] if the file is missing or malformed.
+    n_mels: usize,
+
+    /// Whether the model was trained multilingual (decoder expects
+    /// `[sot, lang, transcribe, notimestamps]`) vs English-only
+    /// (decoder expects `[sot, notimestamps]`).
+    ///
+    /// Detected via `<|nospeech|>` presence in the tokenizer — the
+    /// one special token every multilingual export ships and every
+    /// `.en` export omits. (Probing `<|en|>` or `<|transcribe|>`
+    /// doesn't work because the Xenova `.en` tokenizers include those
+    /// tokens even though the model was never trained to use them in
+    /// the prompt.)
+    is_multilingual: bool,
+}
+
+impl WhisperModelConfig {
+    /// Discover config by reading the JSON sidecars + tokenizer.
+    /// Missing files are non-fatal — defaults match whisper-tiny.en.
+    fn from_model_dir(dir: &Path, tokenizer: &Tokenizer) -> Self {
+        let n_mels = read_preprocessor_feature_size(dir).unwrap_or(DEFAULT_N_MELS);
+        let is_multilingual = tokenizer.token_to_id("<|nospeech|>").is_some();
+        Self {
+            n_mels,
+            is_multilingual,
+        }
+    }
+}
+
+/// Read `preprocessor_config.json::feature_size` from a Whisper model
+/// directory. Missing file / field / parse error -> `None`, caller
+/// uses the default.
+fn read_preprocessor_feature_size(dir: &Path) -> Option<usize> {
+    let path = dir.join("preprocessor_config.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    // `feature_size` is the HF field name; `num_mel_bins` is the
+    // alternative seen in some configs. Accept both.
+    let n = v
+        .get("feature_size")
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("num_mel_bins").and_then(|x| x.as_u64()))?;
+    Some(n as usize)
+}
+
 fn resolve_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
     for name in candidates {
         let p = dir.join(name);
@@ -321,24 +406,30 @@ fn decoder_uses_kv_cache(session: &Session) -> bool {
 }
 
 /// All of the special-token IDs we need to drive the decoder.
+/// Shape of the prefix depends on `model_config.is_multilingual`:
+/// multilingual gets `[sot, lang, transcribe, notimestamps]`,
+/// English-only gets `[sot, notimestamps]`. Including `<|transcribe|>`
+/// in a `.en` prefix makes the decoder emit `<|endoftext|>` at step 0
+/// (the bug that kept talking_demo silent for multiple sessions).
 struct WhisperTokens {
     sot: u32,
     eot: u32,
-    /// `<|notimestamps|>`.
     no_timestamps: u32,
-    /// Multilingual models only: `<|<lang>|>` + `<|transcribe|>`. For
-    /// English-only models (`.en`) these are `None` and the decoder
-    /// prefix shrinks to `[sot, no_timestamps]` — matching what the
-    /// `.en` Whisper exports were trained against. Including
-    /// `<|transcribe|>` in the prefix on a `.en` model causes the
-    /// decoder to emit `<|endoftext|>` immediately and return an
-    /// empty transcript (the bug that kept the talking_demo silent).
+    /// Present only when the model is multilingual.
     language: Option<u32>,
+    /// Present only when the model is multilingual.
     transcribe: Option<u32>,
 }
 
 impl WhisperTokens {
-    fn from_tokenizer(tok: &Tokenizer, language: &str) -> Result<Self> {
+    /// Build the special-token bundle for the given tokenizer, honouring
+    /// `model_config.is_multilingual` to decide whether to include the
+    /// language + task tokens in the prefix.
+    fn from_config(
+        tok: &Tokenizer,
+        model_config: &WhisperModelConfig,
+        language: &str,
+    ) -> Result<Self> {
         let sot = tok
             .token_to_id("<|startoftranscript|>")
             .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|startoftranscript|>"))?;
@@ -349,21 +440,7 @@ impl WhisperTokens {
             .token_to_id("<|notimestamps|>")
             .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|notimestamps|>"))?;
 
-        // Detect multilingual vs `.en`. The HuggingFace / Xenova / onnx-
-        // community ONNX exports of `.en` models include `<|en|>` and
-        // `<|transcribe|>` in their tokenizer vocab even though the
-        // underlying model wasn't trained with them in the prompt — so
-        // probing `<|en|>` is NOT a reliable multilingual marker. The
-        // unique multilingual-only token is `<|nospeech|>`: it's used
-        // during multilingual training to mark non-speech segments,
-        // and every `.en` Whisper export omits it.
-        //
-        // (For maximum robustness this could read `is_multilingual`
-        // from `generation_config.json`, but that requires plumbing a
-        // separate file load through the engine constructor — the
-        // tokenizer probe is simpler and equivalent in practice.)
-        let is_multilingual = tok.token_to_id("<|nospeech|>").is_some();
-        let (language, transcribe) = if is_multilingual {
+        let (language, transcribe) = if model_config.is_multilingual {
             let lang = tok
                 .token_to_id(&format!("<|{language}|>"))
                 .ok_or_else(|| anyhow::anyhow!(
@@ -420,9 +497,16 @@ pub struct WhisperOnnxEngine {
     encoder: Session,
     decoder: Session,
     tokenizer: Tokenizer,
-    /// Cached Slaney mel filterbank (`N_MELS * (N_FFT/2+1)`). Built
-    /// once at load time; sharing across transcribes is fine because
-    /// it's pure input-independent state.
+    /// Model-specific configuration (mel bin count, multilingual
+    /// flag). Auto-detected from the model directory at load time.
+    /// Carrying this instead of hardcoded constants is what makes
+    /// the engine actually polymorphic across Whisper sizes —
+    /// tiny.en / base.en (80 mels, .en prefix) and large-v3 / turbo
+    /// (128 mels, multilingual prefix) both Just Work.
+    model_config: WhisperModelConfig,
+    /// Cached Slaney mel filterbank (`model_config.n_mels * (N_FFT/2+1)`).
+    /// Built once at load time; sharing across transcribes is fine
+    /// because it's pure input-independent state.
     mel_filters: Arc<Vec<f32>>,
     /// Cached Hann window.
     window: Arc<Vec<f32>>,
@@ -510,12 +594,19 @@ impl WhisperOnnxEngine {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer.json: {e}"))?;
 
+        let model_config = WhisperModelConfig::from_model_dir(dir, &tokenizer);
+        log::info!(
+            "WhisperOnnxEngine: detected model config n_mels={} is_multilingual={}",
+            model_config.n_mels,
+            model_config.is_multilingual
+        );
+
         let language = config
             .initial_prompt
             .as_deref()
             .and_then(parse_language_hint)
             .unwrap_or("en");
-        let tokens = WhisperTokens::from_tokenizer(&tokenizer, language)?;
+        let tokens = WhisperTokens::from_config(&tokenizer, &model_config, language)?;
 
         let kv_merged = decoder_uses_kv_cache(&decoder);
         if kv_merged {
@@ -525,6 +616,8 @@ impl WhisperOnnxEngine {
             );
         }
 
+        let mel_filters = Arc::new(build_mel_filterbank(model_config.n_mels));
+
         Ok(Self {
             audio_buffer: Vec::with_capacity(config.sample_rate as usize * 30),
             start_idx: 0,
@@ -532,7 +625,8 @@ impl WhisperOnnxEngine {
             encoder,
             decoder,
             tokenizer,
-            mel_filters: Arc::new(build_mel_filterbank()),
+            model_config,
+            mel_filters,
             window: Arc::new(hann_window()),
             tokens,
             _kv_merged: kv_merged,
@@ -543,8 +637,9 @@ impl WhisperOnnxEngine {
     /// owned Vec so the decoder can feed it back in without keeping
     /// the encoder's `SessionOutputs` borrow alive.
     fn run_encoder(&mut self, mel: Vec<f32>) -> Result<(Vec<f32>, Vec<i64>)> {
-        debug_assert_eq!(mel.len(), N_MELS * N_FRAMES);
-        let shape = [1i64, N_MELS as i64, N_FRAMES as i64];
+        let n_mels = self.model_config.n_mels;
+        debug_assert_eq!(mel.len(), n_mels * N_FRAMES);
+        let shape = [1i64, n_mels as i64, N_FRAMES as i64];
         let input = Tensor::from_array((shape, mel)).context("build input_features tensor")?;
         let outputs = self
             .encoder
@@ -770,7 +865,12 @@ impl SttProvider for WhisperOnnxEngine {
             }
         }
 
-        let mel = log_mel_spectrogram(&samples, &self.mel_filters, &self.window);
+        let mel = log_mel_spectrogram(
+            &samples,
+            &self.mel_filters,
+            &self.window,
+            self.model_config.n_mels,
+        );
         let (hidden, shape) = self.run_encoder(mel)?;
         let text = self.run_decoder(hidden, shape)?;
 
@@ -898,12 +998,12 @@ mod tests {
 
     #[test]
     fn mel_filterbank_has_correct_shape_and_is_nonzero() {
-        let fb = build_mel_filterbank();
-        assert_eq!(fb.len(), N_MELS * (N_FFT / 2 + 1));
+        let fb = build_mel_filterbank(DEFAULT_N_MELS);
+        assert_eq!(fb.len(), DEFAULT_N_MELS * (N_FFT / 2 + 1));
         // Each mel band should have *some* positive weight — a row of
         // all zeros means we botched the triangle endpoints.
         let n_bins = N_FFT / 2 + 1;
-        for m in 0..N_MELS {
+        for m in 0..DEFAULT_N_MELS {
             let row_sum: f32 = fb[m * n_bins..(m + 1) * n_bins].iter().sum();
             assert!(row_sum > 0.0, "mel row {m} collapsed to zero");
         }
@@ -911,9 +1011,9 @@ mod tests {
 
     #[test]
     fn mel_filterbank_rows_are_monotonic_up_then_down() {
-        let fb = build_mel_filterbank();
+        let fb = build_mel_filterbank(DEFAULT_N_MELS);
         let n_bins = N_FFT / 2 + 1;
-        for m in 0..N_MELS {
+        for m in 0..DEFAULT_N_MELS {
             let row = &fb[m * n_bins..(m + 1) * n_bins];
             // Find the argmax, then check up-then-down.
             let (peak_idx, _peak) = row
@@ -946,10 +1046,10 @@ mod tests {
         let audio: Vec<f32> = (0..WHISPER_SAMPLE_RATE as usize)
             .map(|n| 0.5 * (n as f32 * step).sin())
             .collect();
-        let fb = build_mel_filterbank();
+        let fb = build_mel_filterbank(DEFAULT_N_MELS);
         let win = hann_window();
-        let mel = log_mel_spectrogram(&audio, &fb, &win);
-        assert_eq!(mel.len(), N_MELS * N_FRAMES);
+        let mel = log_mel_spectrogram(&audio, &fb, &win, DEFAULT_N_MELS);
+        assert_eq!(mel.len(), DEFAULT_N_MELS * N_FRAMES);
 
         // Pick a frame that's well inside the tone region. Hop-length
         // is 160 samples; frame 100 sits at ~1 s in. We've padded the
@@ -958,7 +1058,7 @@ mod tests {
         let t_idx = 50usize;
         let mut best = 0usize;
         let mut best_v = f32::NEG_INFINITY;
-        for m in 0..N_MELS {
+        for m in 0..DEFAULT_N_MELS {
             let v = mel[m * N_FRAMES + t_idx];
             if v > best_v {
                 best_v = v;
@@ -979,10 +1079,10 @@ mod tests {
         // After the log + clip + affine step OpenAI applies, output
         // values should live roughly in [-1, 1]. Silence -> all values
         // at the floor.
-        let fb = build_mel_filterbank();
+        let fb = build_mel_filterbank(DEFAULT_N_MELS);
         let win = hann_window();
         let silence = vec![0.0f32; WHISPER_SAMPLE_RATE as usize];
-        let mel = log_mel_spectrogram(&silence, &fb, &win);
+        let mel = log_mel_spectrogram(&silence, &fb, &win, DEFAULT_N_MELS);
         for &v in &mel {
             assert!(v.is_finite(), "non-finite mel value in silence");
             assert!((-5.0..=1.5).contains(&v), "mel value {v} out of plausible range");

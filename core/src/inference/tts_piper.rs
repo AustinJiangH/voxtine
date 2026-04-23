@@ -267,14 +267,18 @@ impl PiperTts {
             .try_extract_tensor::<f32>()
             .context("extract Piper output tensor")?;
         let shape_vec: Vec<i64> = shape.as_ref().to_vec();
-        // Accept (1, 1, N) and (1, N). Both flatten to the same
-        // mono PCM; we just need to know the leading dims are all 1.
-        match shape_vec.as_slice() {
-            [1, 1, _] | [1, _] => {}
-            other => anyhow::bail!(
-                "unexpected Piper output shape {:?} (want (1, N) or (1, 1, N))",
-                other
-            ),
+        // Accept any shape whose leading dims are all 1 and whose last
+        // dim is the sample count. Different Piper voice exports use
+        // different rank conventions: (1, N) for old, (1, 1, N) for
+        // most of the newer VITS exports, (1, 1, 1, N) for some that
+        // ONNX-wrap the generator's 4-D spectrogram output. All of
+        // them flatten to the same contiguous mono PCM in row-major
+        // order, which is what we want.
+        if shape_vec.is_empty() || shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1) {
+            anyhow::bail!(
+                "unexpected Piper output shape {:?} (want leading dims all 1)",
+                shape_vec
+            );
         }
 
         let samples = data.to_vec();
