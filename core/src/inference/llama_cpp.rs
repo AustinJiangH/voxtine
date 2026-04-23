@@ -288,9 +288,17 @@ impl LlamaCppEngine {
     /// The output is discarded; we drain the event stream until we
     /// see a `Finished` so we know the worker is idle again before
     /// handing the engine back to the caller.
+    ///
+    /// Drain runs on a dedicated OS thread so the caller doesn't need
+    /// to be outside a tokio runtime. We can't `block_on` here — the
+    /// talking_demo is already inside a `current_thread` runtime when
+    /// this constructor fires, and building a second runtime inside
+    /// an existing one panics with "Cannot start a runtime from
+    /// within a runtime." Using `blocking_recv` from a non-runtime OS
+    /// thread sidesteps that entirely.
     fn warmup(&self) {
         let warmup_started = std::time::Instant::now();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<LlmEvent>(16);
+        let (tx, rx) = tokio::sync::mpsc::channel::<LlmEvent>(16);
         let abort = Arc::new(AtomicBool::new(false));
         let request = GenerationRequest::from_user("Hi").with_max_tokens(1);
         if self
@@ -308,29 +316,37 @@ impl LlamaCppEngine {
             return;
         }
 
-        // Drain warmup events on a short-lived current-thread runtime
-        // so we don't require the caller to be inside a tokio context.
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("llama.cpp: warmup runtime build failed: {e}");
-                return;
-            }
-        };
-        rt.block_on(async {
-            while let Some(ev) = rx.recv().await {
-                if matches!(ev, LlmEvent::Finished { .. }) {
-                    break;
+        // Drain events on a non-runtime OS thread. `blocking_recv` is
+        // designed for sync-from-async bridging and panics only if
+        // the caller is inside a tokio execution context — a plain
+        // std::thread is neither, so it just works.
+        let drain_handle = std::thread::Builder::new()
+            .name("voixtin-llama-cpp-warmup-drain".into())
+            .spawn(move || {
+                let mut rx = rx;
+                while let Some(ev) = rx.blocking_recv() {
+                    if matches!(ev, LlmEvent::Finished { .. }) {
+                        break;
+                    }
+                }
+            });
+        match drain_handle {
+            Ok(h) => {
+                // Best-effort join. If the drain thread panics we'd
+                // rather log and continue than poison engine init.
+                if let Err(e) = h.join() {
+                    log::warn!("llama.cpp: warmup drain thread panicked: {e:?}");
                 }
             }
-        });
+            Err(e) => {
+                log::warn!("llama.cpp: warmup drain thread spawn failed: {e}");
+                return;
+            }
+        }
+
         // After warmup, clear the KV-cache so the first real turn
         // doesn't carry "Hi / warmup-response" as conversational
-        // history. `reset_conversation` sends a Reset command to the
-        // worker; harmless no-op if the worker has already shut down.
+        // history.
         let _ = self.cmd_tx.send(WorkerCmd::Reset);
         log::info!(
             "llama.cpp: warmup complete ({} ms)",
