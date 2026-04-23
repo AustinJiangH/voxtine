@@ -358,15 +358,23 @@ where
             (d, vad_decision.probability)
         };
 
-        // Emit the per-frame probability before the state-machine
-        // decision so subscribers see a continuous stream.
-        let _ = self
-            .event_tx
-            .send(PipelineEvent::SpeechProbability {
-                value: vad_probability,
-                at: Instant::now(),
-            })
-            .await;
+        // Emit the per-frame probability. `try_send` is deliberate:
+        // this fires at the audio cadence (~50 Hz for 30 ms mono frames,
+        // higher for shorter cpal callbacks) and only feeds observers —
+        // VAD state is held inside the VAD itself, so losing a
+        // SpeechProbability event has no correctness impact.
+        //
+        // If we used `.send(…).await` here instead, a slow downstream
+        // consumer (TTS task spending 5-14 s synthesising a long
+        // sentence → synth_rx fills → event_task blocks draining
+        // event_rx → event_rx fills) propagates backpressure directly
+        // into this loop. The observed symptom was heartbeats going
+        // silent for 5-7 s during long bot responses, with barge-in
+        // impossible across that window.
+        let _ = self.event_tx.try_send(PipelineEvent::SpeechProbability {
+            value: vad_probability,
+            at: Instant::now(),
+        });
 
         match decision {
             Decision::None => {}

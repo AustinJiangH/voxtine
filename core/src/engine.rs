@@ -418,19 +418,42 @@ where
             while let Some(ev) = rx.recv().await {
                 // Mirror the LlmSentence text into a SynthRequest before
                 // we move `text` into broadcast/handler dispatch below.
+                //
+                // `try_send` is deliberate. The TTS worker synthesises
+                // each request on its own thread and can spend 5-14 s
+                // per long sentence; during that window the 32-deep
+                // synth_rx backs up. If we awaited here, the event
+                // consumer would stop draining event_rx, event_rx
+                // would fill, and pipeline.handle_audio_frame would
+                // eventually block on its event_tx.send().await — the
+                // exact chain that was wedging the audio loop for
+                // multi-second gaps during long bot responses.
+                //
+                // Dropping a SynthRequest on a full synth_rx means a
+                // sentence won't be synthesised, which is visible to
+                // the user. That's still strictly better than freezing
+                // mic ingress (which makes barge-in impossible and
+                // kills every observability stream). With the current
+                // 32-deep buffer the drop case only fires on truly
+                // pathological backlog — normal dialogue fits.
                 if let PipelineEvent::LlmSentence {
                     ref text, turn_id, ..
                 } = ev
                 {
-                    if synth_tx
-                        .send(SynthRequest {
-                            text: text.clone(),
-                            turn_id,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    use tokio::sync::mpsc::error::TrySendError;
+                    match synth_tx.try_send(SynthRequest {
+                        text: text.clone(),
+                        turn_id,
+                    }) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(req)) => {
+                            log::warn!(
+                                "synth_rx full; dropping LlmSentence for turn {} ({} chars)",
+                                req.turn_id,
+                                req.text.len()
+                            );
+                        }
+                        Err(TrySendError::Closed(_)) => break,
                     }
                 }
 
