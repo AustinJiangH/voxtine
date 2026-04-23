@@ -1,0 +1,86 @@
+//! ORT execution-provider helper.
+//!
+//! `ort` already handles the orchestration — `with_execution_providers([…])`
+//! registers EPs in priority order, silently skips ones that aren't
+//! compiled in (`tracing::warn`) or fail to initialise at runtime
+//! (`tracing::error`), and falls back to CPU. So all we need here is a
+//! single function that takes a `SessionBuilder`, registers the right
+//! EPs for this build, and returns the builder for chained
+//! `.commit_from_file(…)`.
+//!
+//! Wiring sites:
+//! * `inference/stt/whisper_onnx.rs` — encoder + decoder sessions
+//! * `inference/tts/kokoro.rs`       — Kokoro session
+//! * `inference/tts/piper.rs`        — Piper session
+//!
+//! `audio/vad/silero.rs` deliberately does **not** use this helper —
+//! Silero is 2.3 MB run every 32 ms, and GPU dispatch overhead at that
+//! cadence loses badly to CPU.
+//!
+//! The full sub-crate plan (a reusable `voixtin-ort-runtime` crate)
+//! is documented in `2026-04-23 ORT Runtime Crate (Considered,
+//! Deferred).md`. We deliberately chose the inline 20-line version
+//! because (a) `ort` already does the fallback orchestration the
+//! sub-crate would have wrapped, and (b) the actual hard problem
+//! (getting a DirectML-capable ORT binary) isn't something a wrapper
+//! can solve. Promote to a sub-crate when reuse pressure shows up.
+//!
+//! ## Enabling DirectML on Windows
+//!
+//! 1. Build voixtin with `--features gpu-directml`.
+//! 2. Provide a DirectML-capable ORT runtime to the `ort` crate via
+//!    `ORT_STRATEGY=system` + `ORT_LIB_LOCATION=…`. Easiest source:
+//!    Microsoft's `Microsoft.ML.OnnxRuntime.DirectML` NuGet (the
+//!    NuGet ships `onnxruntime.dll` + `DirectML.dll` and a header
+//!    set; extract the `runtimes/win-x64/native/` subtree and point
+//!    `ORT_LIB_LOCATION` at it).
+//! 3. Ship `DirectML.dll` + `onnxruntime.dll` next to the final
+//!    binary at deploy time.
+//!
+//! With `gpu-directml` off, this helper returns an empty list — `ort`
+//! still uses CPU and nothing changes from today's behaviour. Safe to
+//! call unconditionally from any session-creation site.
+
+use anyhow::{anyhow, Result};
+use ort::session::builder::SessionBuilder;
+
+/// Apply this build's GPU execution providers to a `SessionBuilder`,
+/// returning the builder for chained `.commit_from_file(…)`.
+///
+/// `ort`'s own error type isn't `Send + Sync`, so propagating it via
+/// `?` into our `anyhow::Result` chain doesn't compile — we collapse
+/// it into a string at the boundary instead. With no `gpu-*` feature
+/// enabled this is a no-op (the builder is returned unchanged).
+pub fn apply_execution_providers(builder: SessionBuilder) -> Result<SessionBuilder> {
+    let eps = build_default_eps();
+    if eps.is_empty() {
+        return Ok(builder);
+    }
+    builder
+        .with_execution_providers(eps)
+        .map_err(|e| anyhow!("failed to register ORT execution providers: {e}"))
+}
+
+#[cfg(any(feature = "gpu-directml", feature = "gpu-coreml"))]
+fn build_default_eps() -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
+    let mut eps = Vec::new();
+
+    #[cfg(feature = "gpu-directml")]
+    {
+        use ort::execution_providers::DirectMLExecutionProvider;
+        eps.push(DirectMLExecutionProvider::default().build());
+    }
+
+    #[cfg(all(feature = "gpu-coreml", target_os = "macos"))]
+    {
+        use ort::execution_providers::CoreMLExecutionProvider;
+        eps.push(CoreMLExecutionProvider::default().build());
+    }
+
+    eps
+}
+
+#[cfg(not(any(feature = "gpu-directml", feature = "gpu-coreml")))]
+fn build_default_eps() -> Vec<ort::execution_providers::ExecutionProviderDispatch> {
+    Vec::new()
+}

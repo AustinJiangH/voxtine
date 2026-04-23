@@ -598,10 +598,16 @@ impl WhisperOnnxEngine {
             tokenizer_path
         );
 
-        let encoder = Session::builder()?
+        // Register configured GPU execution providers (DirectML on
+        // Windows when built with `gpu-directml`, CoreML on macOS with
+        // `gpu-coreml`). `ort` silently falls back to CPU when nothing
+        // is compiled in or the EP fails to initialise — see
+        // `inference::ort_ep`.
+        use crate::inference::ort_ep::apply_execution_providers;
+        let encoder = apply_execution_providers(Session::builder()?)?
             .commit_from_file(&encoder_path)
             .with_context(|| format!("failed to load encoder {encoder_path:?}"))?;
-        let decoder = Session::builder()?
+        let decoder = apply_execution_providers(Session::builder()?)?
             .commit_from_file(&decoder_path)
             .with_context(|| format!("failed to load decoder {decoder_path:?}"))?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path)

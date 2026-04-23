@@ -299,7 +299,7 @@ impl KokoroTts {
             voice_path
         );
 
-        let session = Session::builder()?
+        let session = crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?
             .commit_from_file(&onnx_path)
             .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))?;
 

@@ -56,6 +56,27 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 tts-piper = ["dep:serde_json"]
 tts-kokoro = ["dep:misaki-rs"]
 
+# GPU execution providers for the ORT-backed models (Whisper STT,
+# Kokoro/Piper TTS). Default off — the build stays self-contained and
+# CPU-only. With either of these on, callers must also provide an
+# ORT runtime that has the matching EP compiled in:
+#
+# * `gpu-directml` — Windows DirectML EP. Pyke's prebuilt `ort`
+#   binaries do NOT include DirectML; the typical setup is to point
+#   `ort` at Microsoft's `Microsoft.ML.OnnxRuntime.DirectML` NuGet
+#   via `ORT_STRATEGY=system` + `ORT_LIB_LOCATION=…`, then ship
+#   `DirectML.dll` + `onnxruntime.dll` next to the binary at deploy
+#   time. See `core/src/inference/ort_ep.rs` for the rationale and
+#   the `2026-04-23 ORT Runtime Crate (Considered, Deferred)` design
+#   doc for the wider context.
+# * `gpu-coreml` — macOS CoreML EP. Reserved for the eventual macOS
+#   port; no consumers today. Falls through to CPU on non-macOS.
+#
+# Silero VAD deliberately stays on CPU regardless of these flags —
+# 2.3 MB run every 32 ms loses to GPU dispatch overhead.
+gpu-directml = ["ort/directml"]
+gpu-coreml = ["ort/coreml"]
+
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`
 # without the right flags fails with a clear message instead of a
