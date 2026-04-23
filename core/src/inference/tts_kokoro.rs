@@ -508,15 +508,38 @@ fn preview(text: &str) -> String {
     s
 }
 
+/// Phrase-level split so long LLM replies start audio after the first
+/// natural pause instead of blocking on a whole-sentence forward
+/// pass. Splits on `.!?;:,` + CJK equivalents, and force-splits any
+/// chunk over `MAX_CHUNK_CHARS` at a space. See tts_piper.rs for the
+/// same shape (both backends share this dependency-free helper).
 fn split_sentences(text: &str) -> Vec<&str> {
+    const MAX_CHUNK_CHARS: usize = 120;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let is_break = |c: char| {
+        matches!(
+            c,
+            '.' | '!'
+                | '?'
+                | ';'
+                | ':'
+                | ','
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '，'
+                | '、'
+        )
+    };
+
     let mut out = Vec::new();
     let mut start = 0usize;
     for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？') {
+        if is_break(ch) {
             let end = idx + ch.len_utf8();
             let piece = text[start..end].trim();
             if !piece.is_empty() {
@@ -532,7 +555,30 @@ fn split_sentences(text: &str) -> Vec<&str> {
     if out.is_empty() {
         out.push(trimmed);
     }
-    out
+
+    let mut result: Vec<&str> = Vec::with_capacity(out.len());
+    for chunk in out {
+        let mut remaining = chunk;
+        while remaining.chars().count() > MAX_CHUNK_CHARS {
+            let byte_cap = remaining
+                .char_indices()
+                .nth(MAX_CHUNK_CHARS)
+                .map_or(remaining.len(), |(i, _)| i);
+            let slice = &remaining[..byte_cap];
+            let split_at = slice.rfind(char::is_whitespace).unwrap_or(byte_cap);
+            let (head, tail) = remaining.split_at(split_at);
+            let head = head.trim();
+            if !head.is_empty() {
+                result.push(head);
+            }
+            remaining = tail.trim_start();
+        }
+        let remaining = remaining.trim();
+        if !remaining.is_empty() {
+            result.push(remaining);
+        }
+    }
+    result
 }
 
 fn resolve_onnx_path(path: &Path) -> Result<PathBuf> {
@@ -685,6 +731,20 @@ mod tests {
         assert!(split_sentences("   ").is_empty());
         let single = split_sentences("no terminator");
         assert_eq!(single, vec!["no terminator"]);
+    }
+
+    #[test]
+    fn split_sentences_splits_on_clause_commas() {
+        let out = split_sentences(
+            "It can be emotional and intellectual, with the ability to evoke feelings.",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "It can be emotional and intellectual,",
+                "with the ability to evoke feelings."
+            ]
+        );
     }
 
     #[test]

@@ -341,18 +341,49 @@ impl TtsProvider for PiperTts {
     }
 }
 
-/// Split `text` on sentence-terminating punctuation (`. ! ? ; 。 ！ ？`)
-/// keeping the punctuation attached to the preceding chunk. Falls
-/// back to a single-element vec if no terminator is found.
+/// Split `text` on sentence- AND phrase-level punctuation so a long
+/// LLM reply surfaces audio after the first comma instead of waiting
+/// for the whole sentence to synthesise. Each chunk gets its own
+/// model forward pass and hits the playback sink as soon as it's
+/// ready, cutting time-to-first-audio dramatically on long utterances.
+///
+/// Split characters:
+/// * `.` `!` `?` — sentence terminators
+/// * `;` `:` — strong clause boundaries
+/// * `,` — weak phrase boundary
+/// * `。 ！ ？ ； ， 、` — CJK equivalents
+///
+/// Chunks longer than `MAX_CHUNK_CHARS` with no natural break inside
+/// them are force-split at the nearest space boundary, so a long
+/// run-on phrase ("…and then and then and then…") still produces
+/// intermediate audio rather than blocking on one giant forward pass.
 fn split_sentences(text: &str) -> Vec<&str> {
+    const MAX_CHUNK_CHARS: usize = 120;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let is_break = |c: char| {
+        matches!(
+            c,
+            '.' | '!'
+                | '?'
+                | ';'
+                | ':'
+                | ','
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '，'
+                | '、'
+        )
+    };
+
     let mut out = Vec::new();
     let mut start = 0usize;
     for (idx, ch) in text.char_indices() {
-        if matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？') {
+        if is_break(ch) {
             let end = idx + ch.len_utf8();
             let piece = text[start..end].trim();
             if !piece.is_empty() {
@@ -368,7 +399,34 @@ fn split_sentences(text: &str) -> Vec<&str> {
     if out.is_empty() {
         out.push(trimmed);
     }
-    out
+
+    // Force-split any chunk that's still too long (no natural
+    // punctuation for a while). Try to split at a space to keep the
+    // boundary clean; if there's no space either, hard-cut.
+    let mut result: Vec<&str> = Vec::with_capacity(out.len());
+    for chunk in out {
+        let mut remaining = chunk;
+        while remaining.chars().count() > MAX_CHUNK_CHARS {
+            let byte_cap = remaining
+                .char_indices()
+                .nth(MAX_CHUNK_CHARS)
+                .map_or(remaining.len(), |(i, _)| i);
+            let slice = &remaining[..byte_cap];
+            // Prefer splitting at a space within the first cap chars.
+            let split_at = slice.rfind(char::is_whitespace).unwrap_or(byte_cap);
+            let (head, tail) = remaining.split_at(split_at);
+            let head = head.trim();
+            if !head.is_empty() {
+                result.push(head);
+            }
+            remaining = tail.trim_start();
+        }
+        let remaining = remaining.trim();
+        if !remaining.is_empty() {
+            result.push(remaining);
+        }
+    }
+    result
 }
 
 /// Resolve `(onnx_path, json_path)` from a single user-supplied path
@@ -576,6 +634,50 @@ mod tests {
     fn split_sentences_keeps_punctuation_and_trims() {
         let out = split_sentences("Hi there. How are you? Good!");
         assert_eq!(out, vec!["Hi there.", "How are you?", "Good!"]);
+    }
+
+    #[test]
+    fn split_sentences_splits_on_clause_commas() {
+        // Commas give phrase-level chunks so TTS can start speaking
+        // before the whole sentence finishes synthesizing.
+        let out = split_sentences(
+            "It can be emotional and intellectual, with the ability to evoke feelings.",
+        );
+        assert_eq!(
+            out,
+            vec![
+                "It can be emotional and intellectual,",
+                "with the ability to evoke feelings."
+            ]
+        );
+    }
+
+    #[test]
+    fn split_sentences_splits_on_colons_and_semicolons() {
+        let out = split_sentences("Warning: fire hazard; stay back.");
+        assert_eq!(
+            out,
+            vec!["Warning:", "fire hazard;", "stay back."]
+        );
+    }
+
+    #[test]
+    fn split_sentences_force_splits_long_unpunctuated_phrase() {
+        // No punctuation, way over the 120-char cap — should force-
+        // split at a space to produce multiple chunks instead of
+        // blocking on one giant forward pass.
+        let long = "this is a very very very very very very very very very \
+                    very very very very very very very very very very very \
+                    very very long phrase with no punctuation at all";
+        let chunks = split_sentences(long);
+        assert!(chunks.len() > 1, "expected force-split, got {chunks:?}");
+        for c in &chunks {
+            assert!(
+                c.chars().count() <= 120,
+                "chunk over cap: {c:?} ({} chars)",
+                c.chars().count()
+            );
+        }
     }
 
     #[test]
