@@ -42,6 +42,12 @@ pub enum VadChoice {
         start_threshold: Option<f32>,
         /// Speech-end probability threshold. `None` → 0.3.
         end_threshold: Option<f32>,
+        /// Sustained silence required before declaring end-of-speech.
+        /// `None` → 400 ms.
+        min_silence_ms: Option<u32>,
+        /// Consecutive frames above the start threshold required to
+        /// declare speech-onset. `None` → 2.
+        min_speech_frames: Option<u32>,
     },
 }
 
@@ -59,6 +65,8 @@ impl VadChoice {
                 sample_rate,
                 start_threshold,
                 end_threshold,
+                min_silence_ms,
+                min_speech_frames,
             } => {
                 let path = resolver.resolve(model)?;
                 let engine = VadEngine::new(VadConfig {
@@ -66,8 +74,8 @@ impl VadChoice {
                     sample_rate: *sample_rate,
                     start_threshold: start_threshold.unwrap_or(0.8),
                     end_threshold: end_threshold.unwrap_or(0.3),
-                    min_silence_duration_ms: 400,
-                    min_speech_frames: 2,
+                    min_silence_duration_ms: min_silence_ms.unwrap_or(400),
+                    min_speech_frames: min_speech_frames.unwrap_or(2),
                 })?;
                 Ok(VadBackend::Silero(engine))
             }
@@ -106,6 +114,8 @@ mod tests {
             sample_rate: 16_000,
             start_threshold: None,
             end_threshold: None,
+            min_silence_ms: None,
+            min_speech_frames: None,
         };
         let resolver = ModelResolver::empty();
         assert!(choice.build(&resolver).is_err());

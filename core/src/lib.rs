@@ -23,6 +23,7 @@ pub mod event;
 pub mod inference;
 pub mod media;
 pub mod pipeline;
+pub mod settings;
 pub mod transport;
 
 pub use brain_engine::BrainEngineBuilder;

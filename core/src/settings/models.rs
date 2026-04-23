@@ -1,0 +1,40 @@
+//! Model file locations.
+//!
+//! Per-model paths are stored as relative file/directory names; the
+//! resolver joins them under [`cache_dir`](ModelsSettings::cache_dir)
+//! at engine-build time. Apps that ship a custom layout can override
+//! `cache_dir`; users who place a single file outside the cache can
+//! set the per-model field to an absolute path (the resolver
+//! recognises absolutes verbatim).
+
+use crate::config::platform_cache_dir;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct ModelsSettings {
+    /// Root directory the resolver searches for models. Defaults to
+    /// the platform cache convention; see [`platform_cache_dir`].
+    pub cache_dir: PathBuf,
+
+    // Per-capability default *names* (not paths). Joined under
+    // `cache_dir` at build time. Override per-app or per-user via
+    // settings UI; the engine never hardcodes these.
+    pub vad_silero: String,
+    pub stt_whisper_dir: String,
+    pub llm_gguf: String,
+    pub tts_kokoro: String,
+    pub tts_piper_voice: String,
+}
+
+impl Default for ModelsSettings {
+    fn default() -> Self {
+        Self {
+            cache_dir: platform_cache_dir().unwrap_or_else(|| PathBuf::from("models")),
+            vad_silero: "silero-vad/silero_vad.onnx".to_string(),
+            stt_whisper_dir: "whisper-base.en".to_string(),
+            llm_gguf: "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf".to_string(),
+            tts_kokoro: "kokoro/model_quantized.onnx".to_string(),
+            tts_piper_voice: "piper/uk_UA-ukrainian_tts-medium/voice.onnx".to_string(),
+        }
+    }
+}

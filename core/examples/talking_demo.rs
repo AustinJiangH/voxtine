@@ -418,6 +418,8 @@ async fn main() -> Result<()> {
         sample_rate: 16_000,
         start_threshold: parse_env_f32("VOIXTIN_VAD_START"),
         end_threshold: parse_env_f32("VOIXTIN_VAD_END"),
+        min_silence_ms: None,
+        min_speech_frames: None,
     };
     let stt = SttChoice::WhisperOnnx {
         model: paths.whisper_dir.to_string_lossy().into_owned(),
