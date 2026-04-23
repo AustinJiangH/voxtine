@@ -342,6 +342,26 @@ impl VadEngine {
                 }
             }
         }
+        // On Speech→Silence transition, zero the LSTM + context state.
+        // This prevents speech-bias accumulated during the utterance
+        // from carrying into the next silence period and producing
+        // false-positive speech detection on room noise. The 5-second
+        // periodic reset (PERIODIC_RESET_AUDIO_SECS) doesn't fire
+        // often enough in a conversational turn-taking scenario:
+        // between a user utterance and the next possible speech there
+        // might be only 2–3 seconds of audio time, not 5, so the
+        // periodic reset never triggers and the biased state leaks
+        // into the next silence. Resetting on every speech-end
+        // guarantees every new turn starts from a clean LSTM.
+        //
+        // This is complementary to, not a replacement for, the
+        // periodic reset — the periodic reset is the backstop for
+        // long sessions where no Speech→Silence transition happens
+        // (e.g. continuous dictation).
+        if prev_state == VadState::Speech && self.state == VadState::Silence {
+            self.reset_states();
+        }
+
         // Log transitions at info; per-chunk decisions at trace.
         // Trace is rate-limited by tracing's filter, so the per-chunk
         // log only fires when the operator opts in via

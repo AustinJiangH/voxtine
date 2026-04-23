@@ -865,6 +865,24 @@ impl SttProvider for WhisperOnnxEngine {
             }
         }
 
+        // Energy gate: skip Whisper entirely on slices that are quieter
+        // than clear mic noise. Whisper-tiny / -base are notorious for
+        // hallucinating `[BLANK_AUDIO]`, `[Music]`, `(dramatic music)`
+        // etc. when fed near-silence, and those hallucinations drive
+        // the downstream LLM to respond to utterances that never
+        // happened. RMS ~0.01 is a safe floor — real speech clears
+        // 0.05 easily (see the field log: hallucinations at rms≤0.015,
+        // valid speech at rms=0.14+).
+        if rms < RMS_SPEECH_FLOOR {
+            tracing::debug!(
+                kind = if is_final { "final" } else { "partial" },
+                audio_ms = (samples_n as f64 * 1000.0 / self.config.sample_rate as f64) as u64,
+                rms = format!("{rms:.4}"),
+                "stt-onnx: skipping inference (below RMS floor)"
+            );
+            return Ok(Transcript::now(String::new(), is_final));
+        }
+
         let mel = log_mel_spectrogram(
             &samples,
             &self.mel_filters,
@@ -872,14 +890,18 @@ impl SttProvider for WhisperOnnxEngine {
             self.model_config.n_mels,
         );
         let (hidden, shape) = self.run_encoder(mel)?;
-        let text = self.run_decoder(hidden, shape)?;
+        let raw_text = self.run_decoder(hidden, shape)?;
+
+        // Strip Whisper's known hallucination annotations. These are
+        // bracketed/parenthesised metadata tags the model emits in
+        // place of speech when it's uncertain, and they cause the
+        // downstream LLM to treat them as real user content.
+        let text = strip_whisper_hallucinations(&raw_text);
 
         let elapsed = started_at.elapsed();
         let audio_ms = (samples_n as f64 * 1000.0 / self.config.sample_rate as f64) as u64;
-        // INFO level (temporarily) so this always shows regardless of
-        // RUST_LOG filter configuration. Diagnostic for the
-        // empty-final-transcript case the talking_demo is hitting.
-        tracing::info!(
+        let filtered = text != raw_text;
+        tracing::debug!(
             kind = if is_final { "final" } else { "partial" },
             audio_ms = audio_ms,
             samples = samples_n,
@@ -890,6 +912,8 @@ impl SttProvider for WhisperOnnxEngine {
             dc = format!("{dc:.5}"),
             zcr = format!("{:.3}", zero_crossings as f32 / samples_n.max(1) as f32),
             chars = text.chars().count(),
+            raw_chars = raw_text.chars().count(),
+            filtered = filtered,
             ms = elapsed.as_millis() as u64,
             preview = text.chars().take(80).collect::<String>().as_str(),
             "stt-onnx: transcribe"
@@ -897,6 +921,81 @@ impl SttProvider for WhisperOnnxEngine {
 
         Ok(Transcript::now(text, is_final))
     }
+}
+
+/// RMS below which we assume the slice is effectively silence and
+/// skip Whisper inference. Calibrated from field data:
+/// * hallucinating calls (`[BLANK_AUDIO]` / `[Music]` / etc.) had
+///   `rms < 0.015`.
+/// * valid speech clears `rms > 0.05` reliably.
+/// * 0.01 keeps a safety margin under the lowest valid-speech
+///   observed while catching all the observed hallucinations.
+const RMS_SPEECH_FLOOR: f32 = 0.01;
+
+/// Strip the bracketed metadata tokens Whisper emits in lieu of speech
+/// when it's uncertain. Returns an empty string if the whole
+/// transcript reduced to hallucinations + whitespace.
+///
+/// Whisper's training data included subtitle / caption tracks that
+/// contain annotations like `[Music]`, `(dramatic music)`,
+/// `[BLANK_AUDIO]`, `(applause)`. Given ambiguous audio (silence,
+/// room noise, low-amplitude speech it can't decode) the model will
+/// emit these tokens as its best guess. Downstream, the LLM sees
+/// them as real user content and responds conversationally to audio
+/// that never happened. Strip them here so an empty transcript
+/// propagates through the pipeline's existing "don't launch LLM on
+/// empty text" path.
+///
+/// Patterns stripped:
+/// * `[ANYTHING]` — square-bracket annotations
+/// * `(ANYTHING)` — parenthesised annotations
+/// * `♪...♪`, `♫...♫` — music unicode markers
+/// * Leading punctuation / dash artifacts often emitted alone
+fn strip_whisper_hallucinations(text: &str) -> String {
+    // Drop common music-note unicode markers first — they show up as
+    // standalone annotations. Operating char-wise so the bracket-skip
+    // below doesn't have to worry about multi-byte sequences.
+    let without_notes: String = text.chars().filter(|c| !matches!(c, '♪' | '♫' | '♬')).collect();
+
+    // Strip [ ... ] and ( ... ) annotations. A single bracket at the
+    // end with no close is treated as "rest of string is inside the
+    // bracket" — we drop it (it was almost certainly the start of an
+    // unfinished hallucination, not real speech).
+    let mut out = String::with_capacity(without_notes.len());
+    let mut chars = without_notes.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' => {
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    break; // unmatched — drop the tail
+                }
+            }
+            '(' => {
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == ')' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    break;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+
+    // Trim whitespace + leading speech-start artifacts (a standalone
+    // "-" or em-dash that Whisper likes to emit on its own).
+    out.trim().trim_start_matches(['-', '–', '—', '*']).trim().to_string()
 }
 
 /// Quick stats over an audio slice. `peak` = max absolute amplitude;
@@ -971,6 +1070,58 @@ fn dump_pcm16_wav(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_hallucinations_removes_bracketed_tags() {
+        assert_eq!(strip_whisper_hallucinations("[BLANK_AUDIO]"), "");
+        assert_eq!(strip_whisper_hallucinations("[Music]"), "");
+        assert_eq!(strip_whisper_hallucinations("[ Applause ]"), "");
+        assert_eq!(strip_whisper_hallucinations("(dramatic music)"), "");
+        assert_eq!(strip_whisper_hallucinations("(sound of waves)"), "");
+    }
+
+    #[test]
+    fn strip_hallucinations_removes_music_notes() {
+        assert_eq!(strip_whisper_hallucinations("♪ humming ♪"), "humming");
+        assert_eq!(strip_whisper_hallucinations("♫♫♫"), "");
+    }
+
+    #[test]
+    fn strip_hallucinations_preserves_real_speech() {
+        assert_eq!(
+            strip_whisper_hallucinations("Hello, how are you today?"),
+            "Hello, how are you today?"
+        );
+        // Square brackets inside real speech are rare but should pass
+        // through — the trim only knocks whole-string hallucinations.
+        // (Actually we strip [..] anywhere, but real speech rarely
+        // contains them; if it does, the user was probably dictating
+        // metadata.)
+        assert_eq!(
+            strip_whisper_hallucinations("The score is 5 [but really 4]"),
+            "The score is 5"
+        );
+    }
+
+    #[test]
+    fn strip_hallucinations_mixed_with_speech() {
+        // Hallucination prefix + real speech tail → keep the speech.
+        assert_eq!(
+            strip_whisper_hallucinations("[silence] hello there"),
+            "hello there"
+        );
+        assert_eq!(
+            strip_whisper_hallucinations("- Hello."),
+            "Hello."
+        );
+    }
+
+    #[test]
+    fn strip_hallucinations_unmatched_bracket() {
+        // Unbalanced bracket at the end — stop there, don't crash.
+        assert_eq!(strip_whisper_hallucinations("hello [unclosed"), "hello");
+        assert_eq!(strip_whisper_hallucinations("hello (unclosed"), "hello");
+    }
 
     #[test]
     fn new_rejects_zero_sample_rate() {
