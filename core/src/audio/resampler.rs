@@ -37,7 +37,7 @@
 //! A final `flush()` drains whatever tail the carry holds by feeding
 //! enough zeros to push the last real input through the filter.
 
-use crate::audio::driver::AudioSource;
+use crate::audio::io::AudioSource;
 use crate::media::AudioFrame;
 use anyhow::{bail, Result};
 use tokio::sync::mpsc;

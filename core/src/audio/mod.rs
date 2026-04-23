@@ -4,8 +4,7 @@
 
 pub mod barge_in;
 pub mod buffer;
-pub mod driver;
-pub mod playback;
+pub mod io;
 pub mod processor;
 pub mod resampler;
 pub mod test_support;
@@ -13,8 +12,8 @@ pub mod vad;
 
 pub use barge_in::{BargeInController, Flushable};
 pub use buffer::{AudioBuffer, RingBuffer};
-pub use driver::{AudioDriverConfig, AudioSource, CpalAudioSource};
-pub use playback::{AudioSink, CpalPlaybackSink, PlaybackConfig, PlaybackHandle};
+pub use io::cpal::{CpalAudioSource, CpalPlaybackSink, PlaybackHandle};
+pub use io::{AudioDriverConfig, AudioSink, AudioSource, PlaybackConfig};
 pub use processor::{AudioProcessor, AudioProcessorConfig};
 pub use resampler::{Resampler, ResamplingAudioSource};
 pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};

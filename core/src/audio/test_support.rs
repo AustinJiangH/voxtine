@@ -7,8 +7,7 @@
 //! frame the engine synthesises plus flush counts.
 
 use crate::audio::barge_in::Flushable;
-use crate::audio::driver::AudioSource;
-use crate::audio::playback::AudioSink;
+use crate::audio::io::{AudioSink, AudioSource};
 use crate::media::AudioFrame;
 use anyhow::{anyhow, Result};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

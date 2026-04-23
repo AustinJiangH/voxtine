@@ -1,12 +1,13 @@
-//! Audio playback sink (mirror of `driver.rs` on the output side).
+//! cpal-backed audio playback (mirror of `source.rs` on the output side).
 //!
-//! A CPAL output stream drains an internal ring buffer that TTS — or any
-//! other audio producer — pushes into. `CpalPlaybackSink` owns the
-//! `cpal::Stream`, which is `!Send` on Windows, so the sink itself stays
-//! on one thread. Callers interact via `PlaybackHandle`, a cloneable
-//! `Send + Sync` handle that also implements `Flushable` so it can be
-//! registered on a `BargeInController` — triggering a barge-in clears the
-//! queued audio in one atomic swap.
+//! Implements [`AudioSink`](super::super::AudioSink). A cpal output
+//! stream drains an internal ring buffer that TTS — or any other
+//! audio producer — pushes into. `CpalPlaybackSink` owns the
+//! `cpal::Stream`, which is `!Send` on Windows, so the sink itself
+//! stays on one thread. Callers interact via `PlaybackHandle`, a
+//! cloneable `Send + Sync` handle that also implements `Flushable` so
+//! it can be registered on a `BargeInController` — triggering a
+//! barge-in clears the queued audio in one atomic swap.
 //!
 //! The sink uses the device's default output config (sample rate,
 //! channel count, sample format). Requesting a specific rate via
@@ -17,6 +18,7 @@
 //! sink is actually running at.
 
 use crate::audio::barge_in::Flushable;
+use crate::audio::io::{AudioSink, PlaybackConfig};
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -24,33 +26,8 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-/// Generic audio sink. Plug-point for any egress: speakers via CPAL, a
-/// Twilio WebSocket write end, a WAV file, a test-only capture buffer.
-///
-/// Must be cheaply shareable (`Send + Sync`) because the engine hands
-/// the same sink to multiple tasks — the event consumer (which pushes
-/// synthesised audio) and the `BargeInController` (which flushes on
-/// interruption).
-pub trait AudioSink: Flushable + Send + Sync + 'static {
-    fn push_frame(&self, frame: &AudioFrame) -> Result<()>;
-    fn sample_rate(&self) -> u32;
-    fn channels(&self) -> u16;
-}
-
-#[derive(Debug, Clone)]
-pub struct PlaybackConfig {
-    pub sample_rate: u32,
-    pub channels: u16,
-}
-
-impl Default for PlaybackConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: 16_000,
-            channels: 1,
-        }
-    }
-}
+// Trait + PlaybackConfig now live in `audio::io::mod`; re-imported
+// above so the impls in this file stay terse.
 
 #[derive(Clone)]
 pub struct PlaybackHandle {

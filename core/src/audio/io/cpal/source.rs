@@ -1,10 +1,11 @@
-//! CPAL-backed audio capture and the generic `AudioSource` trait.
+//! cpal-backed audio capture.
 //!
-//! `AudioSource` is the plug-point for any audio ingress: a microphone
-//! via CPAL, a WebSocket stream from Twilio's `ConversationRelay`, a WAV
-//! file replayed for tests, a synthetic generator. Implementations push
-//! `AudioFrame`s into an mpsc sender that the engine owns.
+//! Implements [`AudioSource`](super::super::AudioSource) — the
+//! cross-platform default. cpal handles WASAPI on Windows, ALSA on
+//! Linux, CoreAudio on macOS (without AEC; for hardware AEC on macOS
+//! see the planned `vpio` backend in the sibling directory).
 
+use crate::audio::io::{AudioDriverConfig, AudioSource};
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -12,47 +13,6 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-
-/// Anything that produces `AudioFrame`s and can be started / stopped.
-///
-/// `AudioSource` is not `Send`-bounded at the trait level because some
-/// concrete implementations (notably CPAL's `Stream` on Windows) are
-/// `!Send`. The engine holds sources on one thread.
-pub trait AudioSource: 'static {
-    /// Begin producing frames. The source takes ownership of the
-    /// sender; frames are `try_send`'d until `stop()` is called, the
-    /// receiver is dropped, or the source naturally ends.
-    fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()>;
-    fn stop(&mut self) -> Result<()>;
-    fn is_capturing(&self) -> bool;
-    /// Native sample rate the source produces at.
-    fn sample_rate(&self) -> u32;
-}
-
-#[derive(Debug, Clone)]
-pub struct AudioDriverConfig {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub buffer_size: usize,
-    /// Linear gain applied to every captured sample before it leaves
-    /// the source. `1.0` is unity (default). Useful when the OS-level
-    /// mic level is already maxed but the device still delivers
-    /// quiet PCM (common on Surface laptops, far-field arrays, USB
-    /// conference mics with built-in AGC). Values above ~6.0 risk
-    /// clipping; the source clamps to `[-1.0, 1.0]` after gain.
-    pub gain: f32,
-}
-
-impl Default for AudioDriverConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: 16_000,
-            channels: 1,
-            buffer_size: 1024,
-            gain: 1.0,
-        }
-    }
-}
 
 pub struct CpalAudioSource {
     device: Device,
