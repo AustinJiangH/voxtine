@@ -9,8 +9,9 @@
 use crate::audio::vad::VadProvider;
 use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, CpalAudioSource, CpalPlaybackSink, Flushable,
-    PlaybackConfig,
+    PlaybackConfig, Resampler,
 };
+use crate::media::AudioFrame;
 use crate::brain_pipeline::BrainPipeline;
 use crate::engine::{AgentHandler, RunningEngine, RunningEngineCore};
 use crate::event::EngineEvent;
@@ -139,23 +140,66 @@ where
                 let sink_for_emit = Arc::clone(&synth_sink);
                 let broadcast_for_emit = synth_broadcast.clone();
                 let mut chunks = 0usize;
+                // Stateful rate-adaptation between TTS native rate
+                // (e.g. 22050 Hz for Piper) and the playback sink
+                // (e.g. 48000 Hz for the cpal default). See
+                // engine.rs::TTS task for the rationale.
+                let sink_rate = sink_for_emit.sample_rate();
+                let mut resampler: Option<(u32, Resampler)> = None;
                 let synth_result = tts.synthesize_stream(&text, &mut |frame| {
                     if barge_for_emit.generation() != turn_id {
                         return false;
                     }
-                    if let Err(e) = sink_for_emit.push_frame(&frame) {
+
+                    let out_frame = if frame.sample_rate == sink_rate {
+                        frame
+                    } else {
+                        let src_rate = frame.sample_rate;
+                        let need_rebuild = resampler
+                            .as_ref()
+                            .map_or(true, |(r, _)| *r != src_rate);
+                        if need_rebuild {
+                            match Resampler::new(src_rate, sink_rate) {
+                                Ok(r) => resampler = Some((src_rate, r)),
+                                Err(e) => {
+                                    log::warn!(
+                                        "tts resampler init failed ({src_rate}→{sink_rate}): {e}"
+                                    );
+                                    return false;
+                                }
+                            }
+                        }
+                        let (_, rs) = resampler.as_mut().unwrap();
+                        let samples = rs.process(&frame.samples);
+                        if samples.is_empty() {
+                            return true;
+                        }
+                        AudioFrame::new_mono(samples, sink_rate)
+                    };
+
+                    let pushed_samples = out_frame.samples.len();
+                    let pushed_duration_ms = out_frame.duration().as_millis() as u32;
+                    if let Err(e) = sink_for_emit.push_frame(&out_frame) {
                         log::warn!("tts frame rejected: {e}");
                         return false;
                     }
                     chunks += 1;
                     let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
                         turn_id,
-                        samples: frame.samples.len(),
-                        duration_ms: frame.duration().as_millis() as u32,
+                        samples: pushed_samples,
+                        duration_ms: pushed_duration_ms,
                         at: Instant::now(),
                     });
                     true
                 });
+                // Drain the filter delay line at EOS.
+                if let Some((_, mut rs)) = resampler {
+                    let tail = rs.flush();
+                    if !tail.is_empty() && barge_for_emit.generation() == turn_id {
+                        let tail_frame = AudioFrame::new_mono(tail, sink_rate);
+                        let _ = sink_for_emit.push_frame(&tail_frame);
+                    }
+                }
                 match synth_result {
                     Ok(()) if chunks > 0 => {
                         let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
