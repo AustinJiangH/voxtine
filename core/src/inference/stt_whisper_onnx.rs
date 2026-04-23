@@ -886,11 +886,15 @@ impl SttProvider for WhisperOnnxEngine {
         // instead of "I already told you that one" truncation we
         // observed in the field.
         //
-        // 200 ms of pre-roll is generous enough to capture the
-        // onset across speakers + ambient noise levels, while still
-        // small enough that any pre-speech silence at the head is
-        // shorter than Whisper's natural silence-handling tolerance.
-        const PRE_ROLL_SAMPLES: usize = 3_200; // 200 ms @ 16 kHz
+        // 400 ms of pre-roll. 200 ms was the first cut, which fixed
+        // blatant single-phoneme truncation but was still dropping
+        // leading discourse markers like "Can you", "Tell me",
+        // "Could you" — a natural 2-syllable opener is ~300-400 ms,
+        // longer than our cushion by the time VAD hysteresis has
+        // taken its ~100 ms bite out of the head. 400 ms covers
+        // those cleanly; any pre-speech silence that sneaks in is
+        // well within Whisper's natural silence-handling tolerance.
+        const PRE_ROLL_SAMPLES: usize = 6_400; // 400 ms @ 16 kHz
         self.start_idx = self.audio_buffer.len().saturating_sub(PRE_ROLL_SAMPLES);
     }
 
