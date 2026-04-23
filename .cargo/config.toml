@@ -9,6 +9,29 @@ CFLAGS = "-utf-8"
 CXXFLAGS = "-utf-8"
 
 # ---------------------------------------------------------------------
+# DirectML / system ORT setup.
+# ---------------------------------------------------------------------
+# Enabling the `gpu-directml` Cargo feature makes `ort-sys` link
+# against a pre-existing ONNX Runtime install instead of pyke's
+# prebuilt (which doesn't include the DirectML EP). We point it at
+# the Microsoft-published `Microsoft.ML.OnnxRuntime.DirectML` 1.24.2
+# NuGet package, extracted under the platform cache dir.
+#
+# These vars are harmless when `gpu-directml` is OFF — `ort-sys`
+# only consults them when ORT_STRATEGY=system. Cargo also lets the
+# parent shell override (`cargo` env precedence: process env wins
+# over config), so a developer with a different ORT install can
+# point ORT_LIB_LOCATION elsewhere without editing this file.
+#
+# At runtime, the .exe needs to find `onnxruntime.dll` and
+# `onnxruntime_providers_shared.dll`. Cargo doesn't auto-copy DLLs
+# next to the binary; copy them manually after build, or add a
+# build.rs if this becomes a frequent pain point. `DirectML.dll`
+# itself ships with Windows (10 1903+) at C:\Windows\System32\.
+ORT_STRATEGY = "system"
+ORT_LIB_LOCATION = "C:\\Users\\ab12a\\AppData\\Local\\voixtin\\Cache\\onnxruntime-directml\\1.24.2\\extracted\\runtimes\\win-x64\\native"
+
+# ---------------------------------------------------------------------
 # Convenience aliases. llama.cpp's native compile is ~3–5 minutes on
 # a cold MSVC cache, so most day-to-day iteration should stay on the
 # default feature set (mock LLM + ONNX Whisper STT) and only pull the
@@ -35,3 +58,12 @@ c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts
 cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro --all-targets"
 demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
 demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro"
+
+# DirectML variants. Pre-flight: after a fresh `cargo build`, run
+#   powershell -File scripts\install-ort-dlls.ps1
+# so onnxruntime.dll lands next to the executable (Windows otherwise
+# finds the older System32 copy first, which fails with
+# STATUS_STACK_BUFFER_OVERRUN at session init). The script is
+# idempotent + cheap to re-run after every build.
+demo-gpu  = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,gpu-directml"
+t-gpu     = "test --release -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,gpu-directml"
