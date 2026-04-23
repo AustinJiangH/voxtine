@@ -323,12 +323,40 @@ impl KokoroTts {
         };
         let g2p = misaki_rs::G2P::new(lang);
 
-        Ok(Self {
+        let mut engine = Self {
             session,
             style,
             config,
             g2p,
-        })
+        };
+
+        // Pre-warm the ORT session with a synthetic synthesis. First
+        // calls pay the BFCArena allocation cost (~3–5 s on CPU for
+        // the int8 quantised Kokoro; later calls reuse the arena).
+        // Paying it at engine construction hides the cost from the
+        // conversational loop, where a 3 s wait between LLM finish
+        // and audio start is the single biggest latency contributor
+        // the user hears. The warmup's output is discarded.
+        let warmup_started = std::time::Instant::now();
+        match engine.run_once("The quick brown fox jumps over the lazy dog.") {
+            Ok(_) => {
+                tracing::info!(
+                    ms = warmup_started.elapsed().as_millis() as u64,
+                    "tts-kokoro: warmup complete"
+                );
+            }
+            Err(e) => {
+                // Warmup failure isn't fatal — the engine loaded OK,
+                // we just couldn't synth. Real synth calls will hit
+                // the same error if there's a problem.
+                tracing::warn!(
+                    error = %e,
+                    "tts-kokoro: warmup synth failed (engine still usable, first real call will re-try)"
+                );
+            }
+        }
+
+        Ok(engine)
     }
 
     /// Phonemise `text` via misaki-rs, then map to Kokoro token IDs.
