@@ -8,7 +8,7 @@
 
 use crate::config::resolver::ModelResolver;
 #[cfg(feature = "llm-llama-cpp")]
-use crate::inference::llama_cpp::{LlamaCppConfig, LlamaCppEngine, DEFAULT_SEED};
+use crate::inference::llm::llama_cpp::{LlamaCppConfig, LlamaCppEngine, DEFAULT_SEED};
 use crate::inference::llm::{
     Capabilities, GenerationRequest, LlmConfig, LlmEvent, LlmProvider, MistralEngine,
 };

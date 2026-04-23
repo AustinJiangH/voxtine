@@ -1,15 +1,17 @@
+//! Inference backends — STT, TTS, LLM, and the high-level Brain.
+//!
+//! Each capability has its own subdirectory with a `provider.rs`
+//! defining the trait + shared types and one file per concrete
+//! backend. The `mod.rs` for each capability re-exports the trait
+//! types so callers can write `crate::inference::llm::LlmProvider`
+//! without caring whether the implementation lives in `llm/provider.rs`
+//! or `llm/llama_cpp.rs`.
+//!
+//! Adding a new backend: drop a file in the appropriate subdir,
+//! gate it behind a Cargo feature, register it in the subdir's
+//! `mod.rs`. No changes here required.
+
 pub mod brain;
-#[cfg(feature = "llm-llama-cpp")]
-pub mod llama_cpp;
 pub mod llm;
 pub mod stt;
-pub mod stt_worker;
-#[cfg(feature = "stt-whisper-cpp")]
-pub mod stt_whisper_cpp;
-#[cfg(feature = "stt-whisper-onnx")]
-pub mod stt_whisper_onnx;
 pub mod tts;
-#[cfg(feature = "tts-kokoro")]
-pub mod tts_kokoro;
-#[cfg(feature = "tts-piper")]
-pub mod tts_piper;

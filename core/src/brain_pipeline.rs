@@ -18,7 +18,7 @@ use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::brain::Brain;
 use crate::inference::llm::FinishReason;
 use crate::inference::stt::SttProvider;
-use crate::inference::stt_worker::{self, SttCommand, SttResult};
+use crate::inference::stt::worker::{self, SttCommand, SttResult};
 use crate::media::{AudioFrame, TokenFrame};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
@@ -96,7 +96,7 @@ where
             .stt
             .take()
             .expect("BrainPipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = worker::spawn(stt, 256, 16);
 
         loop {
             tokio::select! {

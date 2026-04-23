@@ -6,9 +6,9 @@ use crate::media::AudioFrame;
 use anyhow::Result;
 
 #[cfg(feature = "tts-kokoro")]
-use crate::inference::tts_kokoro::{KokoroConfig, KokoroTts};
+use crate::inference::tts::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "tts-piper")]
-use crate::inference::tts_piper::{PiperConfig, PiperTts};
+use crate::inference::tts::piper::{PiperConfig, PiperTts};
 
 pub enum TtsBackend {
     /// Sine-tone dev placeholder.

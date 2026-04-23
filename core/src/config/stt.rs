@@ -22,10 +22,10 @@ use anyhow::Result;
 use crate::inference::stt::SttConfig;
 
 #[cfg(feature = "stt-whisper-cpp")]
-use crate::inference::stt_whisper_cpp::WhisperEngine;
+use crate::inference::stt::whisper_cpp::WhisperEngine;
 
 #[cfg(feature = "stt-whisper-onnx")]
-use crate::inference::stt_whisper_onnx::WhisperOnnxEngine;
+use crate::inference::stt::whisper_onnx::WhisperOnnxEngine;
 
 pub enum SttBackend {
     /// Stub that returns a canned transcript. For smoke tests and

@@ -4,7 +4,7 @@ use crate::inference::llm::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, ToolCall,
 };
 use crate::inference::stt::SttProvider;
-use crate::inference::stt_worker::{self, SttCommand, SttResult};
+use crate::inference::stt::worker::{self, SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -251,7 +251,7 @@ where
             .stt
             .take()
             .expect("Pipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = worker::spawn(stt, 256, 16);
 
         loop {
             tokio::select! {
