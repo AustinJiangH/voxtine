@@ -298,16 +298,37 @@ where
             PartialDue,
         }
 
-        // Forward the audio to the worker for buffering FIRST so the
-        // utterance buffer sees every frame regardless of state-machine
-        // outcome. `try_send` would lose frames under back-pressure;
-        // we rely on the 256-deep channel to absorb worst-case jitter.
-        if stt_cmd_tx
-            .send(SttCommand::PushAudio(frame.clone()))
-            .await
-            .is_err()
-        {
-            return Err(anyhow::anyhow!("stt worker channel closed"));
+        // Forward the audio to the worker for buffering. `try_send` is
+        // deliberate: the worker drains commands serially, so an
+        // in-flight Transcribe (which runs to completion on the
+        // blocking pool) will hold up PushAudio drains for the duration
+        // of the inference. Under `.send(…).await` that backpressure
+        // propagates straight into the audio loop — `vad.process()`
+        // stops being called, heartbeats stop, and barge-in cannot
+        // fire. Field-observed symptom: 30+ seconds of wedged audio
+        // ingress while the bot is speaking over a long response.
+        //
+        // Dropping frames here is safe:
+        //   * The STT engine's audio_buffer will be missing ~10 ms of
+        //     samples per drop, but speech is highly redundant at that
+        //     scale — Whisper's transcripts remain stable.
+        //   * The 200 ms pre-roll cushion in `set_start_offset` gives
+        //     the next utterance plenty of runway even if a handful of
+        //     frames were dropped right before SpeechStarted.
+        //   * A `Closed` error (the other try_send failure) still
+        //     propagates and tears down the pipeline the same as the
+        //     previous `.await` behaviour.
+        use tokio::sync::mpsc::error::TrySendError;
+        match stt_cmd_tx.try_send(SttCommand::PushAudio(frame.clone())) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // Use trace so the usual dialogue flow doesn't spam,
+                // but the drops are inspectable when debugging.
+                tracing::trace!("stt worker cmd channel full; dropping audio frame");
+            }
+            Err(TrySendError::Closed(_)) => {
+                return Err(anyhow::anyhow!("stt worker channel closed"));
+            }
         }
 
         let (decision, vad_probability) = {
