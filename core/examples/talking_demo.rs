@@ -309,13 +309,20 @@ impl AgentHandler for DemoHandler {
         let fmt_ms = |d: Option<std::time::Duration>| -> String {
             d.map_or_else(|| "—".into(), |d| format!("{} ms", d.as_millis()))
         };
+        let kv_summary = match (m.prompt_tokens_reused, m.prompt_tokens_new) {
+            (Some(r), Some(n)) if r + n > 0 => {
+                let ratio = (r as f32) / ((r + n) as f32);
+                format!(" | KV {r} reused / {n} new ({:.0}% cached)", ratio * 100.0)
+            }
+            _ => String::new(),
+        };
         tracing::info!(
             target: "talking_demo",
             turn = m.turn_id,
             ttft = %fmt_ms(m.llm_ttft),
             first_sentence = %fmt_ms(m.llm_first_sentence),
             llm_total_ms = m.llm_total.as_millis() as u64,
-            "⏱  turn metrics"
+            "⏱  turn metrics{kv_summary}"
         );
     }
 }
@@ -477,14 +484,74 @@ async fn main() -> Result<()> {
         eprintln!("  input device hint: {name:?}");
     }
 
+    // Conversation lifecycle: manual-start by default so the demo
+    // behaves like a real "call" — no mic work until the user explicitly
+    // starts. Set `VOIXTIN_DEMO_AUTOSTART=1` for the historical
+    // immediately-hot behaviour (useful when piping input from a script).
+    let auto_start = env::var("VOIXTIN_DEMO_AUTOSTART").ok().is_some();
+
     let builder = cfg.build_direct().context("building engine")?;
+    let builder = if auto_start {
+        builder
+    } else {
+        builder.with_manual_start()
+    };
     let engine = builder
         .cpal_with_input(capture, PlaybackConfig::default(), input_device.as_deref())
         .context("configuring audio defaults")?
         .run(DemoHandler)?;
 
-    eprintln!("engine running — speak into the default mic. Ctrl-C to exit.");
-    eprintln!("(tip: wear headphones — no AEC yet)");
+    if auto_start {
+        eprintln!("engine running (auto-start) — speak into the default mic.");
+    } else {
+        eprintln!();
+        eprintln!("engine running — paused. Commands (type + ENTER):");
+        eprintln!("  s   start the call");
+        eprintln!("  e   end the call (clears history + KV cache)");
+        eprintln!("  q   shutdown");
+        eprintln!("(tip: wear headphones — no AEC yet)");
+    }
 
-    engine.wait().await
+    // Stdin command loop + engine lifetime: the engine's surface
+    // methods (`start_conversation`, `end_conversation`) take `&self`,
+    // but `wait()` takes `self` — so we can't hold `&engine` inside a
+    // select arm that also wants to call `engine.wait()`. Instead the
+    // main task keeps ownership and handles stdin directly; Ctrl-C is
+    // observed via a parallel `tokio::signal::ctrl_c()` future.
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n⏻  ctrl-c — shutting down");
+                break;
+            }
+            line = lines.next_line() => {
+                let Some(raw) = line.context("reading stdin")? else { break };
+                let cmd = raw.trim().to_ascii_lowercase();
+                if cmd.is_empty() {
+                    continue;
+                }
+                match cmd.chars().next().unwrap_or(' ') {
+                    's' => {
+                        engine.start_conversation().await?;
+                        eprintln!("▶  call started — speak");
+                    }
+                    'e' => {
+                        engine.end_conversation().await?;
+                        eprintln!("⏹  call ended — history + KV cache cleared");
+                    }
+                    'q' => {
+                        eprintln!("⏻  shutting down");
+                        break;
+                    }
+                    _ => {
+                        eprintln!("unknown command {cmd:?}; use s / e / q");
+                    }
+                }
+            }
+        }
+    }
+    engine.shutdown()?;
+    Ok(())
 }

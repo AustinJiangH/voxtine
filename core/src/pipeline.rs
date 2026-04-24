@@ -30,6 +30,31 @@ pub struct ToolResultSubmission {
 /// `AgentContext` and to the pipeline's tool-dispatch helper.
 pub type ToolResultBus = broadcast::Sender<ToolResultSubmission>;
 
+/// Control command sent from the engine surface (or a UI "start call" /
+/// "end call" button) to the running pipeline. Received on a dedicated
+/// channel inside `run_loop` so it can't be starved by audio flow.
+#[derive(Debug, Clone)]
+pub enum ConversationCommand {
+    /// Mark the conversation as active. Audio starts driving the VAD /
+    /// STT / LLM / TTS flow. No history is touched — calling `Start`
+    /// mid-conversation is a no-op.
+    Start,
+    /// End the current conversation cleanly:
+    /// 1. Trigger barge-in so any in-flight LLM/TTS turn drops its work.
+    /// 2. Clear rolling conversation history.
+    /// 3. Call `LlmProvider::reset_conversation()` so the backend drops
+    ///    its KV cache (no leftover tokens from the ended conversation
+    ///    polluting the next one).
+    /// 4. Mark the conversation inactive — audio is drained but no VAD
+    ///    / STT / LLM work happens until `Start` fires again.
+    End,
+}
+
+/// Sender handle for conversation commands. Held by the engine surface
+/// so start/end can fire from the application without touching the
+/// Pipeline directly.
+pub type ConversationCommandSender = mpsc::Sender<ConversationCommand>;
+
 /// Minimum interval between partial-transcript runs (design doc cadence).
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -58,6 +83,15 @@ pub struct TurnMetrics {
     /// Why the LLM stopped — EOS, max tokens, error. (Aborted turns
     /// don't reach the metrics emit point.)
     pub finish_reason: Option<FinishReason>,
+    /// Number of prompt tokens the backend reused from its KV cache
+    /// (via longest-common-prefix). `None` for backends that don't
+    /// emit `LlmEvent::PromptProcessed` (the mock, for instance).
+    /// On turn 1 expect ~0 (no history to reuse); on turn N+1 expect
+    /// ~everything except the new user message.
+    pub prompt_tokens_reused: Option<usize>,
+    /// Number of prompt tokens the backend actually decoded this turn.
+    /// Pairs with `prompt_tokens_reused` to tell you the reuse ratio.
+    pub prompt_tokens_new: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +228,18 @@ where
     /// `None` = unbounded; the caller is responsible for staying inside
     /// the model's context window.
     history_limit: Option<usize>,
+    /// Whether the conversation is currently active. When false, audio
+    /// frames are drained (so the cpal channel doesn't backpressure)
+    /// but VAD / STT / LLM / TTS work is skipped entirely. Defaults to
+    /// true to preserve the auto-start behaviour existing tests + demos
+    /// rely on; opt into deferred-start via `EngineBuilder::with_manual_start`.
+    conversation_active: bool,
+    /// Control-command receiver paired with the sender held by the
+    /// engine. `None` when the pipeline is used directly (in-crate
+    /// tests, bespoke integrations); the engine builder always wires a
+    /// channel. Drained inside `run_loop` so `Start` / `End` commands
+    /// arrive promptly regardless of audio flow.
+    conv_rx: Option<mpsc::Receiver<ConversationCommand>>,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -225,7 +271,27 @@ where
             sampling: SamplingParams::default(),
             history: Arc::new(StdMutex::new(Vec::new())),
             history_limit: None,
+            conversation_active: true,
+            conv_rx: None,
         }
+    }
+
+    /// Wire a conversation control channel. The engine builder calls
+    /// this when constructing the pipeline; direct callers (tests,
+    /// bespoke integrations) can skip it and the pipeline will run in
+    /// the historical "always active" mode.
+    ///
+    /// `start_active` controls the initial state: `true` mirrors the
+    /// pre-lifecycle behaviour (audio drives the pipeline immediately);
+    /// `false` defers all voice work until a `Start` command arrives.
+    pub fn with_conversation_control(
+        mut self,
+        rx: mpsc::Receiver<ConversationCommand>,
+        start_active: bool,
+    ) -> Self {
+        self.conv_rx = Some(rx);
+        self.conversation_active = start_active;
+        self
     }
 
     /// Opt out of speculative LLM on partial transcripts. Useful for
@@ -299,9 +365,37 @@ where
             .expect("Pipeline::run_loop called twice on the same instance");
         let (stt_cmd_tx, mut stt_result_rx) = worker::spawn(stt, 256, 16);
 
+        // Take the conversation-command receiver out of self so we can
+        // select on it without holding a mutable borrow. If the pipeline
+        // wasn't wired with a control channel, we skip that select arm
+        // via `std::future::pending()` so the loop just waits on audio +
+        // STT like before.
+        let mut conv_rx = self.conv_rx.take();
+
         loop {
             tokio::select! {
                 biased;
+                // Conversation commands win over audio. Without this,
+                // a Start arriving concurrently with a burst of frames
+                // would be processed after the frames, and those frames
+                // would be dropped as "inactive" instead of driving the
+                // just-started conversation. Commands are rare (one per
+                // user intent, not per audio frame) so giving them
+                // priority costs ~nothing.
+                maybe_cmd = conv_recv(&mut conv_rx) => {
+                    match maybe_cmd {
+                        Some(ConversationCommand::Start) => self.handle_start_conversation(),
+                        Some(ConversationCommand::End) => {
+                            self.handle_end_conversation().await;
+                        }
+                        None => {
+                            // Channel closed — engine dropped its sender.
+                            // Fall back to the "no control" behaviour for
+                            // the rest of the loop.
+                            conv_rx = None;
+                        }
+                    }
+                }
                 maybe_frame = audio_rx.recv() => {
                     let Some(frame) = maybe_frame else { break };
                     if self.handle_audio_frame(frame, &stt_cmd_tx).await.is_err() {
@@ -324,6 +418,59 @@ where
         Ok(())
     }
 
+    /// Handle `ConversationCommand::Start`. Idempotent — calling while
+    /// already active is a no-op. Doesn't touch history (that's the
+    /// responsibility of `End`), so it's safe to start/stop/start the
+    /// same conversation without losing context.
+    fn handle_start_conversation(&mut self) {
+        if self.conversation_active {
+            return;
+        }
+        self.conversation_active = true;
+        log::info!("pipeline: conversation started");
+    }
+
+    /// Handle `ConversationCommand::End`. Aborts any in-flight turn,
+    /// clears history, resets the LLM backend's KV cache, and marks the
+    /// pipeline inactive so subsequent audio frames are drained but not
+    /// processed. Also resets per-turn state (speculation, partial
+    /// tracking, the VAD speaking flag) so the next `Start` begins from
+    /// a clean slate.
+    async fn handle_end_conversation(&mut self) {
+        if !self.conversation_active {
+            return;
+        }
+        log::info!("pipeline: ending conversation — clearing history + KV cache");
+
+        // 1. Trigger barge-in so any in-flight LLM / TTS turn drops work
+        //    and downstream sinks flush.
+        self.barge_in.trigger();
+        self.abort_speculation();
+
+        // 2. Reset per-turn transient state. Without this, stale
+        //    `pending_final` / `partial_in_flight` could corrupt the
+        //    next conversation's first turn.
+        self.is_user_speaking = false;
+        self.last_partial_at = None;
+        self.last_partial_text = None;
+        self.last_partial_changed_at = None;
+        self.partial_in_flight = false;
+        self.pending_final = None;
+        self.current_turn = None;
+
+        // 3. Drop every message in rolling history — the next
+        //    conversation starts from system-prompt + first user turn.
+        self.history.lock().unwrap().clear();
+
+        // 4. Reset the backend's conversational state. For llama.cpp
+        //    that drops the KV cache so the next turn's prompt decodes
+        //    from scratch (no leftover tokens from the ended
+        //    conversation polluting prefix matching).
+        self.llm.lock().await.reset_conversation();
+
+        self.conversation_active = false;
+    }
+
     /// Audio-side handler: VAD + state machine + command emission.
     /// MUST stay cheap; everything expensive runs on the worker.
     async fn handle_audio_frame(
@@ -331,6 +478,22 @@ where
         frame: AudioFrame,
         stt_cmd_tx: &mpsc::Sender<SttCommand>,
     ) -> Result<()> {
+        // Conversation inactive: drain the frame but don't touch VAD,
+        // the STT worker, or the audio-driven state machine. Dropping
+        // on the floor is correct here — there's no downstream work to
+        // do, and we MUST keep reading from `audio_rx` or the cpal
+        // source's bounded channel would backpressure the OS callback.
+        if !self.conversation_active {
+            // Track for observability: if the audio loop is "running"
+            // but we're silently dropping, the trace tells us that at
+            // the TRACE level without spamming INFO-level logs.
+            tracing::trace!(
+                "pipeline: dropping audio frame — conversation inactive"
+            );
+            let _ = frame;
+            let _ = stt_cmd_tx;
+            return Ok(());
+        }
         // Decision is computed under the VAD lock, then the guard is
         // dropped before any self-mutating work runs. This keeps the
         // borrow checker happy when calling `&mut self` helpers like
@@ -675,6 +838,8 @@ where
         let stt_final_latency_slot = Arc::new(StdMutex::new(Duration::ZERO));
         let first_token_at = Arc::new(StdMutex::new(None));
         let first_sentence_at = Arc::new(StdMutex::new(None));
+        let prompt_token_slot: Arc<StdMutex<Option<(usize, usize)>>> =
+            Arc::new(StdMutex::new(None));
         let decision = Arc::new(Notify::new());
 
         // Build the request from history + the speculative user message.
@@ -713,6 +878,7 @@ where
             decision: decision.clone(),
             history: self.history.clone(),
             history_limit: self.history_limit,
+            prompt_token_slot: prompt_token_slot.clone(),
             user_message,
         });
 
@@ -799,6 +965,12 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         let mut first_sentence_at: Option<Instant> = None;
         let mut assistant_text_so_far = String::new();
         let mut pending_calls: Vec<ToolCall> = Vec::new();
+        // KV-reuse counters. Accumulate across in-turn continuations —
+        // tool dispatch fires `generate_stream` again, and each invocation
+        // emits its own `PromptProcessed`. We sum them so TurnMetrics
+        // reflects the whole turn's cost, not just the final continuation.
+        let mut prompt_tokens_reused: Option<usize> = None;
+        let mut prompt_tokens_new: Option<usize> = None;
         // Structured per-turn segments: each in-turn tool dispatch
         // produces an `assistant_with_tool_calls` segment + one
         // `tool` segment per call. The final assistant reply (if any)
@@ -814,6 +986,15 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                     return;
                 }
                 let pipe_event = match event {
+                    LlmEvent::PromptProcessed { reused_tokens, new_tokens } => {
+                        // Sum across continuations; see comment at the
+                        // accumulator declaration.
+                        *prompt_tokens_reused.get_or_insert(0) += reused_tokens;
+                        *prompt_tokens_new.get_or_insert(0) += new_tokens;
+                        // Not surfaced as a PipelineEvent — the numbers
+                        // land in TurnMetrics at the turn's end.
+                        continue;
+                    }
                     LlmEvent::Token(t) => {
                         if first_token_at.is_none() {
                             first_token_at = Some(t.emitted_at);
@@ -915,6 +1096,8 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                             FinishReason::Error(format!(
                                                 "tool continuation launch failed: {e}"
                                             )),
+                                            prompt_tokens_reused,
+                                            prompt_tokens_new,
                                         )
                                         .await;
                                         return;
@@ -936,6 +1119,8 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                         first_sentence_at,
                                         speculation_hit,
                                         FinishReason::Error("tool call timed out".into()),
+                                        prompt_tokens_reused,
+                                        prompt_tokens_new,
                                     )
                                     .await;
                                     return;
@@ -981,6 +1166,8 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                             first_sentence_at,
                             speculation_hit,
                             reason,
+                            prompt_tokens_reused,
+                            prompt_tokens_new,
                         )
                         .await;
                         return;
@@ -1037,6 +1224,18 @@ async fn await_tool_results(
         }
     }
     ToolDispatchOutcome::Complete(results)
+}
+
+/// Await a conversation command, falling back to `pending()` when the
+/// pipeline wasn't wired with a control channel. Pulled out into its
+/// own helper so the `tokio::select!` arm stays a single expression.
+async fn conv_recv(
+    rx: &mut Option<mpsc::Receiver<ConversationCommand>>,
+) -> Option<ConversationCommand> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Build a `GenerationRequest` from rolling history + a fresh user
@@ -1158,6 +1357,8 @@ async fn emit_finished_with_metrics(
     first_sentence_at: Option<Instant>,
     speculation_hit: Option<bool>,
     reason: FinishReason,
+    prompt_tokens_reused: Option<usize>,
+    prompt_tokens_new: Option<usize>,
 ) {
     let now = Instant::now();
     let _ = event_tx
@@ -1177,6 +1378,8 @@ async fn emit_finished_with_metrics(
         llm_total: now.saturating_duration_since(speech_ended_at),
         speculation_hit,
         finish_reason: Some(reason),
+        prompt_tokens_reused,
+        prompt_tokens_new,
     };
     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }
@@ -1203,6 +1406,10 @@ struct SpeculationForwarderArgs {
     history: Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
     user_message: Message,
+    /// Captured prompt-reuse counts from `LlmEvent::PromptProcessed`.
+    /// Speculation only fires `generate_stream` once so a single
+    /// `(reused, new)` pair is sufficient — no accumulator needed.
+    prompt_token_slot: Arc<StdMutex<Option<(usize, usize)>>>,
 }
 
 /// The forwarder has two phases: Buffering (before commit/abort) and
@@ -1229,6 +1436,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
         history,
         history_limit,
         user_message,
+        prompt_token_slot,
     } = args;
 
     tokio::spawn(async move {
@@ -1302,6 +1510,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                 &stt_final_latency_slot,
                                 &first_token_at,
                                 &first_sentence_at,
+                                &prompt_token_slot,
                                 &controller,
                                 &history,
                                 history_limit,
@@ -1318,7 +1527,9 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                     // Record first-time stamps regardless of commit state.
                     // Also accumulate token text — we need the full
                     // assistant reply for history if the run commits and
-                    // finishes naturally.
+                    // finishes naturally. PromptProcessed arrives before
+                    // the first token; stash it so `emit_finished` can
+                    // stamp TurnMetrics.
                     match &event {
                         LlmEvent::Token(t) => {
                             let mut slot = first_token_at.lock().unwrap();
@@ -1332,6 +1543,13 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                             if slot.is_none() {
                                 *slot = Some(s.emitted_at);
                             }
+                        }
+                        LlmEvent::PromptProcessed { reused_tokens, new_tokens } => {
+                            *prompt_token_slot.lock().unwrap() =
+                                Some((*reused_tokens, *new_tokens));
+                            // Don't forward / buffer: this event is
+                            // pipeline-internal metadata, not a token.
+                            continue;
                         }
                         _ => {}
                     }
@@ -1395,6 +1613,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                     &stt_final_latency_slot,
                                     &first_token_at,
                                     &first_sentence_at,
+                                    &prompt_token_slot,
                                     reason,
                                 )
                                 .await;
@@ -1427,6 +1646,7 @@ async fn commit_and_drain(
     stt_final_latency_slot: &Arc<StdMutex<Duration>>,
     first_token_at: &Arc<StdMutex<Option<Instant>>>,
     first_sentence_at: &Arc<StdMutex<Option<Instant>>>,
+    prompt_token_slot: &Arc<StdMutex<Option<(usize, usize)>>>,
     controller: &BargeInController,
     history: &Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
@@ -1445,6 +1665,10 @@ async fn commit_and_drain(
     for ev in drained {
         if let LlmEvent::Token(t) = &ev {
             assistant_text.push_str(&t.text);
+        }
+        if let LlmEvent::PromptProcessed { reused_tokens, new_tokens } = &ev {
+            *prompt_token_slot.lock().unwrap() = Some((*reused_tokens, *new_tokens));
+            continue;
         }
         if let LlmEvent::Finished { reason } = ev {
             finish_reason = Some(reason);
@@ -1470,12 +1694,14 @@ async fn commit_and_drain(
             stt_final_latency_slot,
             first_token_at,
             first_sentence_at,
+            prompt_token_slot,
             reason,
         )
         .await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_finished(
     event_tx: &mpsc::Sender<PipelineEvent>,
     turn_id: u64,
@@ -1484,6 +1710,7 @@ async fn emit_finished(
     stt_final_latency_slot: &Arc<StdMutex<Duration>>,
     first_token_at: &Arc<StdMutex<Option<Instant>>>,
     first_sentence_at: &Arc<StdMutex<Option<Instant>>>,
+    prompt_token_slot: &Arc<StdMutex<Option<(usize, usize)>>>,
     reason: FinishReason,
 ) {
     let now = Instant::now();
@@ -1497,6 +1724,10 @@ async fn emit_finished(
         .lock()
         .unwrap()
         .map(|t| t.saturating_duration_since(speech_ended_at));
+    let (prompt_reused, prompt_new) = match *prompt_token_slot.lock().unwrap() {
+        Some((r, n)) => (Some(r), Some(n)),
+        None => (None, None),
+    };
     let _ = event_tx
         .send(PipelineEvent::LlmFinished {
             at: now,
@@ -1514,6 +1745,8 @@ async fn emit_finished(
         llm_total: now.saturating_duration_since(speech_ended_at),
         speculation_hit: Some(true),
         finish_reason: Some(reason),
+        prompt_tokens_reused: prompt_reused,
+        prompt_tokens_new: prompt_new,
     };
     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }
@@ -1535,6 +1768,9 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
             at: Instant::now(),
             turn_id,
         }),
+        // PromptProcessed is pipeline-internal metadata — captured into
+        // TurnMetrics directly, not re-emitted to subscribers.
+        LlmEvent::PromptProcessed { .. } => None,
         LlmEvent::Finished { .. } => None,
     }
 }
@@ -2784,6 +3020,205 @@ mod tests {
         );
 
         drop(audio_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    // ---- Conversation lifecycle tests ------------------------------------
+
+    /// LLM that counts how many times `reset_conversation` was called.
+    /// Used by the lifecycle tests to assert End actually propagates to
+    /// the backend's KV-clear hook.
+    struct ResetCountingLlm {
+        reset_count: Arc<AtomicUsize>,
+        inner_reply: String,
+    }
+    impl LlmProvider for ResetCountingLlm {
+        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+            mock_capabilities("ResetCountingLlm")
+        }
+        fn generate_stream(
+            &mut self,
+            _request: GenerationRequest,
+            tx: mpsc::Sender<LlmEvent>,
+            _abort: Arc<AtomicBool>,
+        ) -> Result<()> {
+            let reply = self.inner_reply.clone();
+            tokio::spawn(async move {
+                tx.send(LlmEvent::Token(TokenFrame::now(reply))).await.ok();
+                tx.send(LlmEvent::Finished {
+                    reason: FinishReason::EndOfStream,
+                })
+                .await
+                .ok();
+            });
+            Ok(())
+        }
+        fn reset_conversation(&mut self) {
+            self.reset_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// When the pipeline is wired with a control channel AND
+    /// `start_active: false`, audio frames must be drained but not
+    /// processed — VAD never runs, STT worker never gets a PushAudio.
+    /// This is the safety check for the "mic light off until start"
+    /// behaviour that `EngineBuilder::with_manual_start` promises.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_with_manual_start_drops_audio_until_start() {
+        let vad_count = Arc::new(AtomicUsize::new(0));
+        let inner_vad = ToggleMockVad { is_speech: true };
+        let vad = CountingVad {
+            inner: inner_vad,
+            count: vad_count.clone(),
+        };
+        let (conv_tx, conv_rx) = mpsc::channel::<ConversationCommand>(4);
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(vad, MockStt, MockLlm, tx)
+            .with_speculation(false)
+            .with_conversation_control(conv_rx, false);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
+        let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok() });
+
+        // Push 20 frames while "inactive". VAD must never see them.
+        for _ in 0..20 {
+            audio_tx.send(frame(512)).await.unwrap();
+        }
+        // Drain pipeline events — there shouldn't be any voice-side
+        // events, just confirmation that nothing's happening.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let events = drain(&mut rx, Duration::from_millis(50)).await;
+        assert!(
+            events.is_empty(),
+            "expected no pipeline events while inactive, got {events:?}"
+        );
+        assert_eq!(
+            vad_count.load(Ordering::Relaxed),
+            0,
+            "VAD must not run when conversation is inactive"
+        );
+
+        // Now start. Further frames should drive VAD.
+        conv_tx.send(ConversationCommand::Start).await.unwrap();
+        for _ in 0..5 {
+            audio_tx.send(frame(512)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            vad_count.load(Ordering::Relaxed) > 0,
+            "VAD must run after Start command"
+        );
+
+        drop(audio_tx);
+        drop(conv_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    /// `ConversationCommand::End` must clear pipeline history, call
+    /// `LlmProvider::reset_conversation()` on the backend, and mark the
+    /// pipeline inactive so subsequent audio drops again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_end_clears_history_and_calls_reset() {
+        let reset_count = Arc::new(AtomicUsize::new(0));
+        let llm = ResetCountingLlm {
+            reset_count: reset_count.clone(),
+            inner_reply: "ack".into(),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec!["hi".into()])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (conv_tx, conv_rx) = mpsc::channel::<ConversationCommand>(4);
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false)
+            .with_conversation_control(conv_rx, true);
+        let history_handle = pipeline.history.clone();
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(history_handle.lock().unwrap().len(), 2, "one turn → 2 msgs");
+        assert_eq!(
+            reset_count.load(Ordering::Relaxed),
+            0,
+            "reset must not have fired yet"
+        );
+
+        conv_tx.send(ConversationCommand::End).await.unwrap();
+        // Give the command a moment to propagate through the select loop.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            history_handle.lock().unwrap().len(),
+            0,
+            "End must clear pipeline history"
+        );
+        assert_eq!(
+            reset_count.load(Ordering::Relaxed),
+            1,
+            "End must call LlmProvider::reset_conversation exactly once"
+        );
+
+        drop(audio_tx);
+        drop(conv_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
+    }
+
+    /// A full End → Start cycle must leave the pipeline running with
+    /// empty history, ready for a new conversation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipeline_end_then_start_starts_fresh() {
+        let reset_count = Arc::new(AtomicUsize::new(0));
+        let llm = ResetCountingLlm {
+            reset_count: reset_count.clone(),
+            inner_reply: "ack".into(),
+        };
+        let stt = SequenceStt {
+            transcripts: Arc::new(StdMutex::new(vec![
+                "first".into(),
+                "second-conversation".into(),
+            ])),
+            next: Arc::new(AtomicUsize::new(0)),
+        };
+        let (conv_tx, conv_rx) = mpsc::channel::<ConversationCommand>(4);
+        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
+        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
+            .with_speculation(false)
+            .with_conversation_control(conv_rx, true);
+        let history_handle = pipeline.history.clone();
+        let (vad_handle, audio_tx, pump) = drive(pipeline);
+
+        // Conversation 1.
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(history_handle.lock().unwrap().len(), 2);
+
+        // End conversation 1.
+        conv_tx.send(ConversationCommand::End).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(history_handle.lock().unwrap().len(), 0);
+
+        // Start conversation 2.
+        conv_tx.send(ConversationCommand::Start).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Conversation 2 starts from scratch — only its own 2 messages.
+        assert_eq!(
+            history_handle.lock().unwrap().len(),
+            2,
+            "conversation 2 must not carry conversation 1's history"
+        );
+        let h = history_handle.lock().unwrap().clone();
+        assert_eq!(
+            h[0].content, "second-conversation",
+            "user message should be conversation 2's input, not conversation 1's"
+        );
+
+        drop(audio_tx);
+        drop(conv_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
     }
 }

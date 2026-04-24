@@ -672,6 +672,18 @@ fn inference_body(
         "llama: prompt decoded"
     );
 
+    // Surface the reuse numbers to the pipeline so TurnMetrics carries
+    // them. `reused_tokens` excludes the rollback-for-logits token when
+    // it applied — we count what was actually skipped in this turn's
+    // decode, not what sat in the KV before. `new_tokens` is the
+    // suffix actually decoded.
+    // Best-effort: a dropped event just means the consumer teardown
+    // raced us, which doesn't affect inference.
+    let _ = tx.blocking_send(LlmEvent::PromptProcessed {
+        reused_tokens: suffix_start,
+        new_tokens: suffix.len(),
+    });
+
     // --- 5. Build the sampler chain.
     let mut sampler = build_sampler(&request.sampling, config.seed);
 
@@ -1510,5 +1522,178 @@ mod tests {
             FinishReason::EndOfStream | FinishReason::MaxTokens
         ));
         assert!(!text2.is_empty());
+    }
+
+    /// Helper that captures the `LlmEvent::PromptProcessed` event
+    /// alongside the usual text/finish tuple. Used by the KV-metrics
+    /// tests to assert the backend actually reports reuse numbers.
+    async fn run_turn_with_prompt_event(
+        engine: &mut LlamaCppEngine,
+        req: GenerationRequest,
+    ) -> (Option<(usize, usize)>, String, FinishReason) {
+        let (tx, mut rx) = mpsc::channel::<LlmEvent>(64);
+        let abort = Arc::new(AtomicBool::new(false));
+        engine.generate_stream(req, tx, abort).unwrap();
+
+        let mut prompt_event: Option<(usize, usize)> = None;
+        let mut text = String::new();
+        let mut finish = FinishReason::Error("no finish event".into());
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmEvent::PromptProcessed { reused_tokens, new_tokens } => {
+                    prompt_event = Some((reused_tokens, new_tokens));
+                }
+                LlmEvent::Token(t) => text.push_str(&t.text),
+                LlmEvent::Finished { reason } => {
+                    finish = reason;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (prompt_event, text, finish)
+    }
+
+    /// The backend must emit `LlmEvent::PromptProcessed` on every
+    /// generation with non-empty prompt. Turn 1 has no KV state to
+    /// reuse, so `reused_tokens` is 0 (or 1 via the logits-rollback
+    /// path when BOS-only matches) and `new_tokens` is the full prompt.
+    #[tokio::test]
+    async fn prompt_processed_event_fires_on_every_generation() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 1024,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        let (prompt_event, _text, _finish) = run_turn_with_prompt_event(
+            &mut engine,
+            GenerationRequest::from_user("Say hi.").with_max_tokens(4),
+        )
+        .await;
+        let (reused, new) = prompt_event.expect("backend must emit PromptProcessed");
+        // Turn 1: nothing cached. Expect 0 reused (or 1 if the rollback
+        // path triggered on a degenerate 1-token prompt — both are
+        // fine).
+        assert!(reused <= 1, "first turn should reuse ≤1 token, got {reused}");
+        assert!(new > 0, "first turn must decode some new tokens");
+    }
+
+    /// Turn 2 (strict extension of turn 1's prompt) must report
+    /// `reused_tokens` equal to turn 1's full prompt + its generated
+    /// output, approximately. Exact equality is hard to assert across
+    /// backends (the rollback-for-logits path shaves one token); we
+    /// only check that reuse is materially more than turn 1.
+    #[tokio::test]
+    async fn prompt_processed_reports_material_reuse_on_turn_2() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 2048,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        let long_context = "Context: ".to_string()
+            + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
+        let turn1 = GenerationRequest {
+            messages: vec![Message::user(long_context.clone() + "\nWhat is 2+2?")],
+            system_prompt: Some("You answer in one short sentence.".into()),
+            sampling: SamplingParams::default(),
+            max_tokens: Some(8),
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let (e1, _t1, _f1) = run_turn_with_prompt_event(&mut engine, turn1.clone()).await;
+        let (reused1, _new1) = e1.expect("turn 1 must emit PromptProcessed");
+
+        // Turn 2 extends turn 1's message list — the prefix must match.
+        let mut messages = turn1.messages.clone();
+        messages.push(Message::assistant("The answer is 4."));
+        messages.push(Message::user("Thanks!"));
+        let turn2 = GenerationRequest {
+            messages,
+            system_prompt: turn1.system_prompt.clone(),
+            sampling: turn1.sampling.clone(),
+            max_tokens: Some(8),
+            stop: Vec::new(),
+            tools: Vec::new(),
+        };
+        let (e2, _t2, _f2) = run_turn_with_prompt_event(&mut engine, turn2).await;
+        let (reused2, new2) = e2.expect("turn 2 must emit PromptProcessed");
+
+        assert!(
+            reused2 > reused1 + 100,
+            "turn 2 should reuse materially more tokens than turn 1 \
+             (turn 1 reused {reused1}, turn 2 reused {reused2}); KV-cache \
+             continuity is broken"
+        );
+        assert!(
+            new2 < reused2 / 2,
+            "turn 2 should decode far fewer new tokens ({new2}) than it \
+             reuses ({reused2}); the model is re-processing the shared prefix"
+        );
+    }
+
+    /// After `reset_conversation`, turn 2 must decode from scratch —
+    /// no KV reuse. This is the behavioural contract of End /
+    /// `reset_conversation`: the backend's cached state is gone.
+    #[tokio::test]
+    async fn reset_conversation_drops_kv_so_next_turn_has_no_reuse() {
+        let path = match llama_model_env() {
+            Some(p) => p,
+            None => return,
+        };
+        let cfg = LlamaCppConfig {
+            model_path: PathBuf::from(path),
+            n_ctx: 1024,
+            n_gpu_layers: 0,
+            seed: 42,
+            threads: 0,
+        };
+        let mut engine = LlamaCppEngine::new(cfg).expect("load model");
+
+        // Seed the KV with a long prompt.
+        let _ = run_turn_with_prompt_event(
+            &mut engine,
+            GenerationRequest::from_user(
+                "A ".repeat(50) + "what comes next?",
+            )
+            .with_max_tokens(4),
+        )
+        .await;
+
+        // Reset. KV is now empty.
+        engine.reset_conversation();
+
+        // Submit the SAME prompt. Without reset, this would reuse ~all
+        // tokens (strict equality path). With reset, it must decode
+        // everything from scratch → reused_tokens ≤ 1.
+        let (e, _t, _f) = run_turn_with_prompt_event(
+            &mut engine,
+            GenerationRequest::from_user(
+                "A ".repeat(50) + "what comes next?",
+            )
+            .with_max_tokens(4),
+        )
+        .await;
+        let (reused, new) = e.expect("PromptProcessed");
+        assert!(
+            reused <= 1,
+            "after reset_conversation, no tokens should carry over from \
+             the prior turn (got reused={reused}, new={new})"
+        );
     }
 }

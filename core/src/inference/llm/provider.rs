@@ -245,6 +245,20 @@ pub enum LlmEvent {
     /// LLM has decided to invoke a tool. Followed by `Finished` with
     /// `FinishReason::ToolCall`.
     ToolCall(ToolCall),
+    /// Emitted by backends that can quantify prompt-side KV reuse
+    /// (llama.cpp does this via its longest-common-prefix check;
+    /// backends without a cache emit `reused_tokens = 0`). Fires once
+    /// per `generate_stream` invocation, after prompt decode completes
+    /// and before the first `Token`. Pipeline stamps `TurnMetrics` with
+    /// these values so observers can see how much re-tokenisation the
+    /// cache saved turn-over-turn.
+    PromptProcessed {
+        /// Tokens that matched the backend's stored KV state and
+        /// therefore skipped decode.
+        reused_tokens: usize,
+        /// Tokens that had to be freshly decoded this turn.
+        new_tokens: usize,
+    },
     Finished {
         reason: FinishReason,
     },
@@ -459,6 +473,7 @@ mod tests {
                 LlmEvent::Token(t) => tokens.push_str(&t.text),
                 LlmEvent::SentenceBoundary(s) => sentences.push(s.text),
                 LlmEvent::ToolCall(_) => {}
+                LlmEvent::PromptProcessed { .. } => {}
                 LlmEvent::Finished { reason } => {
                     finish_reason = Some(reason);
                     break;

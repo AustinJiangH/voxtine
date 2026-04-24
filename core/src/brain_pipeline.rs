@@ -421,6 +421,11 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
             llm_total: now.saturating_duration_since(speech_ended_at),
             speculation_hit: None,
             finish_reason: Some(FinishReason::EndOfStream),
+            // Brains wrap user-supplied response code — we have no
+            // window into whatever LLM calls they make internally. The
+            // pipeline surfaces the metric but leaves it `None` here.
+            prompt_tokens_reused: None,
+            prompt_tokens_new: None,
         };
         let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
     });

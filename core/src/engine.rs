@@ -18,7 +18,10 @@ use crate::event::EngineEvent;
 use crate::inference::llm::{LlmProvider, ToolCall};
 use crate::inference::stt::SttProvider;
 use crate::inference::tts::TtsProvider;
-use crate::pipeline::{Pipeline, PipelineEvent, ToolResultBus, ToolResultSubmission, TurnMetrics};
+use crate::pipeline::{
+    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, ToolResultBus,
+    ToolResultSubmission, TurnMetrics,
+};
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
@@ -126,6 +129,12 @@ where
     /// Cap on how many history messages the pipeline keeps for the LLM.
     /// Forwarded to `Pipeline::with_history_limit`.
     history_limit: Option<usize>,
+    /// If true, the pipeline starts in the "inactive" state and audio
+    /// is drained but not processed until a `ConversationCommand::Start`
+    /// arrives (via `RunningEngine::start_conversation`). Default false
+    /// preserves the auto-start behaviour every existing test / example
+    /// relies on.
+    manual_start: bool,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -148,7 +157,18 @@ where
             target_capture_rate: Some(16_000),
             system_prompt: None,
             history_limit: None,
+            manual_start: false,
         }
+    }
+
+    /// Defer conversation start until `RunningEngine::start_conversation`
+    /// is called. Without this, the pipeline runs VAD / STT / LLM / TTS
+    /// as soon as audio arrives (the historical behaviour). Opt into
+    /// manual lifecycle when an app has a "start call / end call" UI
+    /// and doesn't want the mic to be "live" the moment `run()` returns.
+    pub fn with_manual_start(mut self) -> Self {
+        self.manual_start = true;
+        self
     }
 
     /// Set a system prompt the pipeline will prepend to every LLM
@@ -294,8 +314,14 @@ where
         let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
         let (tool_result_bus, _) =
             broadcast::channel::<ToolResultSubmission>(TOOL_RESULT_BROADCAST_CAPACITY);
+        // Conversation control channel: small because commands are
+        // user-driven (a button click, an API call), not event-loop
+        // traffic. 8 is generous — if more than 8 are queued the user
+        // mashed the button and we're fine to coalesce.
+        let (conv_tx, conv_rx) = mpsc::channel::<ConversationCommand>(8);
         let mut pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
-            .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout);
+            .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout)
+            .with_conversation_control(conv_rx, !self.manual_start);
         if let Some(prompt) = self.system_prompt {
             pipeline = pipeline.with_system_prompt(prompt);
         }
@@ -562,6 +588,7 @@ where
             barge,
             event_broadcast: broadcast_tx,
             tool_result_bus: Some(tool_result_bus),
+            conv_cmd_tx: Some(conv_tx),
         }))
     }
 }
@@ -610,6 +637,11 @@ pub struct RunningEngineCore {
     pub barge: BargeInController,
     pub event_broadcast: broadcast::Sender<EngineEvent>,
     pub tool_result_bus: Option<ToolResultBus>,
+    /// Sender for conversation start/end commands. `None` on Agent-mode
+    /// builders that don't wire the control channel (only Direct mode
+    /// has been plumbed for now). Clone before calling — every
+    /// start_conversation / end_conversation hits this.
+    pub conv_cmd_tx: Option<ConversationCommandSender>,
 }
 
 /// Handle to a live engine.
@@ -645,6 +677,39 @@ impl RunningEngine {
     /// `EVENT_BROADCAST_CAPACITY` events will see `RecvError::Lagged`.
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.core.event_broadcast.subscribe()
+    }
+
+    /// Mark the conversation as active. After this returns, audio
+    /// frames begin driving VAD → STT → LLM → TTS. Idempotent — calling
+    /// while already active is a no-op. Returns an error only if the
+    /// pipeline task has already terminated (you'd see that from a
+    /// prior `shutdown()` or a crashed worker).
+    pub async fn start_conversation(&self) -> Result<()> {
+        if let Some(tx) = self.core.conv_cmd_tx.as_ref() {
+            tx.send(ConversationCommand::Start)
+                .await
+                .map_err(|_| anyhow!("pipeline is no longer running"))?;
+        }
+        Ok(())
+    }
+
+    /// End the current conversation. Triggers barge-in to abort any
+    /// in-flight turn, clears the rolling history, and calls
+    /// `LlmProvider::reset_conversation()` on the backend so its KV
+    /// cache is dropped. After this returns, audio is still captured
+    /// (the mic stream stays live) but no pipeline work happens until
+    /// `start_conversation()` is called again.
+    ///
+    /// Use this on a "end call" button, before switching to a different
+    /// system prompt, or any time the semantic conversation context
+    /// should be wiped.
+    pub async fn end_conversation(&self) -> Result<()> {
+        if let Some(tx) = self.core.conv_cmd_tx.as_ref() {
+            tx.send(ConversationCommand::End)
+                .await
+                .map_err(|_| anyhow!("pipeline is no longer running"))?;
+        }
+        Ok(())
     }
 
     /// Await the pipeline task until the audio channel closes.
@@ -1332,6 +1397,162 @@ mod tests {
         // CapturingSink::flush() clears its buffer.
         assert_eq!(sink.flush_count(), 1, "flush should fire exactly once");
         assert!(sink.frames().is_empty(), "buffer should be cleared");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    // ---- Conversation lifecycle -----------------------------------------
+
+    /// With `with_manual_start`, the engine starts paused: audio flows
+    /// but no `SpeechStarted` / `FinalTranscript` / `LlmToken` surface
+    /// until `start_conversation` is called. End-users can then wire
+    /// this to a "Start Call" button without holding the mic "live"
+    /// between interactions.
+    #[tokio::test(flavor = "current_thread")]
+    async fn engine_manual_start_holds_until_start_conversation() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_manual_start()
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+
+        // Push a handful of frames while inactive. Nothing voice-side
+        // should surface on the broadcast.
+        for _ in 0..3 {
+            feed.push(AudioFrame::new_mono(vec![0.0; 512], 16_000))
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut saw_voice_event = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::SpeechStarted { .. }))
+                | Ok(Ok(EngineEvent::FinalTranscript { .. }))
+                | Ok(Ok(EngineEvent::LlmToken { .. })) => {
+                    saw_voice_event = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            !saw_voice_event,
+            "no voice events should surface before start_conversation"
+        );
+
+        // Now start. A full turn should run and a TurnMetrics event
+        // should fire.
+        engine.start_conversation().await.expect("start");
+        feed.push(AudioFrame::new_mono(vec![0.0; 512], 16_000))
+            .await
+            .unwrap();
+        feed.push(AudioFrame::new_mono(vec![0.0; 512], 16_000))
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_metrics = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::TurnMetrics(_))) => {
+                    saw_metrics = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            saw_metrics,
+            "TurnMetrics should fire after start_conversation + a full turn"
+        );
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// `end_conversation` must propagate through the command channel
+    /// and call `LlmProvider::reset_conversation` on the backend.
+    #[tokio::test(flavor = "current_thread")]
+    async fn engine_end_conversation_calls_reset_on_backend() {
+        struct ResetTrackingLlm {
+            reset_count: Arc<StdMutex<usize>>,
+        }
+        impl LlmProvider for ResetTrackingLlm {
+            fn capabilities(&self) -> crate::inference::llm::Capabilities {
+                crate::inference::llm::Capabilities {
+                    backend: "reset-tracking-test",
+                    model_name: "ResetTrackingLlm".into(),
+                    context_length: 0,
+                    device: "test".into(),
+                    supports_tools: false,
+                }
+            }
+            fn generate_stream(
+                &mut self,
+                _request: crate::inference::llm::GenerationRequest,
+                tx: mpsc::Sender<LlmEvent>,
+                _abort: Arc<AtomicBool>,
+            ) -> Result<()> {
+                tokio::spawn(async move {
+                    tx.send(LlmEvent::Token(TokenFrame::now("ok"))).await.ok();
+                    tx.send(LlmEvent::Finished {
+                        reason: crate::inference::llm::FinishReason::EndOfStream,
+                    })
+                    .await
+                    .ok();
+                });
+                Ok(())
+            }
+            fn reset_conversation(&mut self) {
+                *self.reset_count.lock().unwrap() += 1;
+            }
+        }
+
+        let reset_count = Arc::new(StdMutex::new(0usize));
+        let (source, _feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            ResetTrackingLlm {
+                reset_count: reset_count.clone(),
+            },
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        assert_eq!(*reset_count.lock().unwrap(), 0);
+        engine.end_conversation().await.expect("end");
+        // Give the pipeline's select loop a moment to process the cmd.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *reset_count.lock().unwrap(),
+            1,
+            "end_conversation must call reset_conversation on the backend"
+        );
 
         engine.shutdown().expect("clean shutdown");
     }

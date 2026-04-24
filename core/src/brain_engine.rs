@@ -270,6 +270,13 @@ where
             barge,
             event_broadcast: broadcast_tx,
             tool_result_bus: None,
+            // Agent mode doesn't wire the conversation control channel
+            // yet — brains manage their own history externally and
+            // don't go through `Pipeline::history`. Adding it is a
+            // separate follow-up (the BrainPipeline would need its own
+            // hook for "drop whatever the brain remembers"), tracked
+            // with [[2026-04-23 Module Layout]].
+            conv_cmd_tx: None,
         }))
     }
 }

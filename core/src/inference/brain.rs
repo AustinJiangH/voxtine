@@ -158,6 +158,11 @@ impl<L: LlmProvider + Send + 'static> Brain for LlmBrain<L> {
                         // A tool-aware brain would subclass or compose
                         // this to handle calls inline.
                     }
+                    LlmEvent::PromptProcessed { .. } => {
+                        // Agent-mode doesn't surface KV-reuse metrics
+                        // to the pipeline (TurnMetrics comes from the
+                        // brain's own cadence, not the LLM's). Ignore.
+                    }
                     LlmEvent::Finished { .. } => break,
                 }
             }
