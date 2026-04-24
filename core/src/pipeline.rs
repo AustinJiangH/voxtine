@@ -7,28 +7,11 @@ use crate::inference::stt::SttProvider;
 use crate::inference::stt::worker::{self, SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, Notify};
-
-/// Submission a handler / SDK adapter sends back to close a tool call.
-/// Routed via a broadcast channel so multiple in-flight LLM forwarders
-/// (rare but possible) can each filter for their own `turn_id`.
-#[derive(Debug, Clone)]
-pub struct ToolResultSubmission {
-    pub turn_id: u64,
-    pub call_id: String,
-    pub result: String,
-}
-
-/// Broadcast bus over which tool-call results are returned to the
-/// LLM forwarder. Created once by the engine; clones go to every
-/// `AgentContext` and to the pipeline's tool-dispatch helper.
-pub type ToolResultBus = broadcast::Sender<ToolResultSubmission>;
 
 /// Control command sent from the engine surface (or a UI "start call" /
 /// "end call" button) to the running pipeline. Received on a dedicated
@@ -199,8 +182,14 @@ where
     speculation: Option<Speculation>,
     barge_in: BargeInController,
     current_turn: Option<TurnTimer>,
-    tool_result_bus: Option<ToolResultBus>,
-    tool_timeout: Duration,
+    /// MCP tool dispatcher. When set, the pipeline routes every
+    /// `LlmEvent::ToolCall` through it, awaits the result, and builds
+    /// a continuation request — all in-process, no external handler.
+    /// Feature-gated: `mcp`-off builds don't carry this field or the
+    /// dispatch path (LLM tool calls, if any, just surface on the
+    /// event stream without execution).
+    #[cfg(feature = "mcp")]
+    mcp_dispatcher: Option<Arc<crate::mcp::McpToolDispatcher>>,
     /// Monotonic id stamped onto every `SttCommand::Transcribe` so the
     /// pipeline can correlate late-arriving `SttResult`s with the
     /// request that triggered them. (Rolls over after 2^64; you'll
@@ -269,8 +258,8 @@ where
             speculation: None,
             barge_in: BargeInController::new(),
             current_turn: None,
-            tool_result_bus: None,
-            tool_timeout: Duration::from_secs(30),
+            #[cfg(feature = "mcp")]
+            mcp_dispatcher: None,
             next_stt_request_id: 0,
             partial_in_flight: false,
             pending_final: None,
@@ -338,17 +327,23 @@ where
         self.history.lock().unwrap().len()
     }
 
-    /// Enable tool-call dispatch. The forwarder for a normal turn
-    /// will, on `LlmEvent::Finished { reason: ToolCall }` with
-    /// outstanding pending calls, await `ToolResultSubmission`s on
-    /// `bus` (filtering by `turn_id`), build a continuation
-    /// `GenerationRequest` with the assistant's partial text and the
-    /// tool results appended, and re-launch the LLM with the same
-    /// `turn_id`. Speculation forwarders don't do this — a tool call
-    /// during speculation finalises the turn and falls back.
-    pub fn with_tool_dispatch(mut self, bus: ToolResultBus, timeout: Duration) -> Self {
-        self.tool_result_bus = Some(bus);
-        self.tool_timeout = timeout;
+    /// Wire an MCP tool dispatcher. When set, tool calls the LLM
+    /// emits are routed to the dispatcher (which looks up the owning
+    /// server, invokes it, and returns a `Message::tool` body). The
+    /// pipeline then builds a continuation request and re-launches
+    /// the LLM — the LLM sees the tool result and continues the turn.
+    /// Speculative runs ignore tool calls and finalise the turn
+    /// without dispatch (speculation may not commit).
+    ///
+    /// Feature-gated on `mcp` — without the feature the pipeline has
+    /// no way to dispatch tool calls and any the LLM emits just
+    /// surface on the event stream without execution.
+    #[cfg(feature = "mcp")]
+    pub fn with_mcp_dispatcher(
+        mut self,
+        dispatcher: Arc<crate::mcp::McpToolDispatcher>,
+    ) -> Self {
+        self.mcp_dispatcher = Some(dispatcher);
         self
     }
 
@@ -769,8 +764,8 @@ where
                         speech_ended_at,
                         stt_final_latency,
                         Some(false),
-                        self.tool_result_bus.clone(),
-                        self.tool_timeout,
+                        #[cfg(feature = "mcp")]
+                        self.mcp_dispatcher.clone(),
                         self.system_prompt.clone(),
                         self.sampling.clone(),
                         self.history.clone(),
@@ -789,8 +784,8 @@ where
                     speech_ended_at,
                     stt_final_latency,
                     None,
-                    self.tool_result_bus.clone(),
-                    self.tool_timeout,
+                    #[cfg(feature = "mcp")]
+                    self.mcp_dispatcher.clone(),
                     self.system_prompt.clone(),
                     self.sampling.clone(),
                     self.history.clone(),
@@ -962,8 +957,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     speech_ended_at: Instant,
     stt_final_latency: Duration,
     speculation_hit: Option<bool>,
-    tool_result_bus: Option<ToolResultBus>,
-    tool_timeout: Duration,
+    #[cfg(feature = "mcp")] mcp_dispatcher: Option<Arc<crate::mcp::McpToolDispatcher>>,
     system_prompt: Option<String>,
     sampling: SamplingParams,
     history: Arc<StdMutex<Vec<Message>>>,
@@ -993,16 +987,13 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     // tool-dispatch failure).
     bot_response_in_flight.store(true, Ordering::Release);
 
-    // Subscribe to the tool-result bus BEFORE the LLM emits anything,
-    // so submissions that fire in response to a ToolCall event reach
-    // a subscriber that already exists. (broadcast::send only delivers
-    // to subscribers existing at send time.)
-    let mut tool_sub = tool_result_bus
-        .as_ref()
-        .map(tokio::sync::broadcast::Sender::subscribe);
-
     tokio::spawn(async move {
+        // `current_request` only reads when the in-turn tool-dispatch
+        // loop launches a continuation; without mcp it's unused.
+        #[cfg(feature = "mcp")]
         let mut current_request = initial_request;
+        #[cfg(not(feature = "mcp"))]
+        let _ = initial_request;
         let mut llm_rx = initial_rx;
         let mut first_token_at: Option<Instant> = None;
         let mut first_sentence_at: Option<Instant> = None;
@@ -1068,90 +1059,65 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                         }
                     }
                     LlmEvent::Finished { reason } => {
-                        // Tool dispatch hand-off path: only when this is
-                        // a tool-call pause AND we have a bus AND there
-                        // are outstanding calls to wait on. Otherwise
-                        // (incl. plain ToolCall reason with no calls or
-                        // no bus configured) finalise the turn.
-                        let dispatchable = matches!(reason, FinishReason::ToolCall)
-                            && !pending_calls.is_empty()
-                            && tool_sub.is_some();
-                        if dispatchable {
-                            let sub = tool_sub.as_mut().unwrap();
-                            let dispatch_result = await_tool_results(
-                                sub,
-                                turn_id,
-                                &pending_calls,
-                                tool_timeout,
-                                &controller,
-                            )
-                            .await;
-                            match dispatch_result {
-                                ToolDispatchOutcome::Complete(results) => {
-                                    // Structured commit of this segment:
-                                    // an assistant message that lists the
-                                    // tool calls it requested, followed
-                                    // by one tool-result message per call.
-                                    // These join `turn_segments` and are
-                                    // included in the continuation
-                                    // request alongside everything from
-                                    // earlier in the turn — the model
-                                    // sees the full chain.
-                                    let calls_for_segment = pending_calls.clone();
-                                    turn_segments.push(Message::assistant_with_tool_calls(
-                                        std::mem::take(&mut assistant_text_so_far),
-                                        calls_for_segment,
-                                    ));
-                                    for call in &pending_calls {
-                                        let result = results
-                                            .get(&call.call_id)
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        turn_segments
-                                            .push(Message::tool(result, &call.call_id));
+                        // Tool dispatch hand-off. Only when this is a
+                        // tool-call pause, there are outstanding calls,
+                        // and an MCP dispatcher is configured. Every
+                        // call routes through the dispatcher, which
+                        // returns a `Message::tool` body (success or
+                        // error) — no external handlers, no broadcast
+                        // bus, no timeouts the dispatcher doesn't
+                        // enforce itself.
+                        #[cfg(feature = "mcp")]
+                        {
+                            let dispatchable = matches!(reason, FinishReason::ToolCall)
+                                && !pending_calls.is_empty()
+                                && mcp_dispatcher.is_some();
+                            if dispatchable {
+                                let dispatcher = mcp_dispatcher.as_ref().unwrap();
+                                // Structured commit: assistant message
+                                // that lists the tool calls it requested,
+                                // followed by one tool-result message
+                                // per call. These join `turn_segments`
+                                // and make up the continuation request
+                                // the model sees.
+                                let calls_for_segment = pending_calls.clone();
+                                turn_segments.push(Message::assistant_with_tool_calls(
+                                    std::mem::take(&mut assistant_text_so_far),
+                                    calls_for_segment,
+                                ));
+                                // Dispatch each call sequentially. M2+
+                                // can parallelise — for now the simpler
+                                // model plays well with rate-limited
+                                // servers and keeps ordering obvious.
+                                let mut dispatch_aborted = false;
+                                for call in &pending_calls {
+                                    if controller.generation() != turn_id {
+                                        dispatch_aborted = true;
+                                        break;
                                     }
-                                    let cont = build_continuation_request_with_segments(
-                                        &current_request,
-                                        &history,
-                                        history_limit,
-                                        &user_message,
-                                        &turn_segments,
-                                    );
-                                    let (cont_tx, cont_rx) = mpsc::channel::<LlmEvent>(32);
-                                    let launch_result = {
-                                        let mut guard = llm.lock().await;
-                                        guard.generate_stream(
-                                            cont.clone(),
-                                            cont_tx,
-                                            abort_signal.clone(),
-                                        )
-                                    };
-                                    if let Err(e) = launch_result {
-                                        emit_finished_with_metrics(
-                                            &event_tx,
-                                            turn_id,
-                                            speech_started_at,
-                                            speech_ended_at,
-                                            stt_final_latency,
-                                            first_token_at,
-                                            first_sentence_at,
-                                            speculation_hit,
-                                            FinishReason::Error(format!(
-                                                "tool continuation launch failed: {e}"
-                                            )),
-                                            prompt_tokens_reused,
-                                            prompt_tokens_new,
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                    current_request = cont;
-                                    llm_rx = cont_rx;
-                                    pending_calls.clear();
-                                    continue 'turn;
+                                    let outcome = dispatcher.dispatch(turn_id, call).await;
+                                    turn_segments.push(outcome.tool_message);
                                 }
-                                ToolDispatchOutcome::Aborted => return,
-                                ToolDispatchOutcome::TimedOut => {
+                                if dispatch_aborted {
+                                    return;
+                                }
+                                let cont = build_continuation_request_with_segments(
+                                    &current_request,
+                                    &history,
+                                    history_limit,
+                                    &user_message,
+                                    &turn_segments,
+                                );
+                                let (cont_tx, cont_rx) = mpsc::channel::<LlmEvent>(32);
+                                let launch_result = {
+                                    let mut guard = llm.lock().await;
+                                    guard.generate_stream(
+                                        cont.clone(),
+                                        cont_tx,
+                                        abort_signal.clone(),
+                                    )
+                                };
+                                if let Err(e) = launch_result {
                                     emit_finished_with_metrics(
                                         &event_tx,
                                         turn_id,
@@ -1161,13 +1127,19 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                         first_token_at,
                                         first_sentence_at,
                                         speculation_hit,
-                                        FinishReason::Error("tool call timed out".into()),
+                                        FinishReason::Error(format!(
+                                            "tool continuation launch failed: {e}"
+                                        )),
                                         prompt_tokens_reused,
                                         prompt_tokens_new,
                                     )
                                     .await;
                                     return;
                                 }
+                                current_request = cont;
+                                llm_rx = cont_rx;
+                                pending_calls.clear();
+                                continue 'turn;
                             }
                         }
                         // Natural finish (or error from a backend that
@@ -1229,48 +1201,6 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         }
     });
     Ok(())
-}
-
-enum ToolDispatchOutcome {
-    Complete(HashMap<String, String>),
-    TimedOut,
-    Aborted,
-}
-
-async fn await_tool_results(
-    sub: &mut broadcast::Receiver<ToolResultSubmission>,
-    turn_id: u64,
-    pending: &[ToolCall],
-    timeout: Duration,
-    controller: &BargeInController,
-) -> ToolDispatchOutcome {
-    let needed: HashSet<String> = pending.iter().map(|c| c.call_id.clone()).collect();
-    let mut results: HashMap<String, String> = HashMap::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-
-    while results.len() < needed.len() {
-        if controller.generation() != turn_id {
-            return ToolDispatchOutcome::Aborted;
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return ToolDispatchOutcome::TimedOut;
-        }
-        match tokio::time::timeout(remaining, sub.recv()).await {
-            Ok(Ok(submission)) => {
-                if submission.turn_id == turn_id && needed.contains(&submission.call_id) {
-                    results.insert(submission.call_id, submission.result);
-                }
-            }
-            Ok(Err(_lagged)) => {
-                // Broadcast lagged — try again. Submissions for this
-                // turn may have been dropped, in which case the
-                // deadline will catch it.
-            }
-            Err(_elapsed) => return ToolDispatchOutcome::TimedOut,
-        }
-    }
-    ToolDispatchOutcome::Complete(results)
 }
 
 /// Await a conversation command, falling back to `pending()` when the
@@ -1345,6 +1275,10 @@ fn push_history_with_limit(
 /// non-message fields (system_prompt, sampling, tools, max_tokens,
 /// stop) — its `messages` field is intentionally ignored because we're
 /// rebuilding from authoritative state.
+///
+/// Only called from the `mcp`-gated dispatch branch; marked as dead
+/// code and hidden from the compiler when `mcp` is off.
+#[cfg(feature = "mcp")]
 fn build_continuation_request_with_segments(
     template: &GenerationRequest,
     history: &Arc<StdMutex<Vec<Message>>>,
@@ -2889,186 +2823,6 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 10);
     }
 
-    // ---- Structured tool-call history tests -----------------------------
-
-    /// LLM mock: first `generate_stream` emits a tool call + Finished{ToolCall};
-    /// every subsequent call emits a final reply + Finished{EndOfStream}.
-    /// Captures every received request so tests can assert on what the
-    /// continuation saw.
-    struct ToolCallingLlm {
-        requests: Arc<StdMutex<Vec<GenerationRequest>>>,
-        next: Arc<AtomicUsize>,
-        tool_call: ToolCall,
-        final_text: String,
-    }
-    impl LlmProvider for ToolCallingLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
-            mock_capabilities("ToolCallingLlm")
-        }
-        fn generate_stream(
-            &mut self,
-            request: GenerationRequest,
-            tx: mpsc::Sender<LlmEvent>,
-            _abort: Arc<AtomicBool>,
-        ) -> Result<()> {
-            self.requests.lock().unwrap().push(request);
-            let n = self.next.fetch_add(1, Ordering::Relaxed);
-            let call = self.tool_call.clone();
-            let final_text = self.final_text.clone();
-            tokio::spawn(async move {
-                if n == 0 {
-                    tx.send(LlmEvent::Token(TokenFrame::now("checking"))).await.ok();
-                    tx.send(LlmEvent::ToolCall(call)).await.ok();
-                    tx.send(LlmEvent::Finished {
-                        reason: FinishReason::ToolCall,
-                    })
-                    .await
-                    .ok();
-                } else {
-                    tx.send(LlmEvent::Token(TokenFrame::now(final_text))).await.ok();
-                    tx.send(LlmEvent::Finished {
-                        reason: FinishReason::EndOfStream,
-                    })
-                    .await
-                    .ok();
-                }
-            });
-            Ok(())
-        }
-    }
-
-    /// A turn that goes through tool dispatch must commit the full
-    /// structured chain to history: user → assistant_with_tool_calls →
-    /// tool result → final assistant. The next turn's request must see
-    /// all four. This is the regression test for tool-call structure
-    /// being dropped from cross-turn history.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tool_call_turn_commits_structured_history() {
-        let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
-        let llm = ToolCallingLlm {
-            requests: requests.clone(),
-            next: Arc::new(AtomicUsize::new(0)),
-            tool_call: ToolCall {
-                call_id: "call_paris".into(),
-                name: "get_weather".into(),
-                arguments: r#"{"city":"Paris"}"#.into(),
-            },
-            final_text: "It's 20C in Paris.".into(),
-        };
-        let stt = SequenceStt {
-            transcripts: Arc::new(StdMutex::new(vec!["weather".into(), "thanks".into()])),
-            next: Arc::new(AtomicUsize::new(0)),
-        };
-        let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
-        let (bus, _bus_rx) = tokio::sync::broadcast::channel::<ToolResultSubmission>(8);
-        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
-            .with_speculation(false)
-            .with_tool_dispatch(bus.clone(), Duration::from_secs(2));
-        let history_handle = pipeline.history.clone();
-        let (vad_handle, audio_tx, pump) = drive(pipeline);
-
-        // Spawn a tool handler: when an LlmToolCall arrives on the event
-        // stream, submit a canned result via the bus. This drives the
-        // pipeline's tool-dispatch loop forward.
-        let bus_for_handler = bus.clone();
-        let handler = tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                if let PipelineEvent::LlmToolCall { call, turn_id, .. } = ev {
-                    let _ = bus_for_handler.send(ToolResultSubmission {
-                        turn_id,
-                        call_id: call.call_id,
-                        result: "20C sunny".into(),
-                    });
-                }
-            }
-        });
-
-        // Drive turn 1 (the tool-dispatch turn).
-        {
-            let mut g = vad_handle.lock().await;
-            g.is_speech = true;
-        }
-        audio_tx.send(frame(512)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        {
-            let mut g = vad_handle.lock().await;
-            g.is_speech = false;
-        }
-        audio_tx.send(frame(512)).await.unwrap();
-
-        // Wait for history to grow to 4 (user + assistant_with_calls +
-        // tool result + final assistant). Polling rather than relying on
-        // a specific event because TurnMetrics fires after the commit
-        // but ordering across mpsc + spawned task isn't deterministic.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if history_handle.lock().unwrap().len() >= 4 {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let h = history_handle.lock().unwrap().clone();
-                panic!(
-                    "history did not reach 4 messages within timeout. Got {}: {:?}",
-                    h.len(),
-                    h.iter()
-                        .map(|m| (m.role, m.content.clone(), m.tool_calls.len()))
-                        .collect::<Vec<_>>()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        let history = history_handle.lock().unwrap().clone();
-        assert_eq!(history.len(), 4, "expected 4 messages, got {history:?}");
-
-        // Position 0: user input.
-        assert_eq!(history[0].role, crate::inference::llm::Role::User);
-        assert_eq!(history[0].content, "weather");
-
-        // Position 1: assistant with the tool call structurally captured.
-        assert_eq!(history[1].role, crate::inference::llm::Role::Assistant);
-        assert_eq!(history[1].content, "checking");
-        assert_eq!(
-            history[1].tool_calls.len(),
-            1,
-            "tool_calls must be preserved on the assistant message"
-        );
-        assert_eq!(history[1].tool_calls[0].call_id, "call_paris");
-        assert_eq!(history[1].tool_calls[0].name, "get_weather");
-
-        // Position 2: tool result with matching call_id.
-        assert_eq!(history[2].role, crate::inference::llm::Role::Tool);
-        assert_eq!(history[2].content, "20C sunny");
-        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_paris"));
-
-        // Position 3: final assistant reply (no tool calls).
-        assert_eq!(history[3].role, crate::inference::llm::Role::Assistant);
-        assert_eq!(history[3].content, "It's 20C in Paris.");
-        assert!(history[3].tool_calls.is_empty());
-
-        // The continuation request (request #2) must include the
-        // structured chain so the model knows what tool result it just
-        // received. Without this the second LLM call would see only
-        // "user said weather, assistant said checking" and would have
-        // no idea how to respond — that's the bug we're fixing here.
-        let captured = requests.lock().unwrap().clone();
-        assert!(captured.len() >= 2, "expected at least 2 LLM calls");
-        let cont = &captured[1];
-        assert_eq!(
-            cont.messages.len(),
-            3,
-            "continuation must include user + assistant_with_calls + tool_result"
-        );
-        assert_eq!(cont.messages[0].content, "weather");
-        assert_eq!(cont.messages[1].content, "checking");
-        assert_eq!(cont.messages[1].tool_calls.len(), 1);
-        assert_eq!(cont.messages[2].role, crate::inference::llm::Role::Tool);
-        assert_eq!(cont.messages[2].content, "20C sunny");
-
-        drop(audio_tx);
-        handler.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(2), pump).await;
-    }
 
     /// Default `Pipeline::new` reports zero history before any turn
     /// runs, then increments by 2 after a clean turn (user + assistant).

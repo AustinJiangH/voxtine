@@ -269,7 +269,6 @@ where
             tts_task,
             barge,
             event_broadcast: broadcast_tx,
-            tool_result_bus: None,
             // Agent mode doesn't wire the conversation control channel
             // yet — brains manage their own history externally and
             // don't go through `Pipeline::history`. Adding it is a
@@ -277,6 +276,13 @@ where
             // hook for "drop whatever the brain remembers"), tracked
             // with [[2026-04-23 Module Layout]].
             conv_cmd_tx: None,
+            // Brain mode doesn't integrate MCP in M1 — brains own
+            // their tools. The in-process MCP server adapter (deferred
+            // future work) will make this symmetric with Direct mode.
+            #[cfg(feature = "mcp")]
+            mcp_registry: None,
+            #[cfg(feature = "mcp")]
+            mcp_forwarder_task: None,
         }))
     }
 }
@@ -398,10 +404,6 @@ mod tests {
             "SentenceAccumulator should emit at least one LlmSentence"
         );
         assert!(saw_metrics);
-        assert!(
-            engine.context().is_none(),
-            "Agent mode has no AgentContext — tool dispatch is Direct-mode only"
-        );
 
         engine.shutdown().expect("clean shutdown");
     }

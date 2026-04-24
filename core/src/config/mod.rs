@@ -42,7 +42,6 @@ use crate::brain_engine::BrainEngineBuilder;
 use crate::engine::EngineBuilder;
 use crate::inference::brain::Brain;
 use anyhow::Result;
-use std::time::Duration;
 
 /// Declarative bundle: one field per decision the engine needs before
 /// it can run. Populate the choices, then call `build_direct` (for
@@ -56,7 +55,6 @@ pub struct EngineConfig {
     pub tts: TtsChoice,
     pub capture: AudioDriverConfig,
     pub playback: PlaybackConfig,
-    pub tool_timeout: Duration,
     pub model_resolver: ModelResolver,
     /// System prompt prepended to every LLM request the pipeline runs.
     /// `None` = no system prompt. Forwarded to `EngineBuilder` and from
@@ -78,7 +76,6 @@ impl EngineConfig {
             tts: TtsChoice::default(),
             capture: AudioDriverConfig::default(),
             playback: PlaybackConfig::default(),
-            tool_timeout: Duration::from_secs(30),
             model_resolver: ModelResolver::new(),
             system_prompt: None,
             history_limit: None,
@@ -109,10 +106,6 @@ impl EngineConfig {
         self.playback = p;
         self
     }
-    pub fn with_tool_timeout(mut self, d: Duration) -> Self {
-        self.tool_timeout = d;
-        self
-    }
     pub fn with_model_resolver(mut self, r: ModelResolver) -> Self {
         self.model_resolver = r;
         self
@@ -136,8 +129,7 @@ impl EngineConfig {
         let stt = self.stt.build(&self.model_resolver)?;
         let llm = self.llm.build(&self.model_resolver)?;
         let tts = self.tts.build(&self.model_resolver)?;
-        let mut builder =
-            EngineBuilder::new(vad, stt, llm, tts).with_tool_timeout(self.tool_timeout);
+        let mut builder = EngineBuilder::new(vad, stt, llm, tts);
         if let Some(prompt) = self.system_prompt {
             builder = builder.with_system_prompt(prompt);
         }
@@ -191,10 +183,10 @@ mod tests {
                 text: "custom".into(),
             })
             .with_llm(LlmChoice::Mock { n_ctx: 8_192 })
-            .with_tool_timeout(Duration::from_secs(5));
+            .with_system_prompt("be terse");
 
         assert!(matches!(cfg.stt, SttChoice::Mock { ref text } if text == "custom"));
         assert!(matches!(cfg.llm, LlmChoice::Mock { n_ctx: 8_192 }));
-        assert_eq!(cfg.tool_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.system_prompt.as_deref(), Some("be terse"));
     }
 }

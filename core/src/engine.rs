@@ -15,17 +15,16 @@ use crate::audio::{
 };
 use crate::media::AudioFrame;
 use crate::event::EngineEvent;
-use crate::inference::llm::{LlmProvider, ToolCall};
+use crate::inference::llm::LlmProvider;
 use crate::inference::stt::SttProvider;
 use crate::inference::tts::TtsProvider;
 use crate::pipeline::{
-    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, ToolResultBus,
-    ToolResultSubmission, TurnMetrics,
+    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, TurnMetrics,
 };
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -36,48 +35,12 @@ use tokio::task::JoinHandle;
 /// up or use a dedicated mpsc bridge.
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
-/// Capacity of the tool-result broadcast channel. Tool results are
-/// small and rare per turn; 64 is plenty to absorb bursts.
-const TOOL_RESULT_BROADCAST_CAPACITY: usize = 64;
-
-/// How long the LLM forwarder waits for tool-call results before
-/// giving up and emitting `FinishReason::Error("tool call timed out")`.
-/// Configurable via `EngineBuilder::with_tool_timeout`.
-const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Handle handed to consumers (handler hooks, broadcast subscribers,
-/// SDK adapters) so they can submit tool-call results back to the
-/// engine. Cheaply cloneable; submit from any thread / task.
-#[derive(Clone)]
-pub struct AgentContext {
-    bus: ToolResultBus,
-}
-
-impl AgentContext {
-    /// Submit a tool-call result. `turn_id` and `call_id` come from the
-    /// `EngineEvent::LlmToolCall` (or `AgentHandler::on_tool_call`'s
-    /// `ToolCall` argument) the engine emitted.
-    pub fn submit_tool_result(
-        &self,
-        turn_id: u64,
-        call_id: impl Into<String>,
-        result: impl Into<String>,
-    ) -> Result<()> {
-        let submission = ToolResultSubmission {
-            turn_id,
-            call_id: call_id.into(),
-            result: result.into(),
-        };
-        // `send` only errors if there are zero subscribers — meaning
-        // no LLM forwarder is currently waiting for this result. That
-        // happens when the user barges in mid-tool-call: discard the
-        // result, the engine doesn't want it any more.
-        let _ = self.bus.send(submission);
-        Ok(())
-    }
-}
-
 /// Observational hooks fired as the pipeline processes a conversation.
+/// Tool dispatch is NOT a handler hook — it's handled exclusively by
+/// the MCP dispatcher (when the `mcp` feature is on and a registry is
+/// configured). See `2026-04-23 MCP Client Architecture.md` for the
+/// rationale and the in-process MCP server adapter as the escape hatch
+/// for app-internal tools.
 pub trait AgentHandler: Send + 'static {
     fn on_speech_started(&mut self) {}
     fn on_speech_ended(&mut self) {}
@@ -85,11 +48,6 @@ pub trait AgentHandler: Send + 'static {
     fn on_final_transcript(&mut self, _text: &str) {}
     fn on_token(&mut self, _text: &str) {}
     fn on_sentence(&mut self, _text: &str) {}
-    /// LLM is requesting a tool be invoked. Handlers call
-    /// `ctx.submit_tool_result(turn_id, &call.call_id, result)` once
-    /// the result is ready (synchronously or from a spawned task —
-    /// `AgentContext` is `Clone + Send`).
-    fn on_tool_call(&mut self, _turn_id: u64, _call: &ToolCall, _ctx: &AgentContext) {}
     fn on_turn_metrics(&mut self, _metrics: &TurnMetrics) {}
 }
 
@@ -115,7 +73,13 @@ where
     /// used as the actual `AudioSink` while the parent struct owns the
     /// `cpal::Stream`. These drop when `RunningEngine` drops.
     keep_alive: Vec<Box<dyn Any>>,
-    tool_timeout: Duration,
+    /// MCP registry the engine will use for tool dispatch. When
+    /// `Some`, the pipeline routes every `LlmEvent::ToolCall` through
+    /// the registry's dispatcher. `None` (default) = no tool dispatch;
+    /// tool calls the LLM emits surface on the event stream without
+    /// execution. Feature-gated on `mcp`.
+    #[cfg(feature = "mcp")]
+    mcp_registry: Option<Arc<crate::mcp::McpServerRegistry>>,
     /// Sample rate the pipeline (VAD, STT) expects to receive. Defaults
     /// to 16 kHz — the Silero / Whisper sweet spot. When set and the
     /// configured `AudioSource` reports a different native rate, the
@@ -153,12 +117,31 @@ where
             source: None,
             sink: None,
             keep_alive: Vec::new(),
-            tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            #[cfg(feature = "mcp")]
+            mcp_registry: None,
             target_capture_rate: Some(16_000),
             system_prompt: None,
             history_limit: None,
             manual_start: false,
         }
+    }
+
+    /// Wire an MCP server registry. When present, the engine constructs
+    /// an [`crate::mcp::McpToolDispatcher`] from the registry and hands
+    /// it to the pipeline; every `LlmEvent::ToolCall` routes through
+    /// the dispatcher and returns a `Message::tool` result the LLM
+    /// sees on its continuation. See
+    /// `2026-04-23 MCP Client Architecture.md` for the full design.
+    ///
+    /// Feature-gated on `mcp`. Without the feature the method doesn't
+    /// exist; build a registry under the feature flag.
+    #[cfg(feature = "mcp")]
+    pub fn with_mcp_registry(
+        mut self,
+        registry: Arc<crate::mcp::McpServerRegistry>,
+    ) -> Self {
+        self.mcp_registry = Some(registry);
+        self
     }
 
     /// Defer conversation start until `RunningEngine::start_conversation`
@@ -204,13 +187,6 @@ where
     /// want.
     pub fn without_capture_resampling(mut self) -> Self {
         self.target_capture_rate = None;
-        self
-    }
-
-    /// How long the LLM forwarder waits for tool-call results before
-    /// emitting `Finished { reason: Error("tool call timed out") }`.
-    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
-        self.tool_timeout = timeout;
         self
     }
 
@@ -312,16 +288,47 @@ where
 
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>(128);
         let (broadcast_tx, _) = broadcast::channel::<EngineEvent>(EVENT_BROADCAST_CAPACITY);
-        let (tool_result_bus, _) =
-            broadcast::channel::<ToolResultSubmission>(TOOL_RESULT_BROADCAST_CAPACITY);
         // Conversation control channel: small because commands are
         // user-driven (a button click, an API call), not event-loop
         // traffic. 8 is generous — if more than 8 are queued the user
         // mashed the button and we're fine to coalesce.
         let (conv_tx, conv_rx) = mpsc::channel::<ConversationCommand>(8);
+
+        // MCP dispatcher: construct it if a registry is wired + the
+        // feature is on. The dispatcher is what the pipeline actually
+        // talks to; it owns the registry handle and emits MCP events
+        // onto a channel the engine forwards into the broadcast surface.
+        #[cfg(feature = "mcp")]
+        let (mcp_dispatcher, mcp_event_rx) = {
+            match &self.mcp_registry {
+                Some(registry) => {
+                    let (tx, rx) = mpsc::unbounded_channel::<crate::mcp::McpEvent>();
+                    let dispatcher = Arc::new(crate::mcp::McpToolDispatcher::new(
+                        registry.clone(),
+                        Some(tx),
+                    ));
+                    // Announce every connected server's initial tool
+                    // count to subscribers so UI can show "ready" from
+                    // first paint.
+                    for client in registry.clients() {
+                        let _ = broadcast_tx.send(EngineEvent::McpServerConnected {
+                            server: client.label().to_string(),
+                            tool_count: client.tools().len(),
+                            at: Instant::now(),
+                        });
+                    }
+                    (Some(dispatcher), Some(rx))
+                }
+                None => (None, None),
+            }
+        };
+
         let mut pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
-            .with_tool_dispatch(tool_result_bus.clone(), self.tool_timeout)
             .with_conversation_control(conv_rx, !self.manual_start);
+        #[cfg(feature = "mcp")]
+        if let Some(dispatcher) = mcp_dispatcher.as_ref() {
+            pipeline = pipeline.with_mcp_dispatcher(Arc::clone(dispatcher));
+        }
         if let Some(prompt) = self.system_prompt {
             pipeline = pipeline.with_system_prompt(prompt);
         }
@@ -492,9 +499,6 @@ where
         // (b) dispatch to the in-process AgentHandler. The TTS sentence
         // path additionally forwards a SynthRequest to the worker.
         let mut handler = handler;
-        let agent_ctx = AgentContext {
-            bus: tool_result_bus.clone(),
-        };
         let event_broadcast = broadcast_tx.clone();
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
@@ -558,8 +562,12 @@ where
                     }
                     PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
                     PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
-                    PipelineEvent::LlmToolCall { call, turn_id, .. } => {
-                        handler.on_tool_call(*turn_id, call, &agent_ctx);
+                    PipelineEvent::LlmToolCall { .. } => {
+                        // Tool calls are dispatched by the MCP layer
+                        // (see `crate::mcp::McpToolDispatcher`). No
+                        // handler hook fires for them — the broadcast
+                        // still surfaces `EngineEvent::LlmToolCall` so
+                        // UI / metrics can observe.
                     }
                     PipelineEvent::LlmFinished { .. } => {}
                     PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
@@ -570,6 +578,20 @@ where
                 // are silently dropped.
                 let _ = event_broadcast.send(EngineEvent::from(ev));
             }
+        });
+
+        // MCP event forwarder: drain the dispatcher's McpEvent channel
+        // onto the engine's broadcast surface. Cheap task — it wakes
+        // only on dispatch start/complete/fail, which is at most a few
+        // per turn.
+        #[cfg(feature = "mcp")]
+        let mcp_forwarder_task = mcp_event_rx.map(|mut rx| {
+            let broadcast = broadcast_tx.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    let _ = broadcast.send(EngineEvent::from(ev));
+                }
+            })
         });
 
         // Hand the pipeline its own channel end; the source pushes into it.
@@ -587,7 +609,10 @@ where
             tts_task,
             barge,
             event_broadcast: broadcast_tx,
-            tool_result_bus: Some(tool_result_bus),
+            #[cfg(feature = "mcp")]
+            mcp_registry: self.mcp_registry,
+            #[cfg(feature = "mcp")]
+            mcp_forwarder_task,
             conv_cmd_tx: Some(conv_tx),
         }))
     }
@@ -625,8 +650,10 @@ impl AudioSource for BoxedSource {
 /// `EngineBuilder` (Direct mode) and `BrainEngineBuilder` (Agent
 /// mode); `RunningEngine` wraps it with a stable public API.
 ///
-/// Brain mode has no tool-result bus (tool dispatch is a Direct-mode
-/// concern). Leave `tool_result_bus` as `None` there.
+/// Brain mode has no MCP integration today — Agent-mode brains handle
+/// their own tools internally (future: in-process MCP server adapter,
+/// documented in `2026-04-23 MCP Client Architecture.md`). Leave the
+/// mcp fields `None` in Brain mode.
 pub struct RunningEngineCore {
     pub source: Box<dyn AudioSource>,
     pub sink: Arc<dyn AudioSink>,
@@ -636,12 +663,20 @@ pub struct RunningEngineCore {
     pub tts_task: JoinHandle<()>,
     pub barge: BargeInController,
     pub event_broadcast: broadcast::Sender<EngineEvent>,
-    pub tool_result_bus: Option<ToolResultBus>,
     /// Sender for conversation start/end commands. `None` on Agent-mode
     /// builders that don't wire the control channel (only Direct mode
     /// has been plumbed for now). Clone before calling — every
     /// start_conversation / end_conversation hits this.
     pub conv_cmd_tx: Option<ConversationCommandSender>,
+    /// Configured MCP registry (for shutdown / introspection). `None`
+    /// when the engine was built without an MCP registry.
+    #[cfg(feature = "mcp")]
+    pub mcp_registry: Option<Arc<crate::mcp::McpServerRegistry>>,
+    /// Task that forwards `McpEvent` onto the broadcast. Kept on the
+    /// core so it can be aborted on shutdown. `None` when no registry
+    /// was configured.
+    #[cfg(feature = "mcp")]
+    pub mcp_forwarder_task: Option<JoinHandle<()>>,
 }
 
 /// Handle to a live engine.
@@ -658,17 +693,6 @@ impl RunningEngine {
     /// trigger a manual barge-in from code.
     pub fn barge_in(&self) -> BargeInController {
         self.core.barge.clone()
-    }
-
-    /// Hand out an `AgentContext` for non-handler consumers that need
-    /// to submit tool-call results. Returns `None` in Agent mode
-    /// because tool dispatch only exists in Direct mode — Agent-mode
-    /// brains handle their own tools inline.
-    pub fn context(&self) -> Option<AgentContext> {
-        self.core
-            .tool_result_bus
-            .as_ref()
-            .map(|bus| AgentContext { bus: bus.clone() })
     }
 
     /// Subscribe to the engine's event stream. Multiple subscribers
@@ -721,6 +745,15 @@ impl RunningEngine {
             .send(EngineEvent::EngineStopped { at: Instant::now() });
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        #[cfg(feature = "mcp")]
+        {
+            if let Some(t) = self.core.mcp_forwarder_task {
+                t.abort();
+            }
+            if let Some(registry) = &self.core.mcp_registry {
+                registry.shutdown_all().await;
+            }
+        }
         pipeline_result.map_err(anyhow::Error::from)?
     }
 
@@ -734,6 +767,13 @@ impl RunningEngine {
         self.core.pipeline_task.abort();
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        #[cfg(feature = "mcp")]
+        if let Some(t) = self.core.mcp_forwarder_task.take() {
+            t.abort();
+        }
+        // Note: shutdown() is sync, so we can't await registry shutdown
+        // here. MCP clients' `shutdown()` is best-effort anyway — they
+        // get dropped with the Arc, and rmcp's Drop closes the child.
         Ok(())
     }
 }
@@ -988,236 +1028,6 @@ mod tests {
         engine.shutdown().expect("clean shutdown");
     }
 
-    /// Stateful mock: first call emits a `ToolCall` + `Finished{ToolCall}`;
-    /// subsequent calls emit normal text + `Finished{EndOfStream}`. Lets
-    /// the dispatch round-trip be exercised end-to-end.
-    struct ToolThenAnswerLlm {
-        call_count: Arc<std::sync::atomic::AtomicUsize>,
-    }
-    impl LlmProvider for ToolThenAnswerLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
-            crate::inference::llm::Capabilities {
-                backend: "tool-then-answer-mock",
-                model_name: "ToolThenAnswerLlm".into(),
-                context_length: 0,
-                device: "test".into(),
-                supports_tools: true,
-            }
-        }
-        fn generate_stream(
-            &mut self,
-            _request: crate::inference::llm::GenerationRequest,
-            tx: mpsc::Sender<LlmEvent>,
-            _abort: Arc<AtomicBool>,
-        ) -> Result<()> {
-            let n = self
-                .call_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tokio::spawn(async move {
-                if n == 0 {
-                    // First call: emit a tool call, then pause.
-                    tx.send(LlmEvent::ToolCall(crate::inference::llm::ToolCall {
-                        call_id: "call_42".into(),
-                        name: "get_weather".into(),
-                        arguments: r#"{"city":"Toronto"}"#.into(),
-                    }))
-                    .await
-                    .ok();
-                    tx.send(LlmEvent::Finished {
-                        reason: crate::inference::llm::FinishReason::ToolCall,
-                    })
-                    .await
-                    .ok();
-                } else {
-                    // Continuation: emit a normal sentence + EOS.
-                    tx.send(LlmEvent::Token(crate::media::TokenFrame::now("It's 65°F.")))
-                        .await
-                        .ok();
-                    tx.send(LlmEvent::SentenceBoundary(crate::media::TokenFrame::now(
-                        "It's 65°F.",
-                    )))
-                    .await
-                    .ok();
-                    tx.send(LlmEvent::Finished {
-                        reason: crate::inference::llm::FinishReason::EndOfStream,
-                    })
-                    .await
-                    .ok();
-                }
-            });
-            Ok(())
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tool_call_round_trip_handler_submits_engine_relaunches() {
-        use std::sync::Mutex as StdMutex;
-
-        /// Handler that, on each tool call, submits a canned result via
-        /// the `AgentContext`. Simulates a real handler doing async work
-        /// — `tokio::spawn` so the submission isn't strictly inline.
-        struct EchoToolHandler {
-            seen: Arc<StdMutex<Vec<(u64, String)>>>,
-        }
-        impl AgentHandler for EchoToolHandler {
-            fn on_tool_call(
-                &mut self,
-                turn_id: u64,
-                call: &crate::inference::llm::ToolCall,
-                ctx: &AgentContext,
-            ) {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push((turn_id, call.call_id.clone()));
-                let _ = ctx.submit_tool_result(turn_id, &call.call_id, "65°F partly cloudy");
-            }
-        }
-
-        let seen = Arc::new(StdMutex::new(Vec::new()));
-        let handler = EchoToolHandler { seen: seen.clone() };
-
-        let (source, feed) = ChannelSource::new(16_000);
-        let sink = Arc::new(CapturingSink::new(16_000, 1));
-        let llm = ToolThenAnswerLlm {
-            call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-
-        let engine = EngineBuilder::new(
-            ToggleVad { flip: false },
-            CannedStt,
-            llm,
-            SineToneTts::new(16_000),
-        )
-        .with_source(source)
-        .with_sink(sink.clone() as Arc<dyn AudioSink>)
-        .with_tool_timeout(Duration::from_secs(2))
-        .run(handler)
-        .expect("engine starts");
-
-        let mut events = engine.subscribe();
-
-        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
-        feed.push(f.clone()).await.unwrap();
-        feed.push(f).await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut saw_tool_call = false;
-        let mut saw_continuation_token = false;
-        let mut final_reason = None;
-        let mut metrics_finish_reason = None;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, events.recv()).await {
-                Ok(Ok(EngineEvent::LlmToolCall { call, .. })) => {
-                    assert_eq!(call.call_id, "call_42");
-                    saw_tool_call = true;
-                }
-                Ok(Ok(EngineEvent::LlmToken { text, .. })) => {
-                    if text.contains("65°F") {
-                        saw_continuation_token = true;
-                    }
-                }
-                Ok(Ok(EngineEvent::LlmFinished { reason, .. })) => {
-                    final_reason = Some(reason);
-                }
-                Ok(Ok(EngineEvent::TurnMetrics(m))) => {
-                    metrics_finish_reason = m.finish_reason.clone();
-                    break;
-                }
-                Ok(Ok(_)) => {}
-                _ => break,
-            }
-        }
-
-        assert!(saw_tool_call, "LlmToolCall should reach broadcast");
-        assert!(
-            saw_continuation_token,
-            "continuation LlmToken should reach broadcast after dispatch"
-        );
-        assert!(
-            matches!(
-                final_reason,
-                Some(crate::inference::llm::FinishReason::EndOfStream)
-            ),
-            "final Finished should be EndOfStream, got {final_reason:?}"
-        );
-        assert!(
-            matches!(
-                metrics_finish_reason,
-                Some(crate::inference::llm::FinishReason::EndOfStream)
-            ),
-            "TurnMetrics.finish_reason should be EndOfStream"
-        );
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "handler should see 1 tool call"
-        );
-
-        engine.shutdown().expect("clean shutdown");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn tool_dispatch_times_out_when_handler_never_submits() {
-        // Handler does nothing — never submits a result. Dispatch
-        // should hit the configured timeout and emit Finished{Error}.
-        struct SilentHandler;
-        impl AgentHandler for SilentHandler {}
-
-        let (source, feed) = ChannelSource::new(16_000);
-        let sink = Arc::new(CapturingSink::new(16_000, 1));
-        let llm = ToolThenAnswerLlm {
-            call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        };
-
-        let engine = EngineBuilder::new(
-            ToggleVad { flip: false },
-            CannedStt,
-            llm,
-            SineToneTts::new(16_000),
-        )
-        .with_source(source)
-        .with_sink(sink.clone() as Arc<dyn AudioSink>)
-        .with_tool_timeout(Duration::from_millis(200))
-        .run(SilentHandler)
-        .expect("engine starts");
-
-        let mut events = engine.subscribe();
-        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
-        feed.push(f.clone()).await.unwrap();
-        feed.push(f).await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
-        let mut error_finish = None;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, events.recv()).await {
-                Ok(Ok(EngineEvent::LlmFinished { reason, .. })) => {
-                    if matches!(reason, crate::inference::llm::FinishReason::Error(_)) {
-                        error_finish = Some(reason);
-                        break;
-                    }
-                }
-                Ok(Ok(_)) => {}
-                _ => break,
-            }
-        }
-        assert!(
-            matches!(
-                error_finish,
-                Some(crate::inference::llm::FinishReason::Error(_))
-            ),
-            "expected Finished{{Error}} on tool timeout, got {error_finish:?}"
-        );
-        engine.shutdown().expect("clean shutdown");
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn speech_probability_events_reach_subscribers() {

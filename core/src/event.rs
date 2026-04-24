@@ -107,6 +107,148 @@ pub enum EngineEvent {
         turn_id: u64,
         at: Instant,
     },
+
+    // ---- MCP ------------------------------------------------------
+    //
+    // Only emitted when the `mcp` Cargo feature is on; the variants
+    // compile unconditionally so downstream event handlers don't need
+    // to cfg-gate their match arms. With MCP off, these never fire.
+    //
+    /// A configured MCP server finished its handshake and is ready.
+    /// `tool_count` is the initial tool list size.
+    McpServerConnected {
+        server: String,
+        tool_count: usize,
+        at: Instant,
+    },
+    /// An MCP server connection dropped. `reason` is a best-available
+    /// string (transport error, subprocess exit, voluntary shutdown).
+    /// Tool calls targeting this server will surface as
+    /// `McpDispatchFailed` until reconnect lands in M2.
+    McpServerDisconnected {
+        server: String,
+        reason: String,
+        at: Instant,
+    },
+    /// Server announced `notifications/tools/list_changed`; the
+    /// registry has refreshed the cached list. `tool_count` is the new
+    /// size. M2 actually wires the notification → refresh path; M1
+    /// this variant exists but doesn't fire.
+    McpToolsChanged {
+        server: String,
+        tool_count: usize,
+        at: Instant,
+    },
+    /// Dispatcher started a tool call against an MCP server.
+    McpDispatchStarted {
+        turn_id: u64,
+        call_id: String,
+        server: String,
+        tool: String,
+        at: Instant,
+    },
+    /// Tool call completed successfully. `result_bytes` is the size
+    /// of the response body submitted back as `Message::tool`.
+    McpDispatchCompleted {
+        turn_id: u64,
+        call_id: String,
+        server: String,
+        tool: String,
+        result_bytes: usize,
+        duration_ms: u64,
+        at: Instant,
+    },
+    /// Tool call failed (transport error, server error, timeout,
+    /// tool-not-found, bad arguments). The `error` string is what
+    /// the LLM will see as its `Message::tool { content: "error: ..." }`.
+    McpDispatchFailed {
+        turn_id: u64,
+        call_id: String,
+        /// Empty string when the failure was tool-not-found (no
+        /// server owned the call).
+        server: String,
+        tool: String,
+        error: String,
+        duration_ms: u64,
+        at: Instant,
+    },
+}
+
+#[cfg(feature = "mcp")]
+impl From<crate::mcp::McpEvent> for EngineEvent {
+    fn from(me: crate::mcp::McpEvent) -> Self {
+        use crate::mcp::McpEvent as E;
+        match me {
+            E::ServerConnected {
+                server,
+                tool_count,
+                at,
+            } => EngineEvent::McpServerConnected {
+                server,
+                tool_count,
+                at,
+            },
+            E::ServerDisconnected { server, reason, at } => {
+                EngineEvent::McpServerDisconnected { server, reason, at }
+            }
+            E::ToolsChanged {
+                server,
+                tool_count,
+                at,
+            } => EngineEvent::McpToolsChanged {
+                server,
+                tool_count,
+                at,
+            },
+            E::DispatchStarted {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                at,
+            } => EngineEvent::McpDispatchStarted {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                at,
+            },
+            E::DispatchCompleted {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                result_bytes,
+                duration,
+                at,
+            } => EngineEvent::McpDispatchCompleted {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                result_bytes,
+                duration_ms: duration.as_millis() as u64,
+                at,
+            },
+            E::DispatchFailed {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                error,
+                duration,
+                at,
+            } => EngineEvent::McpDispatchFailed {
+                turn_id,
+                call_id,
+                server,
+                tool,
+                error,
+                duration_ms: duration.as_millis() as u64,
+                at,
+            },
+        }
+    }
 }
 
 impl From<PipelineEvent> for EngineEvent {
