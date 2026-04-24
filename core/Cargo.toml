@@ -77,6 +77,15 @@ tts-kokoro = ["dep:misaki-rs"]
 gpu-directml = ["ort/directml"]
 gpu-coreml = ["ort/coreml"]
 
+# MCP (Model Context Protocol) client. When on, the engine can connect
+# outwards to MCP servers (filesystem, browser, GitHub, etc.) so the LLM
+# can call ecosystem tools without the embedding application implementing
+# them itself. M1 ships stdio transport only (subprocess-launched MCP
+# servers); HTTP + OAuth come in M3. Default off so the no-MCP build
+# stays slim. See `2026-04-23 MCP Client Architecture.md` for the
+# integration design.
+mcp = ["dep:rmcp", "dep:serde", "dep:serde_json", "dep:schemars", "dep:async-trait"]
+
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`
 # without the right flags fails with a clear message instead of a
@@ -143,6 +152,26 @@ rustfft = { version = "6", optional = true }
 # elsewhere. OOV words will be spelled letter-by-letter instead, which
 # is an acceptable tradeoff for common English.
 misaki-rs = { version = "0.3", default-features = false, optional = true }
+
+# Model Context Protocol (MCP) client SDK. Pinned at 1.5 — the 1.x line
+# is the first stable major; 0.x had a different request-param naming
+# convention. Features:
+# * `client`         — only the client side (no server scaffold).
+# * `transport-child-process` — stdio transport via `tokio::process` for
+#   subprocess-launched MCP servers (e.g. `npx @modelcontextprotocol/
+#   server-filesystem`). This is the only transport M1 supports;
+#   Streamable HTTP comes in M3 (`transport-streamable-http-client`).
+# `serde` + `schemars` are pulled in alongside because the rmcp public
+# types reference them; we also use `serde` directly for our own
+# `McpServerSettings` (de)serialisation when settings persistence lands.
+rmcp = { version = "1.5", optional = true, features = ["client", "transport-child-process"] }
+serde = { workspace = true, optional = true }
+schemars = { version = "0.8", optional = true }
+# `async_trait` is used on the `McpClient` trait so our own mock
+# implementations + the real `RmcpClient` can share one vtable. Pulled
+# in only when the `mcp` feature is on — the rest of the crate uses
+# impl-return-types on traits where it can avoid the allocation.
+async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
 env_logger.workspace = true

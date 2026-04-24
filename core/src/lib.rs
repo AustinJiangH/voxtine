@@ -21,6 +21,8 @@ pub mod config;
 pub mod engine;
 pub mod event;
 pub mod inference;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod media;
 pub mod pipeline;
 pub mod settings;
