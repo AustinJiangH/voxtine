@@ -355,6 +355,27 @@ where
         self
     }
 
+    /// Snapshot of the tools the LLM should see this turn. Returns an
+    /// empty vec when no MCP dispatcher is configured (MCP-off build
+    /// or no `with_mcp_registry` call) — the LLM gets no `tools` in
+    /// its request and the rest of the pipeline behaves as a pure
+    /// chatbot. M1 snapshots once per request; M2 will swap to an
+    /// `ArcSwap` so `notifications/tools/list_changed` mid-conversation
+    /// affects the next turn.
+    fn current_tool_defs(&self) -> Vec<crate::inference::llm::ToolDef> {
+        #[cfg(feature = "mcp")]
+        {
+            self.mcp_dispatcher
+                .as_ref()
+                .map(|d| d.tool_defs().to_vec())
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            Vec::new()
+        }
+    }
+
     pub fn barge_in(&self) -> BargeInController {
         self.barge_in.clone()
     }
@@ -889,6 +910,7 @@ where
             self.system_prompt.clone(),
             self.sampling.clone(),
             user_message.clone(),
+            self.current_tool_defs(),
         );
 
         let mut llm = self.llm.lock().await;
@@ -977,12 +999,23 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     let controller = barge;
 
     let user_message = Message::user(user_text);
+    // Snapshot tool defs from the dispatcher (if any). Empty vec when
+    // MCP is off or no tools are registered. The vec gets reused for
+    // continuation requests inside the spawned task.
+    #[cfg(feature = "mcp")]
+    let tools: Vec<crate::inference::llm::ToolDef> = mcp_dispatcher
+        .as_ref()
+        .map(|d| d.tool_defs().to_vec())
+        .unwrap_or_default();
+    #[cfg(not(feature = "mcp"))]
+    let tools: Vec<crate::inference::llm::ToolDef> = Vec::new();
     let initial_request = build_request_with_history(
         &history,
         history_limit,
         system_prompt,
         sampling,
         user_message.clone(),
+        tools.clone(),
     );
     let (initial_tx, initial_rx) = mpsc::channel::<LlmEvent>(32);
     {
@@ -1249,6 +1282,7 @@ fn build_request_with_history(
     system_prompt: Option<String>,
     sampling: SamplingParams,
     user_message: Message,
+    tools: Vec<crate::inference::llm::ToolDef>,
 ) -> GenerationRequest {
     let mut messages = {
         let h = history.lock().unwrap();
@@ -1267,7 +1301,7 @@ fn build_request_with_history(
         sampling,
         max_tokens: None,
         stop: Vec::new(),
-        tools: Vec::new(),
+        tools,
     }
 }
 
@@ -2799,6 +2833,7 @@ mod tests {
             Some("system".to_string()),
             SamplingParams::default(),
             Message::user("u2".to_string()),
+            Vec::new(),
         );
         assert_eq!(req.system_prompt.as_deref(), Some("system"));
         assert_eq!(req.messages.len(), 3);
@@ -2825,11 +2860,49 @@ mod tests {
             None,
             SamplingParams::default(),
             Message::user("u3".to_string()),
+            Vec::new(),
         );
         // 4 historical + 1 new = 5; capped to 2 keeps the last 2.
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].content, "a2");
         assert_eq!(req.messages[1].content, "u3");
+    }
+
+    /// Regression test: the LLM has to actually see the tools the
+    /// pipeline was configured with. A previous version hardcoded
+    /// `tools: Vec::new()` and silently never told the model about
+    /// MCP tools — the model would say "I don't have access" because
+    /// it literally didn't.
+    #[test]
+    fn helper_build_request_with_history_threads_tools_through() {
+        let history = Arc::new(StdMutex::new(Vec::new()));
+        let tools = vec![
+            crate::inference::llm::ToolDef {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters_schema: r#"{"type":"object"}"#.into(),
+            },
+            crate::inference::llm::ToolDef {
+                name: "list_directory".into(),
+                description: "List a directory".into(),
+                parameters_schema: r#"{"type":"object"}"#.into(),
+            },
+        ];
+        let req = build_request_with_history(
+            &history,
+            None,
+            None,
+            SamplingParams::default(),
+            Message::user("hi".to_string()),
+            tools.clone(),
+        );
+        assert_eq!(
+            req.tools.len(),
+            2,
+            "tools must reach the LLM — empty tools = LLM thinks it has no capabilities"
+        );
+        assert_eq!(req.tools[0].name, "read_file");
+        assert_eq!(req.tools[1].name, "list_directory");
     }
 
     #[test]

@@ -515,6 +515,19 @@ async fn main() -> Result<()> {
         builder.with_manual_start()
     };
 
+    // Custom system prompt override. Useful for nudging smaller models
+    // to actually USE the MCP tools — set
+    // `VOIXTIN_DEMO_SYSTEM_PROMPT` to a string that explicitly teaches
+    // the model the `<tool_call>` marker format and shows examples.
+    // The MCP narration guidance still appends automatically when
+    // tools are configured.
+    let builder = if let Ok(prompt) = env::var("VOIXTIN_DEMO_SYSTEM_PROMPT") {
+        eprintln!("  system prompt: custom ({} chars)", prompt.len());
+        builder.with_system_prompt(prompt)
+    } else {
+        builder
+    };
+
     // MCP: if `VOIXTIN_MCP_FILESYSTEM_ROOT` is set, connect to
     // `@modelcontextprotocol/server-filesystem` via `npx` and expose
     // its tools to the LLM. The user can say "list the files in that
