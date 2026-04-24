@@ -33,8 +33,15 @@ pub struct RmcpClient {
     /// client surface isn't `Sync` and we need to call it from the
     /// dispatcher on any async task.
     service: TokioMutex<Option<RunningService<RoleClient, ()>>>,
-    /// Cached tool snapshot. Refreshed via `refresh_tools`.
+    /// Cached tool snapshot (post-whitelist filter). Refreshed via
+    /// `refresh_tools`.
     tools: RwLock<Vec<McpToolDef>>,
+    /// Whitelist of server-local tool names that the client will
+    /// surface. Empty = expose everything. Applied both at connect
+    /// time and on every `refresh_tools`; also enforced at
+    /// `call_tool` time as a defence-in-depth check against a server
+    /// offering a tool post-init that wasn't in the original list.
+    enabled_tools: Vec<String>,
 }
 
 impl RmcpClient {
@@ -47,16 +54,19 @@ impl RmcpClient {
             McpTransportConfig::Stdio(s) => s,
         };
         let service = Self::spawn_and_serve(stdio).await?;
-        let initial_tools = list_tools(&service).await?;
+        let all_tools = list_tools(&service).await?;
+        let initial_tools = apply_whitelist(all_tools, &config.enabled_tools);
 
         let client = Arc::new(Self {
             label: config.label.clone(),
             service: TokioMutex::new(Some(service)),
             tools: RwLock::new(initial_tools),
+            enabled_tools: config.enabled_tools.clone(),
         });
         tracing::info!(
             server = %client.label,
             tool_count = client.tools.read().expect("tools RwLock poisoned").len(),
+            whitelist_size = client.enabled_tools.len(),
             "rmcp: server connected"
         );
         Ok(client)
@@ -148,8 +158,9 @@ impl McpClient for RmcpClient {
         let service = guard
             .as_ref()
             .ok_or_else(|| McpError::Transport("service already shut down".into()))?;
-        let fresh = list_tools(service).await?;
+        let fresh_all = list_tools(service).await?;
         drop(guard);
+        let fresh = apply_whitelist(fresh_all, &self.enabled_tools);
         *self.tools.write().expect("tools RwLock poisoned") = fresh.clone();
         tracing::info!(
             server = %self.label,
@@ -164,6 +175,19 @@ impl McpClient for RmcpClient {
         name: &str,
         arguments_json: &str,
     ) -> Result<ToolCallOutput, McpError> {
+        // Defence-in-depth: if the server grew a tool we didn't
+        // whitelist, the registry should already have filtered it out
+        // of `tool_defs()` — so the LLM shouldn't know about it. But
+        // a drifting model or an exposed-name prefix mismatch could
+        // conceivably reach here with an unlisted name.
+        if !self.enabled_tools.is_empty()
+            && !self.enabled_tools.iter().any(|n| n == name)
+        {
+            return Err(McpError::ToolNotFound {
+                name: format!("{} (not in enabled_tools whitelist)", name),
+            });
+        }
+
         let guard = self.service.lock().await;
         let service = guard
             .as_ref()
@@ -225,6 +249,19 @@ impl McpClient for RmcpClient {
     }
 }
 
+/// Apply the `enabled_tools` whitelist. Empty list = pass-through;
+/// non-empty list = keep only tools whose server-local name is in the
+/// list. Preserves original ordering.
+fn apply_whitelist(tools: Vec<McpToolDef>, whitelist: &[String]) -> Vec<McpToolDef> {
+    if whitelist.is_empty() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|t| whitelist.iter().any(|w| w == &t.name))
+        .collect()
+}
+
 fn flatten_content(contents: &[rmcp::model::Content]) -> String {
     let mut out = String::new();
     for c in contents {
@@ -265,4 +302,52 @@ fn flatten_content(contents: &[rmcp::model::Content]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::client::ToolAnnotations;
+    use super::*;
+
+    fn tool(name: &str) -> McpToolDef {
+        McpToolDef {
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters_schema: "{}".to_string(),
+            annotations: ToolAnnotations::default(),
+        }
+    }
+
+    #[test]
+    fn empty_whitelist_passes_everything_through() {
+        let tools = vec![tool("a"), tool("b"), tool("c")];
+        let out = apply_whitelist(tools, &[]);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn non_empty_whitelist_filters_to_allowed_only() {
+        let tools = vec![tool("read_file"), tool("write_file"), tool("delete_file")];
+        let whitelist = vec!["read_file".to_string()];
+        let out = apply_whitelist(tools, &whitelist);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "read_file");
+    }
+
+    #[test]
+    fn whitelist_preserves_original_order() {
+        let tools = vec![tool("c"), tool("a"), tool("b")];
+        let whitelist = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let out = apply_whitelist(tools, &whitelist);
+        let names: Vec<&str> = out.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["c", "a", "b"], "whitelist filtering should NOT reorder");
+    }
+
+    #[test]
+    fn whitelist_with_no_matches_returns_empty() {
+        let tools = vec![tool("read_file"), tool("write_file")];
+        let whitelist = vec!["nonexistent".to_string()];
+        let out = apply_whitelist(tools, &whitelist);
+        assert!(out.is_empty());
+    }
 }

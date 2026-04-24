@@ -449,6 +449,10 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
             // pipeline surfaces the metric but leaves it `None` here.
             prompt_tokens_reused: None,
             prompt_tokens_new: None,
+            // MCP isn't wired in Brain mode (the in-process MCP server
+            // adapter is deferred future work). Brain-mode turns don't
+            // dispatch MCP tool calls.
+            mcp_dispatch_ms: None,
         };
         let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
     });

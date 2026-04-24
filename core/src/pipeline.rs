@@ -75,6 +75,14 @@ pub struct TurnMetrics {
     /// Number of prompt tokens the backend actually decoded this turn.
     /// Pairs with `prompt_tokens_reused` to tell you the reuse ratio.
     pub prompt_tokens_new: Option<usize>,
+    /// Total wall-clock milliseconds spent dispatching MCP tool calls
+    /// in this turn, summed across every call (a turn may fire many).
+    /// `None` when no MCP dispatch fired (pure chat turn) or when MCP
+    /// isn't configured at all. Pairs naturally with `llm_total` to
+    /// attribute latency between the model and external tooling — a
+    /// turn that takes 3 s with 2.5 s in MCP tells a very different
+    /// story from one that's 3 s of LLM decode.
+    pub mcp_dispatch_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1005,6 +1013,11 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         // reflects the whole turn's cost, not just the final continuation.
         let mut prompt_tokens_reused: Option<usize> = None;
         let mut prompt_tokens_new: Option<usize> = None;
+        // MCP dispatch wall-clock, summed across every call made this
+        // turn. `None` when no dispatch fired (or MCP isn't compiled).
+        // Surfaced on `TurnMetrics.mcp_dispatch_ms` at turn end.
+        #[cfg(feature = "mcp")]
+        let mut mcp_dispatch_ms: Option<u64> = None;
         // Structured per-turn segments: each in-turn tool dispatch
         // produces an `assistant_with_tool_calls` segment + one
         // `tool` segment per call. The final assistant reply (if any)
@@ -1095,7 +1108,10 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                         dispatch_aborted = true;
                                         break;
                                     }
+                                    let dispatch_started = Instant::now();
                                     let outcome = dispatcher.dispatch(turn_id, call).await;
+                                    *mcp_dispatch_ms.get_or_insert(0) +=
+                                        dispatch_started.elapsed().as_millis() as u64;
                                     turn_segments.push(outcome.tool_message);
                                 }
                                 if dispatch_aborted {
@@ -1132,6 +1148,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                         )),
                                         prompt_tokens_reused,
                                         prompt_tokens_new,
+                                        mcp_dispatch_ms,
                                     )
                                     .await;
                                     return;
@@ -1175,6 +1192,10 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                         // SpeechStarted shouldn't log "barge-in" because
                         // there's nothing to interrupt.
                         bot_response_in_flight.store(false, Ordering::Release);
+                        #[cfg(feature = "mcp")]
+                        let dispatch_ms = mcp_dispatch_ms;
+                        #[cfg(not(feature = "mcp"))]
+                        let dispatch_ms: Option<u64> = None;
                         emit_finished_with_metrics(
                             &event_tx,
                             turn_id,
@@ -1187,6 +1208,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                             reason,
                             prompt_tokens_reused,
                             prompt_tokens_new,
+                            dispatch_ms,
                         )
                         .await;
                         return;
@@ -1340,6 +1362,7 @@ async fn emit_finished_with_metrics(
     reason: FinishReason,
     prompt_tokens_reused: Option<usize>,
     prompt_tokens_new: Option<usize>,
+    mcp_dispatch_ms: Option<u64>,
 ) {
     let now = Instant::now();
     let _ = event_tx
@@ -1361,6 +1384,7 @@ async fn emit_finished_with_metrics(
         finish_reason: Some(reason),
         prompt_tokens_reused,
         prompt_tokens_new,
+        mcp_dispatch_ms,
     };
     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }
@@ -1765,6 +1789,13 @@ async fn emit_finished(
         finish_reason: Some(reason),
         prompt_tokens_reused: prompt_reused,
         prompt_tokens_new: prompt_new,
+        // Speculation never dispatches tool calls (the speculative run
+        // may not commit). A committed speculation with a tool call
+        // finalises as tool-call FinishReason but no MCP dispatch
+        // fires from the spec forwarder — the next turn's
+        // `spawn_normal_llm_run` dispatches instead. So dispatch_ms is
+        // always `None` here.
+        mcp_dispatch_ms: None,
     };
     let _ = event_tx.send(PipelineEvent::TurnMetrics(metrics)).await;
 }

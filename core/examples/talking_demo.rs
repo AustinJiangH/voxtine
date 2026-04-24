@@ -316,13 +316,17 @@ impl AgentHandler for DemoHandler {
             }
             _ => String::new(),
         };
+        let mcp_summary = match m.mcp_dispatch_ms {
+            Some(ms) => format!(" | MCP {ms} ms"),
+            None => String::new(),
+        };
         tracing::info!(
             target: "talking_demo",
             turn = m.turn_id,
             ttft = %fmt_ms(m.llm_ttft),
             first_sentence = %fmt_ms(m.llm_first_sentence),
             llm_total_ms = m.llm_total.as_millis() as u64,
-            "⏱  turn metrics{kv_summary}"
+            "⏱  turn metrics{kv_summary}{mcp_summary}"
         );
     }
 }

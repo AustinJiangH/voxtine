@@ -54,6 +54,33 @@ pub trait AgentHandler: Send + 'static {
 pub struct NoOpHandler;
 impl AgentHandler for NoOpHandler {}
 
+/// Guidance appended to the user's system prompt when MCP is wired
+/// and at least one tool is exposed. Tells the model that tool results
+/// arrive as JSON-shaped text and should be summarised conversationally
+/// before they reach TTS — without this, small/medium models read keys
+/// and braces aloud literally.
+const MCP_TTS_GUIDANCE: &str = "\
+You may call tools to fulfil user requests. Tool results arrive as \
+text (often JSON). When narrating a tool result back to the user, \
+summarise it conversationally — do NOT read JSON keys, braces, or \
+field names aloud. The user is listening to spoken audio, not reading \
+the transcript. Keep replies short.";
+
+/// Compose the effective system prompt the engine hands to the
+/// pipeline. Combines the user-supplied prompt (if any) with the MCP
+/// narration guidance (when MCP is wired with at least one tool).
+///
+/// Returns `None` when neither input contributes — pipeline runs with
+/// no system prompt in that case.
+fn compose_system_prompt(user_prompt: Option<&str>, mcp_has_tools: bool) -> Option<String> {
+    match (user_prompt, mcp_has_tools) {
+        (None, false) => None,
+        (Some(p), false) => Some(p.to_string()),
+        (None, true) => Some(MCP_TTS_GUIDANCE.to_string()),
+        (Some(p), true) => Some(format!("{p}\n\n{MCP_TTS_GUIDANCE}")),
+    }
+}
+
 /// Declarative builder for a voice engine.
 pub struct EngineBuilder<V, S, L, T>
 where
@@ -329,7 +356,21 @@ where
         if let Some(dispatcher) = mcp_dispatcher.as_ref() {
             pipeline = pipeline.with_mcp_dispatcher(Arc::clone(dispatcher));
         }
-        if let Some(prompt) = self.system_prompt {
+        // Compose the effective system prompt: caller-supplied text +
+        // MCP narration guidance when MCP is wired with non-empty
+        // tools. Without the addendum, small/medium models tend to
+        // read JSON tool results literally over TTS ("name colon foo
+        // dot txt comma size colon one two three four"). The addendum
+        // is added once, before any turn runs, so it lives in the KV
+        // cache for the whole conversation — no per-turn cost.
+        let composed_prompt = compose_system_prompt(
+            self.system_prompt.as_deref(),
+            #[cfg(feature = "mcp")]
+            mcp_dispatcher.as_ref().map(|d| d.has_tools()).unwrap_or(false),
+            #[cfg(not(feature = "mcp"))]
+            false,
+        );
+        if let Some(prompt) = composed_prompt {
             pipeline = pipeline.with_system_prompt(prompt);
         }
         if let Some(limit) = self.history_limit {
@@ -790,6 +831,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
+
+    // ---- System prompt composition --------------------------------
+
+    #[test]
+    fn compose_no_user_prompt_no_mcp_returns_none() {
+        assert!(compose_system_prompt(None, false).is_none());
+    }
+
+    #[test]
+    fn compose_user_prompt_only_passes_through() {
+        let p = compose_system_prompt(Some("be terse"), false);
+        assert_eq!(p.as_deref(), Some("be terse"));
+    }
+
+    #[test]
+    fn compose_mcp_only_returns_guidance() {
+        let p = compose_system_prompt(None, true).expect("guidance present");
+        assert!(p.contains("Tool results arrive as"));
+        assert!(p.contains("do NOT read JSON keys"));
+    }
+
+    #[test]
+    fn compose_user_prompt_plus_mcp_concatenates() {
+        let p = compose_system_prompt(Some("be terse"), true).expect("composed");
+        assert!(p.starts_with("be terse"));
+        assert!(p.contains("Tool results"));
+        // User prompt + addendum should be separated by a blank line
+        // so the model treats them as distinct directives.
+        assert!(p.contains("\n\n"), "expected blank-line separator");
+    }
 
     /// VAD that flips between Silence and Speech each call. Lets a
     /// test push two frames and observe a full turn cycle.
