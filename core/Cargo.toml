@@ -16,7 +16,7 @@ default = ["llm-mock", "stt-whisper-onnx"]
 # placeholders so downstream consumers can start depending on the
 # feature names.
 llm-mock = []
-llm-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs"]
+llm-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:serde_json"]
 llm-mlx = []
 llm-openvino = []
 

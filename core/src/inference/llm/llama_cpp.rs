@@ -60,6 +60,7 @@ use crate::inference::llm::{
     Capabilities, FinishReason, GenerationRequest, LlmEvent, LlmProvider, Role,
     SamplingParams, SentenceAccumulator,
 };
+use crate::inference::llm::tool_call_parser::{ParsedEvent, ToolCallParser};
 use crate::media::TokenFrame;
 use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -466,7 +467,13 @@ fn load_model(config: &LlamaCppConfig) -> Result<(LlamaModel, Capabilities)> {
         model_name,
         context_length: config.n_ctx as usize,
         device,
-        supports_tools: false, // V1 doesn't parse tool-call tokens.
+        // V2: streaming `<tool_call>{json}</tool_call>` markers are
+        // parsed out via `tool_call_parser` and surfaced as
+        // `LlmEvent::ToolCall`. Whether the model actually emits
+        // markers depends on its training — set this true for any
+        // build of the backend; downstream code that cares about
+        // emit-rate is on the model, not the runtime.
+        supports_tools: true,
     };
 
     Ok((model, capabilities))
@@ -692,29 +699,104 @@ fn inference_body(
     let max_tokens = request.max_tokens.unwrap_or(usize::MAX);
     let mut acc = SentenceAccumulator::new();
     let mut decoder = encoding_rs::UTF_8.new_decoder();
+    // Tool-call marker parser — pulls `<tool_call>{json}</tool_call>`
+    // structures out of the inline text stream and turns them into
+    // `LlmEvent::ToolCall` events. Plain text (including the surrounding
+    // chat-template scaffolding) flows through unchanged. See
+    // [`tool_call_parser`] for the contract.
+    let mut tc_parser = ToolCallParser::new();
     // `n_cur` is the absolute KV-cache position of the NEXT token to
     // be decoded. After step 4 we've written positions `[0, stored.len())`.
     let mut n_cur: i32 = stored.len() as i32;
     let mut emitted: usize = 0;
     let mut first_token_at: Option<std::time::Instant> = None;
 
+    // Helper: push one batch of `ParsedEvent`s out to the consumer.
+    // Returns `Err(())` if the consumer hung up (forces the outer loop
+    // to break with EndOfStream so the worker stays consistent).
+    let forward_events = |events: Vec<ParsedEvent>,
+                           tx: &mpsc::Sender<LlmEvent>,
+                           acc: &mut SentenceAccumulator,
+                           first_token_at: &mut Option<std::time::Instant>|
+     -> Result<(), ()> {
+        for ev in events {
+            match ev {
+                ParsedEvent::Text(text) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if first_token_at.is_none() {
+                        *first_token_at = Some(std::time::Instant::now());
+                    }
+                    if tx
+                        .blocking_send(LlmEvent::Token(TokenFrame::now(text.clone())))
+                        .is_err()
+                    {
+                        return Err(());
+                    }
+                    if let Some(sentence) = acc.push(&text) {
+                        let _ = tx
+                            .blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)));
+                    }
+                }
+                ParsedEvent::ToolCall(call) => {
+                    // Tool calls are pipeline events, not TTS-bound
+                    // text — they must NOT pass through the sentence
+                    // accumulator. Forward as-is; the caller's
+                    // dispatcher routes them to the configured
+                    // backend (MCP server, Brain, etc.).
+                    if tx.blocking_send(LlmEvent::ToolCall(call)).is_err() {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
     let finish_reason = loop {
         if abort.load(Ordering::Relaxed) {
             break FinishReason::Aborted;
         }
         if emitted >= max_tokens {
-            break FinishReason::MaxTokens;
+            // Drain any text held back by the parser (and any
+            // never-closed marker, which the parser surfaces as raw
+            // text on flush) before returning so it isn't lost.
+            let tail_events = tc_parser.flush();
+            let _ = forward_events(tail_events, tx, &mut acc, &mut first_token_at);
+            if let Some(tail) = acc.flush() {
+                let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)));
+            }
+            break if tc_parser.had_tool_calls() {
+                FinishReason::ToolCall
+            } else {
+                FinishReason::MaxTokens
+            };
         }
 
         let token = sampler.sample(ctx, batch.n_tokens() - 1);
         sampler.accept(token);
 
         if model.is_eog_token(token) {
-            // Flush any partial sentence so TTS doesn't drop the tail.
+            // Drain the parser's held-back text (and any never-closed
+            // marker — the parser surfaces it as raw text on flush so
+            // the consumer sees what the model actually produced) and
+            // the sentence accumulator's tail before returning.
+            let tail_events = tc_parser.flush();
+            let _ = forward_events(tail_events, tx, &mut acc, &mut first_token_at);
             if let Some(tail) = acc.flush() {
                 let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)));
             }
-            break FinishReason::EndOfStream;
+            break if tc_parser.had_tool_calls() {
+                // The model paused for a tool call. Caller dispatches,
+                // then re-launches with continuation messages — same
+                // contract as `LlmEvent::ToolCall` followed by
+                // `Finished { reason: ToolCall }` documented in the
+                // provider trait.
+                FinishReason::ToolCall
+            } else {
+                FinishReason::EndOfStream
+            };
         }
 
         let piece = match model.token_to_piece(token, &mut decoder, false, None) {
@@ -725,21 +807,16 @@ fn inference_body(
         };
 
         if !piece.is_empty() {
-            if first_token_at.is_none() {
-                first_token_at = Some(std::time::Instant::now());
-            }
-            if tx
-                .blocking_send(LlmEvent::Token(TokenFrame::now(piece.clone())))
-                .is_err()
-            {
-                // Consumer hung up. We've `sampler.accept`ed the token
-                // but haven't yet decoded it into the KV cache or
-                // pushed it to `stored`, so the context is still in a
-                // consistent state — exit cleanly.
+            // Run through the marker parser. The parser may yield
+            // zero, one, or many events for a single piece (a piece
+            // can contain text + a complete marker + more text).
+            let events = tc_parser.push(&piece);
+            if forward_events(events, tx, &mut acc, &mut first_token_at).is_err() {
+                // Consumer hung up. Same exit path as the original
+                // `LlmEvent::Token` failure — the context is still
+                // consistent because the sampled token has been
+                // accepted but not yet decoded into the KV cache.
                 break FinishReason::EndOfStream;
-            }
-            if let Some(sentence) = acc.push(&piece) {
-                let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)));
             }
         }
         emitted += 1;

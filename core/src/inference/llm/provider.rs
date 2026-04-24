@@ -227,7 +227,7 @@ pub enum FinishReason {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
     /// Stable id the LLM assigned to this call. Matches the
     /// `tool_call_id` on the resulting `Message::tool(...)`.

@@ -21,3 +21,12 @@ pub use provider::*;
 
 #[cfg(feature = "llm-llama-cpp")]
 pub mod llama_cpp;
+
+// Streaming parser that pulls `<tool_call>{json}</tool_call>` markers out
+// of an LLM's text output, used by backends that emit tool calls inline
+// in the token stream (llama.cpp does today; other backends with their
+// own native tool-call protocols can ignore this). Behind the
+// `llm-llama-cpp` feature for now since llama.cpp is the only consumer;
+// graduates to unconditional once a second backend needs it.
+#[cfg(feature = "llm-llama-cpp")]
+pub(crate) mod tool_call_parser;
