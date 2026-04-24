@@ -39,6 +39,7 @@
 pub mod audio;
 pub mod denoise;
 pub mod llm;
+pub mod mcp;
 pub mod models;
 pub mod stt;
 pub mod tts;
@@ -47,6 +48,7 @@ pub mod vad;
 pub use audio::AudioSettings;
 pub use denoise::DenoiseSettings;
 pub use llm::LlmSettings;
+pub use mcp::{McpServerSettings, McpSettings, McpTransportKind};
 pub use models::ModelsSettings;
 pub use stt::SttSettings;
 pub use tts::TtsSettings;
@@ -61,6 +63,13 @@ pub struct Settings {
     pub stt: SttSettings,
     pub tts: TtsSettings,
     pub llm: LlmSettings,
+    /// MCP server list. Default empty (no MCP). `Settings::
+    /// to_engine_config()` does NOT auto-connect these — the caller
+    /// builds a registry via `McpSettings::build_registry().await`
+    /// (async) and hands it to `EngineBuilder::with_mcp_registry`.
+    /// Translator integration lands in `feat/mcp-multi-server-m2`
+    /// alongside settings persistence.
+    pub mcp: McpSettings,
 }
 
 impl Settings {

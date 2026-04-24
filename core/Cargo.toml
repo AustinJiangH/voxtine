@@ -95,7 +95,7 @@ mcp = ["dep:rmcp", "dep:serde", "dep:serde_json", "dep:schemars", "dep:async-tra
 # so bundling both doesn't inflate the demo build meaningfully.
 [[example]]
 name = "talking_demo"
-required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper", "tts-kokoro"]
+required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper", "tts-kokoro", "mcp"]
 
 # Diagnostic: synthesise a known sentence through whichever TTS
 # backend is compiled + pointed at by env vars, then dump the WAV +

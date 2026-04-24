@@ -331,6 +331,20 @@ impl AgentHandler for DemoHandler {
 // Main
 // ---------------------------------------------------------------------
 
+/// Platform-specific `npx` invocation. On Windows the binary is
+/// `npx.cmd`; on Unix it's plain `npx`. The MCP subprocess spawner
+/// resolves the command against `PATH` either way.
+fn npx_command() -> &'static str {
+    #[cfg(windows)]
+    {
+        "npx.cmd"
+    }
+    #[cfg(not(windows))]
+    {
+        "npx"
+    }
+}
+
 fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
     // Priority: explicit env override > Kokoro (recognisable English) >
     // Piper (only if a text-type voice is on disk — the Ukrainian
@@ -496,6 +510,48 @@ async fn main() -> Result<()> {
     } else {
         builder.with_manual_start()
     };
+
+    // MCP: if `VOIXTIN_MCP_FILESYSTEM_ROOT` is set, connect to
+    // `@modelcontextprotocol/server-filesystem` via `npx` and expose
+    // its tools to the LLM. The user can say "list the files in that
+    // folder" and the LLM calls `list_directory` / `read_file` / etc.
+    //
+    // Unset = no MCP; the engine runs as a pure chatbot.
+    //
+    // M2 will add a proper config file + multi-server support; M1
+    // ships one server via env var so the end-to-end path is testable
+    // with zero config file plumbing.
+    let builder = {
+        let mut builder = builder;
+        if let Ok(fs_root) = env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
+            use voixtin_core::settings::{McpServerSettings, McpSettings};
+            eprintln!("  MCP:  filesystem @ {fs_root:?} (via npx @modelcontextprotocol/server-filesystem)");
+            let mcp_settings = McpSettings {
+                servers: vec![McpServerSettings::stdio("filesystem", npx_command())
+                    .with_args([
+                        "-y",
+                        "@modelcontextprotocol/server-filesystem",
+                        fs_root.as_str(),
+                    ])],
+            };
+            match mcp_settings.build_registry().await {
+                Ok(Some(registry)) => {
+                    eprintln!(
+                        "  MCP:  registry ready with {} tool(s)",
+                        registry.tool_defs().len()
+                    );
+                    builder = builder.with_mcp_registry(registry);
+                }
+                Ok(None) => {} // unreachable — we added one server
+                Err(e) => {
+                    eprintln!("  MCP:  FAILED to connect filesystem server: {e}");
+                    eprintln!("        continuing without MCP");
+                }
+            }
+        }
+        builder
+    };
+
     let engine = builder
         .cpal_with_input(capture, PlaybackConfig::default(), input_device.as_deref())
         .context("configuring audio defaults")?
