@@ -52,14 +52,21 @@ impl BargeInController {
         self.inner.aborted.clone()
     }
 
-    /// Whether a barge-in is currently active.
+    /// Whether a barge-in is currently active. Uses Acquire so a reader
+    /// that observes `true` also observes every write made by the thread
+    /// that called `trigger()`.
     pub fn is_aborted(&self) -> bool {
-        self.inner.aborted.load(Ordering::Relaxed)
+        self.inner.aborted.load(Ordering::Acquire)
     }
 
-    /// Current generation id.
+    /// Current generation id. Uses Acquire so that a reader who observes
+    /// the bumped generation also observes every write made before the
+    /// `trigger()` / `reset_for_new_generation()` that bumped it — in
+    /// particular the TTS worker's `synth_barge.generation() != turn_id`
+    /// check, and the speculation forwarder's `turn_id_slot` load that
+    /// follows a `commit_flag` Acquire.
     pub fn generation(&self) -> u64 {
-        self.inner.generation.load(Ordering::Relaxed)
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     /// Register a sink to be flushed on barge-in.
@@ -71,9 +78,13 @@ impl BargeInController {
 
     /// Trigger a barge-in: set the abort flag, bump the generation id so
     /// any in-flight producer's events become stale, and flush all sinks.
+    ///
+    /// Uses Release on both the abort store and the generation bump so
+    /// readers on other threads (TTS worker, LLM forwarder) see a
+    /// consistent before-barge / after-barge view.
     pub fn trigger(&self) {
-        self.inner.aborted.store(true, Ordering::Relaxed);
-        self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        self.inner.aborted.store(true, Ordering::Release);
+        self.inner.generation.fetch_add(1, Ordering::Release);
         if let Ok(sinks) = self.inner.flushables.lock() {
             for sink in sinks.iter() {
                 sink.flush();
@@ -89,9 +100,15 @@ impl BargeInController {
     /// `reset_for_new_generation()` at the start of the next bot response
     /// (clears abort so the new generation can run). By the time reset is
     /// called, sinks have already been flushed.
+    ///
+    /// Release on the generation bump — same rationale as `trigger()`. The
+    /// TTS worker's per-frame `barge.generation() != req.turn_id` check is
+    /// a cross-thread synchronisation point and Relaxed was not sufficient
+    /// to guarantee visibility ordering vs the pipeline task that
+    /// published the new turn_id.
     pub fn reset_for_new_generation(&self) -> u64 {
-        self.inner.aborted.store(false, Ordering::Relaxed);
-        self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1
+        self.inner.aborted.store(false, Ordering::Release);
+        self.inner.generation.fetch_add(1, Ordering::Release) + 1
     }
 }
 

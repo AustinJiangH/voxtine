@@ -240,6 +240,13 @@ where
     /// channel. Drained inside `run_loop` so `Start` / `End` commands
     /// arrive promptly regardless of audio flow.
     conv_rx: Option<mpsc::Receiver<ConversationCommand>>,
+    /// Set true when an LLM turn launches; cleared on natural finish.
+    /// Read in `Decision::SpeechStarted` so the barge-in log only fires
+    /// when there's actually something to interrupt — the first user
+    /// utterance of a fresh conversation shouldn't be flagged as an
+    /// interruption. Shared with the spawned LLM task so it can clear
+    /// the flag from anywhere.
+    bot_response_in_flight: Arc<AtomicBool>,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -273,6 +280,7 @@ where
             history_limit: None,
             conversation_active: true,
             conv_rx: None,
+            bot_response_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -594,8 +602,24 @@ where
                 self.last_partial_text = None;
                 self.last_partial_changed_at = None;
                 self.partial_in_flight = false;
+                // Read BEFORE trigger so we know whether this transition
+                // actually interrupted something. Use Acquire to pair
+                // with the Release-store the LLM forwarder makes when it
+                // sets the flag at turn launch.
+                let was_responding =
+                    self.bot_response_in_flight.swap(false, Ordering::AcqRel);
                 self.barge_in.trigger();
                 self.abort_speculation();
+                if was_responding {
+                    // The bot was mid-response (LLM still streaming or
+                    // TTS still playing) when the user spoke — that's a
+                    // real interruption. Aborted turns don't reach the
+                    // metrics-emit point, so without this log the turn
+                    // simply vanishes from the log timeline. Keep the
+                    // emoji distinct from `🎙 speech started` so it's
+                    // scannable in a long session.
+                    tracing::info!(target: "pipeline", "🛑 barge-in — user interrupted bot response");
+                }
                 self.current_turn = Some(TurnTimer {
                     turn_id: 0,
                     speech_started_at: now,
@@ -724,7 +748,13 @@ where
                     }
                     *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
                     *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
-                    spec.turn_id_slot.store(turn_id, Ordering::Relaxed);
+                    // Release paired with the forwarder's Acquire load
+                    // on turn_id_slot: even though commit_flag's
+                    // Release below is what the forwarder gates on, we
+                    // keep this write Release so any reader that skips
+                    // the commit_flag check (e.g. a future code path)
+                    // still sees a consistent view.
+                    spec.turn_id_slot.store(turn_id, Ordering::Release);
                     spec.commit_flag.store(true, Ordering::Release);
                     spec.decision.notify_waiters();
                 } else {
@@ -745,6 +775,7 @@ where
                         self.sampling.clone(),
                         self.history.clone(),
                         self.history_limit,
+                        self.bot_response_in_flight.clone(),
                     )
                     .await?;
                 }
@@ -764,6 +795,7 @@ where
                     self.sampling.clone(),
                     self.history.clone(),
                     self.history_limit,
+                    self.bot_response_in_flight.clone(),
                 )
                 .await?;
             }
@@ -860,6 +892,10 @@ where
         let (llm_tx, llm_rx) = mpsc::channel::<LlmEvent>(32);
         llm.generate_stream(request, llm_tx, abort_flag.clone())?;
         drop(llm);
+        // Speculation has launched the LLM — mark the response in
+        // flight so the next SpeechStarted is identifiable as a real
+        // interruption. Cleared by the spec forwarder at exit.
+        self.bot_response_in_flight.store(true, Ordering::Release);
 
         let controller = self.barge_in.clone();
         spawn_speculation_forwarder(SpeculationForwarderArgs {
@@ -880,6 +916,7 @@ where
             history_limit: self.history_limit,
             prompt_token_slot: prompt_token_slot.clone(),
             user_message,
+            bot_response_in_flight: self.bot_response_in_flight.clone(),
         });
 
         self.speculation = Some(Speculation {
@@ -931,6 +968,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     sampling: SamplingParams,
     history: Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
+    bot_response_in_flight: Arc<AtomicBool>,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
     let abort_signal = barge.abort_flag();
@@ -949,6 +987,11 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         let mut guard = llm.lock().await;
         guard.generate_stream(initial_request.clone(), initial_tx, abort_signal.clone())?;
     }
+    // LLM launched — mark response in-flight so the next SpeechStarted
+    // can correctly identify itself as a barge-in. Cleared at every
+    // exit point of the spawned task below (natural finish, error,
+    // tool-dispatch failure).
+    bot_response_in_flight.store(true, Ordering::Release);
 
     // Subscribe to the tool-result bus BEFORE the LLM emits anything,
     // so submissions that fire in response to a ToolCall event reach
@@ -1156,6 +1199,10 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                                 std::mem::take(&mut turn_segments),
                             );
                         }
+                        // Bot response is no longer in flight. The next
+                        // SpeechStarted shouldn't log "barge-in" because
+                        // there's nothing to interrupt.
+                        bot_response_in_flight.store(false, Ordering::Release);
                         emit_finished_with_metrics(
                             &event_tx,
                             turn_id,
@@ -1410,6 +1457,13 @@ struct SpeculationForwarderArgs {
     /// Speculation only fires `generate_stream` once so a single
     /// `(reused, new)` pair is sufficient — no accumulator needed.
     prompt_token_slot: Arc<StdMutex<Option<(usize, usize)>>>,
+    /// Cleared by the forwarder on natural finish (committed-EOS path).
+    /// The pipeline's `Decision::SpeechStarted` reads this to decide
+    /// whether to log a barge-in notification — set to true here when
+    /// speculation launches the LLM, cleared when the response wraps
+    /// up cleanly. Aborted speculations don't need to clear it
+    /// explicitly: the next SpeechStarted's swap-false will handle it.
+    bot_response_in_flight: Arc<AtomicBool>,
 }
 
 /// The forwarder has two phases: Buffering (before commit/abort) and
@@ -1437,6 +1491,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
         history_limit,
         user_message,
         prompt_token_slot,
+        bot_response_in_flight,
     } = args;
 
     tokio::spawn(async move {
@@ -1517,6 +1572,10 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                 std::mem::take(&mut assistant_text),
                             )
                             .await;
+                            // commit_and_drain emits Finished; the spec
+                            // run is over so the in-flight flag clears.
+                            bot_response_in_flight
+                                .store(false, Ordering::Release);
                             return;
                         }
                     };
@@ -1574,10 +1633,28 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                             let mut buf = buffered.lock().unwrap();
                             std::mem::take(&mut *buf)
                         };
-                        let turn_id = turn_id_slot.load(Ordering::Relaxed);
+                        let turn_id = turn_id_slot.load(Ordering::Acquire);
                         for ev in drained {
                             if controller.generation() != turn_id {
                                 return;
+                            }
+                            // PromptProcessed is pipeline-internal
+                            // metadata, not a pipe event. Without this
+                            // explicit capture the in-line commit path
+                            // silently loses the KV-reuse metric — the
+                            // commit_and_drain helper handles it, but
+                            // this active-recv path (the common case
+                            // for speculation hits) previously fell
+                            // through `to_pipe_event` which returns
+                            // None for PromptProcessed and dropped it.
+                            if let LlmEvent::PromptProcessed {
+                                reused_tokens,
+                                new_tokens,
+                            } = &ev
+                            {
+                                *prompt_token_slot.lock().unwrap() =
+                                    Some((*reused_tokens, *new_tokens));
+                                continue;
                             }
                             if let Some(pe) = to_pipe_event(ev, turn_id) {
                                 if event_tx.send(pe).await.is_err() {
@@ -1588,7 +1665,7 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                     }
 
                     if committed {
-                        let turn_id = turn_id_slot.load(Ordering::Relaxed);
+                        let turn_id = turn_id_slot.load(Ordering::Acquire);
                         if controller.generation() != turn_id {
                             return;
                         }
@@ -1605,6 +1682,11 @@ fn spawn_speculation_forwarder(args: SpeculationForwarderArgs) {
                                         Message::assistant(std::mem::take(&mut assistant_text)),
                                     );
                                 }
+                                // Spec response done — clear the in-flight
+                                // flag for accurate barge-in logging next
+                                // SpeechStarted.
+                                bot_response_in_flight
+                                    .store(false, Ordering::Release);
                                 emit_finished(
                                     &event_tx,
                                     turn_id,
@@ -1652,7 +1734,7 @@ async fn commit_and_drain(
     history_limit: Option<usize>,
     assistant_text_so_far: String,
 ) {
-    let turn_id = turn_id_slot.load(Ordering::Relaxed);
+    let turn_id = turn_id_slot.load(Ordering::Acquire);
     if controller.generation() != turn_id {
         return;
     }
@@ -1661,11 +1743,13 @@ async fn commit_and_drain(
         std::mem::take(&mut *buf)
     };
     let mut finish_reason: Option<FinishReason> = None;
-    let mut assistant_text = assistant_text_so_far;
+    // `assistant_text_so_far` already carries every Token's text — the
+    // forwarder's main loop pushed to it in the match-arm on Token
+    // before buffering. Re-accumulating from drained tokens here would
+    // double the text committed to history. We only forward drained
+    // events (and capture metadata below); we DON'T re-append tokens.
+    let assistant_text = assistant_text_so_far;
     for ev in drained {
-        if let LlmEvent::Token(t) = &ev {
-            assistant_text.push_str(&t.text);
-        }
         if let LlmEvent::PromptProcessed { reused_tokens, new_tokens } = &ev {
             *prompt_token_slot.lock().unwrap() = Some((*reused_tokens, *new_tokens));
             continue;

@@ -22,6 +22,7 @@ use crate::inference::stt::worker::{self, SttCommand, SttResult};
 use crate::media::{AudioFrame, TokenFrame};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -60,6 +61,10 @@ where
     next_stt_request_id: u64,
     partial_in_flight: bool,
     pending_final: Option<PendingFinal>,
+    /// True while a brain response is being generated/spoken. Read in
+    /// `Decision::SpeechStarted` to log a barge-in notification only
+    /// when the user is actually interrupting an ongoing response.
+    bot_response_in_flight: Arc<AtomicBool>,
 }
 
 impl<V, S, B> BrainPipeline<V, S, B>
@@ -81,6 +86,7 @@ where
             next_stt_request_id: 0,
             partial_in_flight: false,
             pending_final: None,
+            bot_response_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -185,7 +191,12 @@ where
                 self.is_user_speaking = true;
                 self.last_partial_at = None;
                 self.partial_in_flight = false;
+                let was_responding =
+                    self.bot_response_in_flight.swap(false, Ordering::AcqRel);
                 self.barge_in.trigger();
+                if was_responding {
+                    tracing::info!(target: "brain_pipeline", "🛑 barge-in — user interrupted brain response");
+                }
                 self.current_turn = Some(TurnTimer {
                     speech_started_at: now,
                 });
@@ -289,6 +300,7 @@ where
                     pending.speech_started_at,
                     pending.speech_ended_at,
                     stt_final_latency,
+                    self.bot_response_in_flight.clone(),
                 )
                 .await?;
             }
@@ -316,6 +328,7 @@ where
 /// the brain's output mpsc, runs a `SentenceAccumulator` over them to
 /// bucket into sentences for TTS, and emits the same event shape a
 /// Direct-mode LLM run would.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_brain_run<B: Brain + Send + 'static>(
     brain: Arc<Mutex<B>>,
     user_text: String,
@@ -324,6 +337,7 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
     speech_started_at: Instant,
     speech_ended_at: Instant,
     stt_final_latency: Duration,
+    bot_response_in_flight: Arc<AtomicBool>,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
     let abort_signal = barge.abort_flag();
@@ -334,6 +348,10 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
         let mut guard = brain.lock().await;
         guard.respond(user_text, chunk_tx, abort_signal)?;
     }
+    // Brain has launched — flag the response as in flight so the next
+    // SpeechStarted can flag itself as a barge-in. Cleared when the
+    // brain finishes naturally (chunk_rx closes).
+    bot_response_in_flight.store(true, Ordering::Release);
 
     tokio::spawn(async move {
         let mut first_token_at: Option<Instant> = None;
@@ -397,6 +415,11 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
                 .await;
         }
 
+        // Brain run wrapped — clear the response-in-flight flag so the
+        // next SpeechStarted doesn't spuriously log a barge-in. We
+        // clear unconditionally (even on aborted-generation early
+        // return below) because the brain has stopped producing.
+        bot_response_in_flight.store(false, Ordering::Release);
         // Suppress the turn's metrics if this came from an aborted
         // generation (matches Direct-mode behaviour).
         if controller.generation() != turn_id {

@@ -672,14 +672,15 @@ fn inference_body(
         "llama: prompt decoded"
     );
 
-    // Surface the reuse numbers to the pipeline so TurnMetrics carries
-    // them. `reused_tokens` excludes the rollback-for-logits token when
-    // it applied — we count what was actually skipped in this turn's
-    // decode, not what sat in the KV before. `new_tokens` is the
-    // suffix actually decoded.
-    // Best-effort: a dropped event just means the consumer teardown
-    // raced us, which doesn't affect inference.
-    let _ = tx.blocking_send(LlmEvent::PromptProcessed {
+    // Surface KV reuse numbers to the pipeline for TurnMetrics.
+    // Use `try_send` (not `blocking_send`) deliberately: this std-thread
+    // worker must never park on a telemetry-only event. Field-observed
+    // regression: the blocking variant interacted with downstream
+    // scheduling so that the first TTS sentence of each turn was cut
+    // to ~100 ms in the demo. `try_send` can drop the metric when the
+    // channel is full, which is acceptable — the user hears a number
+    // missing from a turn's metrics, not a corrupted audio stream.
+    let _ = tx.try_send(LlmEvent::PromptProcessed {
         reused_tokens: suffix_start,
         new_tokens: suffix.len(),
     });
@@ -902,10 +903,33 @@ fn render_assistant_with_tool_calls(text: &str, calls: &[crate::inference::llm::
             }
         }
         out.push_str("\",\"arguments\":");
-        // arguments is the JSON-encoded args object. Inline verbatim;
-        // if it isn't valid JSON the model still sees the literal
-        // content, which is useful for debugging.
-        out.push_str(&call.arguments);
+        // The contract (`ToolCall::arguments` docs) is that this field
+        // is already JSON-encoded — typically an object literal. Inline
+        // verbatim when the first non-whitespace char looks like a
+        // JSON container; otherwise wrap it as an escaped JSON string
+        // so the surrounding marker stays structurally parseable. This
+        // is a cheap guardrail against backends that accidentally emit
+        // bare strings or malformed payloads; the model still sees the
+        // content, just inside a string literal rather than breaking
+        // the marker.
+        let args_trim = call.arguments.trim_start();
+        let first = args_trim.chars().next();
+        if matches!(first, Some('{' | '[')) {
+            out.push_str(&call.arguments);
+        } else {
+            out.push('"');
+            for c in call.arguments.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+        }
         out.push_str("}</tool_call>");
     }
     out
