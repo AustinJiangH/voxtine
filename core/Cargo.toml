@@ -84,7 +84,24 @@ gpu-coreml = ["ort/coreml"]
 # servers); HTTP + OAuth come in M3. Default off so the no-MCP build
 # stays slim. See `2026-04-23 MCP Client Architecture.md` for the
 # integration design.
-mcp = ["dep:rmcp", "dep:serde", "dep:serde_json", "dep:schemars", "dep:async-trait"]
+mcp = ["serde", "dep:rmcp", "dep:schemars", "dep:async-trait"]
+
+# Make public event + metrics types serde-serializable for use over IPC
+# boundaries (Tauri `window.emit`, Python FFI, websocket bridges, etc.).
+# Events are produce-only on the wire — we derive `Serialize` on every
+# variant of `EngineEvent`, `TurnMetrics`, `ToolCall`, `FinishReason`,
+# and emit them as `#[serde(tag = "type", rename_all = "snake_case")]`
+# tagged JSON so frontends can `switch(event.type)`. No `Deserialize`
+# — the library is the only source of truth.
+#
+# The `Instant` fields are serialized as approximate unix-millis using
+# `SystemTime::now()` at serialization time; for sub-millisecond
+# latency analysis use the `Duration` fields on `TurnMetrics`, which
+# are exact.
+#
+# Default off — pure-Rust consumers using the `EngineEvent` enum
+# directly don't pay for serde monomorphisation.
+serde = ["dep:serde", "dep:serde_json"]
 
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`

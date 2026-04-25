@@ -379,7 +379,7 @@ where
                         let _ = broadcast_tx.send(EngineEvent::McpServerConnected {
                             server: client.label().to_string(),
                             tool_count: client.tools().len(),
-                            at: Instant::now(),
+                            at: Instant::now().into(),
                         });
                     }
                     (Some(dispatcher), Some(rx))
@@ -459,7 +459,7 @@ where
         // Lifecycle: announce the engine is up. We send before the
         // tasks start so a subscriber attached *after* run() returns
         // still observes the right state via the subsequent events.
-        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now() });
+        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
         // --- Filler pre-render --------------------------------------
         // If the caller wired a TTS-phrase filler source, synthesise
@@ -532,7 +532,7 @@ where
                 let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
                     turn_id: req.turn_id,
                     sentence: req.text.clone(),
-                    at: Instant::now(),
+                    at: Instant::now().into(),
                 });
 
                 let barge_for_emit = synth_barge.clone();
@@ -607,7 +607,7 @@ where
                             turn_id,
                             samples: pushed_samples,
                             duration_ms: pushed_duration_ms,
-                            at: Instant::now(),
+                            at: Instant::now().into(),
                         });
                         true
                     });
@@ -634,7 +634,7 @@ where
                             Ok(()) if chunks_emitted > 0 => {
                                 let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
                                     turn_id,
-                                    at: Instant::now(),
+                                    at: Instant::now().into(),
                                 });
                             }
                             Ok(()) => {
@@ -1021,7 +1021,7 @@ impl RunningEngine {
         let _ = self
             .core
             .event_broadcast
-            .send(EngineEvent::EngineStopped { at: Instant::now() });
+            .send(EngineEvent::EngineStopped { at: Instant::now().into() });
         self.core.event_task.abort();
         self.core.tts_task.abort();
         if let Some(t) = self.core.filler_task {
@@ -1045,7 +1045,7 @@ impl RunningEngine {
         let _ = self
             .core
             .event_broadcast
-            .send(EngineEvent::EngineStopped { at: Instant::now() });
+            .send(EngineEvent::EngineStopped { at: Instant::now().into() });
         self.core.pipeline_task.abort();
         self.core.event_task.abort();
         self.core.tts_task.abort();

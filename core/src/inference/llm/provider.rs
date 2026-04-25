@@ -215,6 +215,17 @@ pub struct Capabilities {
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    // Adjacently-tagged (`{"type": ..., "value": ...}`) rather than
+    // internally-tagged: serde's internally-tagged format can't encode
+    // newtype variants carrying a primitive (the `Error(String)` arm).
+    // Adjacent tagging handles unit + newtype variants uniformly —
+    // frontends see `{"type":"error","value":"boom"}` for errors and
+    // `{"type":"max_tokens"}` for unit variants.
+    serde(tag = "type", content = "value", rename_all = "snake_case")
+)]
 pub enum FinishReason {
     EndOfStream,
     MaxTokens,
@@ -228,6 +239,7 @@ pub enum FinishReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ToolCall {
     /// Stable id the LLM assigned to this call. Matches the
     /// `tool_call_id` on the resulting `Message::tool(...)`.

@@ -47,17 +47,46 @@ const SPECULATION_STABILITY: Duration = Duration::from_millis(300);
 
 /// Timings for a single completed user/bot turn.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TurnMetrics {
     pub turn_id: u64,
-    pub speech_started_at: Instant,
-    pub speech_ended_at: Instant,
+    pub speech_started_at: crate::event::Timestamp,
+    pub speech_ended_at: crate::event::Timestamp,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            rename = "stt_final_latency_ms",
+            serialize_with = "crate::event_wire::serialize_duration_as_ms"
+        )
+    )]
     pub stt_final_latency: Duration,
     /// Time-to-first-token: `SpeechEnded` → first token from the LLM.
     /// For speculation hits this can be `Duration::ZERO` — the token
     /// was produced during the user's silence, so it's available at
     /// `SpeechEnded`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            rename = "llm_ttft_ms",
+            serialize_with = "crate::event_wire::serialize_opt_duration_as_ms"
+        )
+    )]
     pub llm_ttft: Option<Duration>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            rename = "llm_first_sentence_ms",
+            serialize_with = "crate::event_wire::serialize_opt_duration_as_ms"
+        )
+    )]
     pub llm_first_sentence: Option<Duration>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            rename = "llm_total_ms",
+            serialize_with = "crate::event_wire::serialize_duration_as_ms"
+        )
+    )]
     pub llm_total: Duration,
     /// Whether this turn was served by a speculation that hit (true),
     /// a speculation that missed and fell through to a fresh LLM run
@@ -1408,8 +1437,8 @@ async fn emit_finished_with_metrics(
         .await;
     let metrics = TurnMetrics {
         turn_id,
-        speech_started_at,
-        speech_ended_at,
+        speech_started_at: speech_started_at.into(),
+        speech_ended_at: speech_ended_at.into(),
         stt_final_latency,
         llm_ttft: first_token_at.map(|t| t.saturating_duration_since(speech_ended_at)),
         llm_first_sentence: first_sentence_at.map(|t| t.saturating_duration_since(speech_ended_at)),
@@ -1813,8 +1842,8 @@ async fn emit_finished(
         .await;
     let metrics = TurnMetrics {
         turn_id,
-        speech_started_at,
-        speech_ended_at,
+        speech_started_at: speech_started_at.into(),
+        speech_ended_at: speech_ended_at.into(),
         stt_final_latency: stt_latency,
         llm_ttft: ttft,
         llm_first_sentence: first_sent,

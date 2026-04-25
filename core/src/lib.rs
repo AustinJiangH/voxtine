@@ -20,6 +20,8 @@ pub mod brain_pipeline;
 pub mod config;
 pub mod engine;
 pub mod event;
+#[cfg(feature = "serde")]
+pub mod event_wire;
 pub mod inference;
 #[cfg(feature = "mcp")]
 pub mod mcp;
