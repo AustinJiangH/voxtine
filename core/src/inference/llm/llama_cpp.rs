@@ -671,12 +671,17 @@ fn inference_body(
     stored.extend_from_slice(suffix);
 
     let prompt_ready_at = std::time::Instant::now();
-    tracing::debug!(
+    // Promote to info so users see this during long prompt decodes —
+    // cold first turns with a large tools block can spend 5-15 s here
+    // on CPU, and without any visible progress the user tends to
+    // think the bot is stuck and barges in, aborting the turn before
+    // any token comes out.
+    tracing::info!(
         prompt_new = suffix.len(),
         prompt_reused = lcp,
         prompt_total = new_tokens.len(),
         ms = prompt_ready_at.duration_since(turn_started_at).as_millis() as u64,
-        "llama: prompt decoded"
+        "llama: prompt decoded — starting sampling"
     );
 
     // Surface KV reuse numbers to the pipeline for TurnMetrics.
