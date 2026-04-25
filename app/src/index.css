@@ -16,9 +16,16 @@
  * See `2026-04-24 Voixtin App Visual Design.md` for rationale.
  * ============================================================ */
 @theme {
-  --color-surface-0: rgba(255, 255, 255, 0.55);
-  --color-surface-1: rgba(255, 255, 255, 0.72);
-  --color-surface-2: rgba(255, 255, 255, 0.92);
+  /* Surface tints — community values for macOS 26 Liquid Glass land
+   * in 0.14–0.22 for content panels and 0.55–0.70 for sidebars
+   * (sidebars are deliberately 2–3× more opaque so source-list text
+   * stays legible against arbitrary content). We sit a touch above
+   * the community values so transcripts read cleanly inside the
+   * floating window — but well below our previous opaque defaults
+   * so the gradient + blur actually do their job. */
+  --color-surface-0: rgba(255, 255, 255, 0.32);
+  --color-surface-1: rgba(255, 255, 255, 0.62);
+  --color-surface-2: rgba(255, 255, 255, 0.88);
   --color-surface-solid: #fafafa;
 
   --color-text-primary: rgba(0, 0, 0, 0.88);
@@ -40,11 +47,17 @@
   --color-tlight-min: #febc2e;
   --color-tlight-max: #28c840;
 
-  --radius-xs: 6px;
-  --radius-sm: 10px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
-  --radius-xl: 28px;
+  /* Radii — anchored to the macOS 26 reverse-engineered set.
+   * Outer-window equivalents are 26 / 18 / 10 / 6pt by toolbar style;
+   * we use 18px for the floating sidebar + content cards, with
+   * smaller values for nested controls and bubbles. Apple snaps any
+   * radius ≥ ~1/3 height to a capsule, so cap is for buttons that
+   * should pill. */
+  --radius-xs: 6px;   /* tags, hairlines */
+  --radius-sm: 8px;   /* small controls (selects, model picker) */
+  --radius-md: 10px;  /* nav items, util buttons */
+  --radius-lg: 16px;  /* bubbles, mid panels */
+  --radius-xl: 18px;  /* sidebar + content cards (window-concentric) */
   --radius-cap: 9999px;
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
@@ -66,9 +79,11 @@
  * @theme system + a runtime CSS-var override is the cleanest way to
  * theme without per-component dark: classes everywhere. */
 .dark {
-  --color-surface-0: rgba(28, 28, 30, 0.55);
-  --color-surface-1: rgba(28, 28, 30, 0.72);
-  --color-surface-2: rgba(28, 28, 30, 0.92);
+  /* Dark-mode surfaces a touch more opaque than light because dark
+   * backgrounds make low-alpha text harder to anchor visually. */
+  --color-surface-0: rgba(28, 28, 30, 0.40);
+  --color-surface-1: rgba(28, 28, 30, 0.65);
+  --color-surface-2: rgba(28, 28, 30, 0.88);
   --color-surface-solid: #1c1c1e;
 
   --color-text-primary: rgba(255, 255, 255, 0.92);
@@ -172,11 +187,14 @@ button:disabled {
  * Tailwind tokens.
  * ============================================================ */
 @layer components {
+  /* Blur radius ~30px matches macOS 26 panels best per community
+   * recreations (lower reads "not blurred", higher goes opaque).
+   * Saturate(180%) revives color the blur drains. */
   .glass {
     background-color: var(--color-surface-0);
     border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
     box-shadow:
       inset 0 1px 0 var(--color-highlight-top),
       var(--shadow-1);
@@ -184,8 +202,8 @@ button:disabled {
   .glass-1 {
     background-color: var(--color-surface-1);
     border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
     box-shadow:
       inset 0 1px 0 var(--color-highlight-top),
       var(--shadow-1);
@@ -193,8 +211,8 @@ button:disabled {
   .glass-2 {
     background-color: var(--color-surface-2);
     border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
     box-shadow:
       inset 0 1px 0 var(--color-highlight-top),
       var(--shadow-3);

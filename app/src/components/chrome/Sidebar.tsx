@@ -51,7 +51,7 @@ export function Sidebar({
 
   return (
     <aside
-      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[28px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
+      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[18px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
     >
       {/* Header: traffic lights + drag region + brand. Doubles as the
        * window-drag handle since there's no separate title bar. */}
@@ -103,7 +103,7 @@ export function Sidebar({
               key={key}
               onClick={() => onChangeView(key)}
               title={collapsed ? label : undefined}
-              className={`flex items-center gap-3 rounded-[14px] text-[13px] font-medium text-left whitespace-nowrap overflow-hidden transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+              className={`flex items-center gap-3 rounded-[10px] text-[13px] font-medium text-left whitespace-nowrap overflow-hidden transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                 collapsed ? "justify-center p-2.5" : "px-3 py-2"
               } ${
                 active
@@ -129,7 +129,7 @@ export function Sidebar({
             <button
               onClick={() => onChangeView("settings")}
               title="Configure models"
-              className="flex items-center justify-between w-full px-2.5 py-2 rounded-[10px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px] transition-colors duration-150 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)]"
+              className="flex items-center justify-between w-full px-2.5 py-2 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px] transition-colors duration-150 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)]"
             >
               <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1 text-left">
                 {summarizeStatus(bootStatus)}
@@ -177,7 +177,7 @@ function SidebarUtilButton({
     <button
       onClick={onClick}
       title={title}
-      className={`flex items-center gap-3 rounded-[14px] text-[12px] font-medium whitespace-nowrap overflow-hidden text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)] transition-colors duration-150 ${
+      className={`flex items-center gap-3 rounded-[10px] text-[12px] font-medium whitespace-nowrap overflow-hidden text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)] transition-colors duration-150 ${
         collapsed ? "justify-center p-2.5" : "px-3 py-2"
       }`}
     >

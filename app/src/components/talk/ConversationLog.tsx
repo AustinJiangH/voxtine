@@ -29,7 +29,7 @@ export function ConversationLog({ entries, partial, emptyHint }: Props) {
   return (
     <div
       ref={scroller}
-      className="glass flex-1 min-h-0 overflow-y-auto flex flex-col gap-2.5 p-6 mx-6 rounded-[28px]"
+      className="glass flex-1 min-h-0 overflow-y-auto flex flex-col gap-2.5 p-6 mx-6 rounded-[18px]"
     >
       {isEmpty && (
         <div className="m-auto text-center text-sm text-[var(--color-text-tertiary)] max-w-[320px] italic">
@@ -149,8 +149,8 @@ function Bubble({
 
   const roleClass =
     role === "user"
-      ? "bg-[var(--color-accent)] text-white border-transparent rounded-[20px] rounded-br-[10px]"
-      : "bg-[var(--color-surface-1)] text-[var(--color-text-primary)] border-[var(--color-hairline)] rounded-[20px] rounded-bl-[10px]";
+      ? "bg-[var(--color-accent)] text-white border-transparent rounded-[16px] rounded-br-[6px]"
+      : "bg-[var(--color-surface-1)] text-[var(--color-text-primary)] border-[var(--color-hairline)] rounded-[16px] rounded-bl-[6px]";
 
   const partialClass = partial ? "opacity-55 italic" : "";
   const streamingClass = streaming
