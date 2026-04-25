@@ -5,6 +5,7 @@ mod commands;
 mod engine_driver;
 mod engine_state;
 mod events;
+mod settings;
 
 use crate::engine_state::EngineCommand;
 
@@ -72,6 +73,8 @@ fn main() {
             commands::engine_initialize,
             commands::start_conversation,
             commands::end_conversation,
+            commands::get_settings,
+            commands::update_settings,
         ])
         .on_window_event(|window, event| {
             use tauri::Manager;

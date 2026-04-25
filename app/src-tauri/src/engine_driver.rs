@@ -127,16 +127,35 @@ async fn run_driver<R: tauri::Runtime>(
                 let _ = reply.send(result);
             }
             EngineCommand::End { reply } => {
+                // Push the Ready status BEFORE awaiting the engine —
+                // end_conversation goes through the pipeline command
+                // channel and finishes asynchronously, so the UI was
+                // briefly seeing stale "active" or worse during the
+                // gap. Optimistic transition fixes the "Preparing
+                // engine…" flash users reported after hangup. If
+                // end_conversation fails (rare), we swap to Error.
+                if engine.is_some() {
+                    controller
+                        .set_status(&app, EngineStatus::Ready)
+                        .await;
+                    log::info!("engine: end_conversation requested");
+                }
                 let result = match engine.as_ref() {
                     None => Err("engine not initialized".to_string()),
                     Some(e) => match e.end_conversation().await {
-                        Ok(()) => {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            let msg = format!("{err:#}");
                             controller
-                                .set_status(&app, EngineStatus::Ready)
+                                .set_status(
+                                    &app,
+                                    EngineStatus::Error {
+                                        message: msg.clone(),
+                                    },
+                                )
                                 .await;
-                            Ok(())
+                            Err(msg)
                         }
-                        Err(err) => Err(format!("{err:#}")),
                     },
                 };
                 let _ = reply.send(result);

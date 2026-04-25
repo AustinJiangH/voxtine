@@ -127,9 +127,21 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
       // Promote the streaming entry to a final sentence (or append a
       // fresh one if no streaming entry — backends that emit sentence-
       // only without tokens land here).
+      //
+      // Trailing-punctuation sentences ("." / "?" alone) and empty
+      // sentences are common artefacts of the LLM's sentence
+      // segmenter — they should NOT create a new bubble. Instead
+      // append the punctuation to the previous assistant entry,
+      // dropping it entirely if there isn't one.
       const text = stringOr(ev.text);
-      if (!text) return state;
+      if (!text || !text.trim()) return state;
       const last = state.entries[state.entries.length - 1];
+
+      // Detect "this sentence is just punctuation / fragment" — no
+      // letters, no digits, just symbols/whitespace. Append rather
+      // than create a new entry.
+      const looksLikeFragment = !/[\p{L}\p{N}]/u.test(text);
+
       if (last && last.role === "assistant_streaming") {
         return {
           ...state,
@@ -139,6 +151,30 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
           ],
         };
       }
+
+      if (
+        looksLikeFragment &&
+        last &&
+        (last.role === "assistant_sentence" ||
+          last.role === "assistant_streaming")
+      ) {
+        // Glue this fragment onto the previous assistant message.
+        const merged = last.text.endsWith(text)
+          ? last.text
+          : `${last.text}${text}`;
+        return {
+          ...state,
+          entries: [
+            ...state.entries.slice(0, -1),
+            { ...last, text: merged },
+          ],
+        };
+      }
+
+      // Fragment with no previous assistant entry to glue onto —
+      // safest to drop.
+      if (looksLikeFragment) return state;
+
       return {
         ...state,
         entries: [

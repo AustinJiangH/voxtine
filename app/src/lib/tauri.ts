@@ -58,3 +58,23 @@ export async function listenEngineEvents(
 ): Promise<UnlistenFn> {
   return listen<EngineEvent>("voixtin:event", (e) => fn(e.payload));
 }
+
+// ---- Settings ---------------------------------------------------
+//
+// Persisted to <platform-config-dir>/voixtin/settings.toml. The
+// engine reads these on each `initialize` call (so changes take
+// effect on next initialize / app restart, not mid-session).
+
+export type AppSettings = {
+  greeting: string;
+  system_prompt: string;
+  filler_enabled: boolean;
+};
+
+export async function getSettings(): Promise<AppSettings> {
+  return invoke("get_settings");
+}
+
+export async function updateSettings(settings: AppSettings): Promise<void> {
+  return invoke("update_settings", { settings });
+}

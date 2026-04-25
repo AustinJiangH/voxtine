@@ -34,10 +34,10 @@ export default function App() {
     if (initFired.current) return;
     if (status.kind !== "uninitialized") return;
     initFired.current = true;
-    initialize({
-      greeting: "Hi, how can I help you today?",
-      fillerEnabled: true,
-    }).catch((e) => {
+    // Empty config — backend merges with persisted settings.toml so
+    // user-saved greeting / system prompt / filler toggle take
+    // effect on app launch.
+    initialize({}).catch((e) => {
       // Surface failure via the status stream — the Tauri command
       // already pushes EngineStatus::Error on failure, but the
       // promise rejection is also worth logging here.
