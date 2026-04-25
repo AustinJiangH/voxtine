@@ -17,6 +17,7 @@ export function SettingsPage() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Initial load.
   useEffect(() => {
@@ -73,12 +74,14 @@ export function SettingsPage() {
   const save = async () => {
     if (!dirty || saving) return;
     setSaving(true);
+    setSaveError(null);
     try {
       await updateSettings(state.draft);
       setState({ kind: "loaded", saved: state.draft, draft: state.draft });
       setSavedAt(Date.now());
     } catch (e) {
       console.error("save settings failed", e);
+      setSaveError(String(e));
     } finally {
       setSaving(false);
     }
@@ -156,10 +159,17 @@ export function SettingsPage() {
         </div>
       </Section>
 
-      {/* Action bar pinned to the bottom of the sheet. Visible only
-       * when there are unsaved changes. */}
-      {dirty && (
+      {/* Action bar pinned to the bottom of the sheet. Visible
+       * when there are unsaved changes OR when the most recent
+       * save failed (so the error stays on screen until next
+       * action). */}
+      {(dirty || saveError) && (
         <div className="sticky bottom-[-12px] -mx-9 mt-6 px-9 py-3 flex items-center justify-end gap-2 bg-[var(--color-surface-1)] border-t border-[var(--color-hairline)] backdrop-blur-[20px]">
+          {saveError && (
+            <span className="mr-auto text-[12px] text-[var(--color-danger)]">
+              Save failed: {saveError}
+            </span>
+          )}
           <button
             onClick={reset}
             disabled={saving}
@@ -169,7 +179,7 @@ export function SettingsPage() {
           </button>
           <button
             onClick={save}
-            disabled={saving}
+            disabled={saving || !dirty}
             className="px-4 py-1.5 rounded-[10px] text-[12px] font-medium bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
           >
             {saving ? "Saving…" : "Save"}

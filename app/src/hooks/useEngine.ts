@@ -12,6 +12,8 @@ import {
   startConversation as startCmd,
 } from "../lib/tauri";
 
+export type EngineHook = ReturnType<typeof useEngine>;
+
 export function useEngine() {
   const [pending, setPending] = useState(false);
   const [bootStatus, setBootStatus] = useState<EngineStatus>({

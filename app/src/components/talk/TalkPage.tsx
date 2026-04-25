@@ -7,8 +7,8 @@
 //   └──────────────────────────────────────────┘
 
 import { useCallback, useMemo } from "react";
-import { useEngine } from "../../hooks/useEngine";
-import { useConversation } from "../../hooks/useEvents";
+import { useEngineCtx } from "../../hooks/EngineProvider";
+import type { ConversationState } from "../../hooks/useEvents";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
@@ -16,8 +16,9 @@ import { ConversationLog } from "./ConversationLog";
 export function TalkPage() {
   // Initialization is handled at the App level (auto-fires on mount).
   // The mic button here is purely start/end.
-  const { start, end, pending } = useEngine();
-  const { entries, partial, audioLevel, status } = useConversation();
+  const { engine, conversation } = useEngineCtx();
+  const { start, end, pending } = engine;
+  const { entries, partial, audioLevel, status } = conversation;
 
   const micState: MicState = useMemo(
     () => deriveMicState(status, partial),
@@ -86,7 +87,7 @@ export function TalkPage() {
 }
 
 function deriveMicState(
-  status: ReturnType<typeof useConversation>["status"],
+  status: ConversationState["status"],
   partial: string,
 ): MicState {
   switch (status.kind) {

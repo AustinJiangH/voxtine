@@ -6,44 +6,36 @@
 // Auto-loads models on mount: the engine kicks off `initialize` as
 // soon as the app opens so the user never has to tap a "load" button.
 // The Talk page's mic button is purely start/end.
+//
+// `<EngineProvider>` wraps everything so the engine + conversation
+// state lives once for the whole app — sidebar (model status pill),
+// TalkPage (mic + transcript), Settings (engine status hint) all
+// read from the same listener instance.
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Sidebar, type ViewKey } from "./components/chrome/Sidebar";
 import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
-import { useEngine } from "./hooks/useEngine";
-import { useConversation } from "./hooks/useEvents";
+import { AutoInit } from "./hooks/AutoInit";
+import { EngineProvider } from "./hooks/EngineProvider";
 import { useSidebar } from "./hooks/useSidebar";
 import { useTheme } from "./hooks/useTheme";
 
 export default function App() {
+  return (
+    <EngineProvider>
+      <AutoInit />
+      <Shell />
+    </EngineProvider>
+  );
+}
+
+function Shell() {
   const { isDark, toggle: toggleTheme } = useTheme();
   const { collapsed, toggle: toggleSidebar } = useSidebar();
   const [view, setView] = useState<ViewKey>("talk");
-
-  // Auto-initialize on first mount. We watch the live status from the
-  // event broadcast (not just the boot snapshot) so a hot-reload
-  // during dev that finds an already-initialized engine doesn't
-  // re-trigger the load.
-  const { initialize } = useEngine();
-  const { status } = useConversation();
-  const initFired = useRef(false);
-  useEffect(() => {
-    if (initFired.current) return;
-    if (status.kind !== "uninitialized") return;
-    initFired.current = true;
-    // Empty config — backend merges with persisted settings.toml so
-    // user-saved greeting / system prompt / filler toggle take
-    // effect on app launch.
-    initialize({}).catch((e) => {
-      // Surface failure via the status stream — the Tauri command
-      // already pushes EngineStatus::Error on failure, but the
-      // promise rejection is also worth logging here.
-      console.error("auto-initialize failed", e);
-    });
-  }, [status.kind, initialize]);
 
   return (
     <>

@@ -2,7 +2,8 @@
 // contained with its own traffic-light controls at the top, so the
 // app has no separate title bar.
 
-import { useEngine } from "../../hooks/useEngine";
+import { useEngineCtx } from "../../hooks/EngineProvider";
+import type { EngineStatus } from "../../lib/tauri";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -41,7 +42,10 @@ export function Sidebar({
   isDark,
   onToggleTheme,
 }: Props) {
-  const { bootStatus } = useEngine();
+  // Use the live status from the conversation reducer rather than
+  // useEngine's one-shot bootStatus — that way the model picker
+  // pill reflects loading progress in real time.
+  const { conversation } = useEngineCtx();
 
   const widthClass = collapsed ? "w-[60px]" : "w-[220px]";
 
@@ -110,7 +114,7 @@ export function Sidebar({
               className="flex items-center justify-between w-full px-2.5 py-2 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px] transition-colors duration-150 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)]"
             >
               <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1 text-left">
-                {summarizeStatus(bootStatus)}
+                {summarizeStatus(conversation.status)}
               </span>
               <ChevronUpDownIcon />
             </button>
@@ -165,7 +169,7 @@ function SidebarUtilButton({
   );
 }
 
-function summarizeStatus(status: ReturnType<typeof useEngine>["bootStatus"]) {
+function summarizeStatus(status: EngineStatus) {
   switch (status.kind) {
     case "uninitialized":
       return "Not loaded";

@@ -98,10 +98,17 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
 
     case "llm_token": {
       // Streaming text grows the latest assistant_streaming entry.
+      // Only when the entry's turn_id matches — otherwise this token
+      // is from a new turn and we start a fresh entry.
       const text = stringOr(ev.text);
       if (!text) return state;
+      const turnId = numberOr(ev.turn_id, 0);
       const last = state.entries[state.entries.length - 1];
-      if (last && last.role === "assistant_streaming") {
+      if (
+        last &&
+        last.role === "assistant_streaming" &&
+        sameTurn(last.meta, turnId)
+      ) {
         const updated = { ...last, text: last.text + text };
         return {
           ...state,
@@ -117,7 +124,7 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
             role: "assistant_streaming",
             text,
             at: numberOr(ev.at),
-            meta: { turn_id: ev.turn_id },
+            meta: { turn_id: turnId },
           },
         ],
       };
@@ -133,16 +140,23 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
       // segmenter — they should NOT create a new bubble. Instead
       // append the punctuation to the previous assistant entry,
       // dropping it entirely if there isn't one.
+      //
+      // Critical: only promote / glue when turn_id matches the last
+      // entry. If a sentence from turn N arrives after turn N+1's
+      // streaming has begun (rare but possible with barge-in), we
+      // must NOT overwrite N+1's text.
       const text = stringOr(ev.text);
       if (!text || !text.trim()) return state;
+      const turnId = numberOr(ev.turn_id, 0);
       const last = state.entries[state.entries.length - 1];
 
-      // Detect "this sentence is just punctuation / fragment" — no
-      // letters, no digits, just symbols/whitespace. Append rather
-      // than create a new entry.
       const looksLikeFragment = !/[\p{L}\p{N}]/u.test(text);
 
-      if (last && last.role === "assistant_streaming") {
+      if (
+        last &&
+        last.role === "assistant_streaming" &&
+        sameTurn(last.meta, turnId)
+      ) {
         return {
           ...state,
           entries: [
@@ -156,9 +170,11 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
         looksLikeFragment &&
         last &&
         (last.role === "assistant_sentence" ||
-          last.role === "assistant_streaming")
+          last.role === "assistant_streaming") &&
+        sameTurn(last.meta, turnId)
       ) {
-        // Glue this fragment onto the previous assistant message.
+        // Glue this fragment onto the previous assistant message of
+        // the same turn.
         const merged = last.text.endsWith(text)
           ? last.text
           : `${last.text}${text}`;
@@ -171,7 +187,7 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
         };
       }
 
-      // Fragment with no previous assistant entry to glue onto —
+      // Fragment with no same-turn previous entry to glue onto —
       // safest to drop.
       if (looksLikeFragment) return state;
 
@@ -184,7 +200,7 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
             role: "assistant_sentence",
             text,
             at: numberOr(ev.at),
-            meta: { turn_id: ev.turn_id },
+            meta: { turn_id: turnId },
           },
         ],
       };
@@ -279,6 +295,19 @@ function appendIfNew(
   const last = entries[entries.length - 1];
   if (last && last.role === "system" && last.text === next.text) return entries;
   return [...entries, next];
+}
+
+/// True iff `meta.turn_id` equals `turnId`. Defensive — some
+/// non-LLM events have no turn_id at all and shouldn't accidentally
+/// "match" by both being undefined.
+function sameTurn(
+  meta: Record<string, unknown> | undefined,
+  turnId: number,
+): boolean {
+  if (!meta) return false;
+  const m = meta.turn_id;
+  if (typeof m !== "number") return false;
+  return m === turnId;
 }
 
 const MAX_ENTRIES = 500;

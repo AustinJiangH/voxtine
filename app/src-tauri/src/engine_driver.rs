@@ -49,35 +49,98 @@ pub fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SharedController {
     let driver_controller = controller.clone();
     let driver_status = status.clone();
     let driver_events = events_tx.clone();
+    // Held only to recover from a panic / setup error and report it
+    // back to the UI. Released as soon as the thread exits cleanly.
+    let recovery_app = app.clone();
+    let recovery_controller = controller.clone();
     thread::Builder::new()
         .name("voixtin-engine".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    log::error!("engine thread: tokio runtime build failed: {e}");
-                    return;
+            // Catch any panic inside the driver loop and surface it
+            // as `EngineStatus::Error` instead of leaving the UI
+            // staring at a stale "Loading…" forever. Without this,
+            // a panic anywhere in run_driver would unwind, kill the
+            // thread, and the only signal Tauri would see is mpsc
+            // sends starting to fail with no user-visible feedback.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        log::error!(
+                            "engine thread: tokio runtime build failed: {e}"
+                        );
+                        return Err(format!("tokio runtime build: {e}"));
+                    }
+                };
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    run_driver(
+                        driver_app,
+                        driver_controller,
+                        driver_status,
+                        driver_events,
+                        cmd_rx,
+                    )
+                    .await;
+                });
+                Ok(())
+            }));
+
+            match result {
+                Ok(Ok(())) => {
+                    log::info!("engine thread exiting cleanly");
                 }
-            };
-            let local = tokio::task::LocalSet::new();
-            local.block_on(&rt, async move {
-                run_driver(
-                    driver_app,
-                    driver_controller,
-                    driver_status,
-                    driver_events,
-                    cmd_rx,
-                )
-                .await;
-            });
-            log::info!("engine thread exiting");
+                Ok(Err(e)) => {
+                    log::error!("engine thread setup failed: {e}");
+                    push_fatal_status(&recovery_app, &recovery_controller, e);
+                }
+                Err(panic_payload) => {
+                    let msg = panic_message(&panic_payload);
+                    log::error!("engine thread panicked: {msg}");
+                    push_fatal_status(
+                        &recovery_app,
+                        &recovery_controller,
+                        format!("engine thread panicked: {msg}"),
+                    );
+                }
+            }
         })
         .expect("failed to spawn voixtin-engine thread");
 
     controller
+}
+
+/// Best-effort status push from a non-async context. Spawns a
+/// detached task on Tauri's runtime so the call works even though
+/// we're outside the engine thread's local runtime here.
+fn push_fatal_status<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    controller: &SharedController,
+    message: String,
+) {
+    let app = app.clone();
+    let controller = controller.clone();
+    tauri::async_runtime::spawn(async move {
+        controller
+            .set_status(&app, EngineStatus::Error { message })
+            .await;
+    });
+}
+
+/// Extract a human-readable panic message from `catch_unwind`'s
+/// payload. Panics carry either `&str` or `String`; anything else
+/// gets a generic label.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
 }
 
 /// Driver loop: process commands until shutdown or channel close.
@@ -112,17 +175,30 @@ async fn run_driver<R: tauri::Runtime>(
                 let _ = reply.send(result);
             }
             EngineCommand::Start { reply } => {
-                let result = match engine.as_ref() {
-                    None => Err("engine not initialized".to_string()),
-                    Some(e) => match e.start_conversation().await {
-                        Ok(()) => {
-                            controller
-                                .set_status(&app, EngineStatus::Active)
-                                .await;
-                            Ok(())
-                        }
-                        Err(err) => Err(format!("{err:#}")),
-                    },
+                // Refuse to start if the engine is in an Error
+                // state — a queued Start that landed after a failed
+                // End would otherwise run against a half-broken
+                // engine and produce a worse error. The user has to
+                // restart the app to clear an Error.
+                let current = controller.snapshot().await;
+                let result = if matches!(current, EngineStatus::Error { .. }) {
+                    Err(
+                        "engine is in an error state; restart the app to recover"
+                            .to_string(),
+                    )
+                } else {
+                    match engine.as_ref() {
+                        None => Err("engine not initialized".to_string()),
+                        Some(e) => match e.start_conversation().await {
+                            Ok(()) => {
+                                controller
+                                    .set_status(&app, EngineStatus::Active)
+                                    .await;
+                                Ok(())
+                            }
+                            Err(err) => Err(format!("{err:#}")),
+                        },
+                    }
                 };
                 let _ = reply.send(result);
             }
