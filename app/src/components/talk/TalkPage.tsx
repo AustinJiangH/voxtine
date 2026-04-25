@@ -14,7 +14,9 @@ import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
 
 export function TalkPage() {
-  const { initialize, start, end, pending } = useEngine();
+  // Initialization is handled at the App level (auto-fires on mount).
+  // The mic button here is purely start/end.
+  const { start, end, pending } = useEngine();
   const { entries, partial, audioLevel, status } = useConversation();
 
   const micState: MicState = useMemo(
@@ -23,13 +25,6 @@ export function TalkPage() {
   );
 
   const onMicClick = useCallback(async () => {
-    if (status.kind === "uninitialized") {
-      await initialize({
-        greeting: "Hi, how can I help you today?",
-        fillerEnabled: true,
-      });
-      return;
-    }
     if (status.kind === "ready") {
       await start();
       return;
@@ -38,10 +33,12 @@ export function TalkPage() {
       await end();
       return;
     }
-  }, [status, initialize, start, end]);
+    // uninitialized / loading / error — nothing to do; auto-init is
+    // running, status will progress on its own.
+  }, [status, start, end]);
 
   const caption = (() => {
-    if (status.kind === "uninitialized") return "Tap to load engine";
+    if (status.kind === "uninitialized") return "Preparing engine…";
     if (status.kind === "loading") return `${status.phase} · ${status.pct}%`;
     if (status.kind === "error") return status.message;
     if (status.kind === "ready") return "Tap to start talking";
@@ -59,11 +56,13 @@ export function TalkPage() {
         entries={entries}
         partial={partial}
         emptyHint={
-          status.kind === "uninitialized"
-            ? "Tap the microphone to load models. The first run takes a few seconds."
+          status.kind === "uninitialized" || status.kind === "loading"
+            ? "Loading models — first run takes a few seconds."
             : status.kind === "ready"
               ? "Models warm. Tap the mic to start a conversation."
-              : undefined
+              : status.kind === "error"
+                ? `Engine error: ${status.message}`
+                : undefined
         }
       />
       <div className="flex-shrink-0 flex justify-center px-6 pt-2 pb-6">
