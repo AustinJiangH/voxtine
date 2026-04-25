@@ -1,0 +1,109 @@
+//! Engine controller — the Send + Sync handle that Tauri's `State<T>`
+//! can hold safely.
+//!
+//! `RunningEngine` is `!Send` on Windows + macOS because CPAL's
+//! `Stream` is bound to a single thread (COM apartment / CoreAudio
+//! AudioUnit). We can't put it directly into `tauri::State`. Instead
+//! we spawn a **dedicated engine thread** with its own current-thread
+//! Tokio runtime, give that thread sole ownership of the engine, and
+//! talk to it via mpsc commands + a broadcast event stream.
+//!
+//! Public surface is the `EngineController`, which is just a couple of
+//! channel handles and a status RwLock — all Send + Sync.
+
+use anyhow::Result;
+use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use voixtin_core::event::EngineEvent;
+
+/// Status the UI sees. Matches `EngineStatus` in
+/// `app/src/lib/tauri.ts`. Internally tagged with `kind`, snake_case
+/// variants — same convention as `EngineEvent` over the wire.
+///
+/// `dead_code` is allowed on the variants because they're constructed
+/// across module boundaries (driver pushes them, controller forwards
+/// them) and rustc's dead-code analysis can't see across the serde
+/// derive into the JSON payload.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngineStatus {
+    Uninitialized,
+    Loading { phase: String, pct: u8 },
+    Ready,
+    Active,
+    Error { message: String },
+}
+
+/// What the controller sends to the dedicated engine thread.
+pub enum EngineCommand {
+    Initialize {
+        config: crate::commands::AppEngineConfig,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Start {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    End {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Sent by the Tauri `CloseRequested` handler so the engine
+    /// thread tears the engine down before the process exits.
+    Shutdown,
+}
+
+/// Send + Sync handle held in `tauri::State`. Tauri commands send
+/// `EngineCommand`s through this; the dedicated engine thread does
+/// the real work.
+pub struct EngineController {
+    cmd_tx: mpsc::UnboundedSender<EngineCommand>,
+    status: Arc<RwLock<EngineStatus>>,
+    /// Forwards every `EngineEvent` from the engine's broadcast onto
+    /// a controller-local broadcast so multiple Tauri command threads
+    /// can subscribe without contending on the engine's bus.
+    pub events: broadcast::Sender<EngineEvent>,
+}
+
+impl EngineController {
+    pub fn new(
+        cmd_tx: mpsc::UnboundedSender<EngineCommand>,
+        status: Arc<RwLock<EngineStatus>>,
+        events: broadcast::Sender<EngineEvent>,
+    ) -> Self {
+        Self {
+            cmd_tx,
+            status,
+            events,
+        }
+    }
+
+    pub async fn snapshot(&self) -> EngineStatus {
+        self.status.read().await.clone()
+    }
+
+    /// Push a `Loading` status. Used by the driver during `Initialize`
+    /// to report progress; exposed publicly so other code paths could
+    /// hypothetically push status updates too (none today).
+    pub async fn set_status<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        status: EngineStatus,
+    ) {
+        *self.status.write().await = status.clone();
+        // Best-effort emit; if the webview isn't listening yet the
+        // event is dropped silently — the next status read picks it up.
+        let _ = app.emit("voixtin:status", status);
+    }
+
+    pub fn send(&self, cmd: EngineCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "engine driver thread is gone".to_string())
+    }
+}
+
+pub type SharedController = Arc<EngineController>;
+
+// `tauri::AppHandle::emit` is the v2 API; bring the trait into scope.
+use tauri::Emitter;

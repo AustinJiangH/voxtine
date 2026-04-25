@@ -8,6 +8,10 @@ Cargo.lock
 /dist
 /out
 .env*
+# Vite + TypeScript build artefacts (per-package)
+**/node_modules/
+**/dist/
+**/tsconfig.tsbuildinfo
 
 # Tauri
 /app/src-tauri/target

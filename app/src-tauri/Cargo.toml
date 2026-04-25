@@ -7,8 +7,25 @@ edition = "2021"
 tauri-build = "2.0.0-rc"
 
 [dependencies]
-voixtin-core = { path = "../../core" }
+# Embed the engine directly. Pull in the same backend set the
+# talking_demo uses so the app has a working out-of-the-box config:
+# Whisper-ONNX (CPU, sane Windows path), llama.cpp (best local LLM),
+# Kokoro + Piper TTS (Kokoro preferred when models are present),
+# MCP for tool calls, and serde for forwarding `EngineEvent` payloads
+# to the webview via Tauri's IPC.
+voixtin-core = { path = "../../core", features = [
+    "stt-whisper-onnx",
+    "llm-llama-cpp",
+    "tts-kokoro",
+    "tts-piper",
+    "mcp",
+    "serde",
+] }
 tauri = { version = "2.0.0-rc", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+anyhow.workspace = true
+log.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

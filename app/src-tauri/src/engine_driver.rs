@@ -1,0 +1,347 @@
+//! Dedicated engine thread.
+//!
+//! Spawns an OS thread at app startup that runs a current-thread
+//! Tokio runtime + a `LocalSet` so it can host `!Send` types
+//! (`RunningEngine` and friends). The thread owns the engine for its
+//! full lifetime; communication is via the channels defined in
+//! [`crate::engine_state`].
+//!
+//! Why a dedicated thread instead of running on Tauri's main runtime:
+//! * `RunningEngine` holds a CPAL `Stream` which is `!Send` on
+//!   Windows and macOS. Tauri's `State<T>` requires `Send + Sync`.
+//! * Putting the engine on its own thread sidesteps that entirely
+//!   and gives us a clean ownership model — the engine has one home,
+//!   and every other code path goes through channels.
+//!
+//! The driver loop is sequential: one command at a time, no
+//! concurrent engine mutations. Plenty for the consumer-app workload
+//! (a single user clicks Initialize / Start / End — no parallelism
+//! required).
+
+use crate::commands::AppEngineConfig;
+use crate::engine_state::{EngineCommand, EngineStatus, SharedController};
+use anyhow::{Context, Result};
+use std::sync::Arc;
+use std::thread;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use voixtin_core::audio::{FillerConfig, GreetingConfig};
+use voixtin_core::config::{
+    EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
+};
+use voixtin_core::engine::NoOpHandler;
+use voixtin_core::event::EngineEvent;
+use voixtin_core::RunningEngine;
+
+/// Kick off the dedicated engine thread + return the controller
+/// handle. Call once at app startup.
+pub fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SharedController {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
+    let status = Arc::new(RwLock::new(EngineStatus::Uninitialized));
+    let (events_tx, _) = broadcast::channel::<EngineEvent>(512);
+
+    let controller = Arc::new(crate::engine_state::EngineController::new(
+        cmd_tx,
+        status.clone(),
+        events_tx.clone(),
+    ));
+
+    let driver_app = app.clone();
+    let driver_controller = controller.clone();
+    let driver_status = status.clone();
+    let driver_events = events_tx.clone();
+    thread::Builder::new()
+        .name("voixtin-engine".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("engine thread: tokio runtime build failed: {e}");
+                    return;
+                }
+            };
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                run_driver(
+                    driver_app,
+                    driver_controller,
+                    driver_status,
+                    driver_events,
+                    cmd_rx,
+                )
+                .await;
+            });
+            log::info!("engine thread exiting");
+        })
+        .expect("failed to spawn voixtin-engine thread");
+
+    controller
+}
+
+/// Driver loop: process commands until shutdown or channel close.
+async fn run_driver<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    controller: SharedController,
+    status: Arc<RwLock<EngineStatus>>,
+    events_tx: broadcast::Sender<EngineEvent>,
+    mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
+) {
+    let mut engine: Option<RunningEngine> = None;
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            EngineCommand::Initialize { config, reply } => {
+                if engine.is_some() {
+                    let _ = reply.send(Err(
+                        "engine is already initialized — restart the app to reload"
+                            .into(),
+                    ));
+                    continue;
+                }
+                let result = build_and_install(
+                    &app,
+                    &controller,
+                    &status,
+                    &events_tx,
+                    config,
+                    &mut engine,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            EngineCommand::Start { reply } => {
+                let result = match engine.as_ref() {
+                    None => Err("engine not initialized".to_string()),
+                    Some(e) => match e.start_conversation().await {
+                        Ok(()) => {
+                            controller
+                                .set_status(&app, EngineStatus::Active)
+                                .await;
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("{err:#}")),
+                    },
+                };
+                let _ = reply.send(result);
+            }
+            EngineCommand::End { reply } => {
+                let result = match engine.as_ref() {
+                    None => Err("engine not initialized".to_string()),
+                    Some(e) => match e.end_conversation().await {
+                        Ok(()) => {
+                            controller
+                                .set_status(&app, EngineStatus::Ready)
+                                .await;
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("{err:#}")),
+                    },
+                };
+                let _ = reply.send(result);
+            }
+            EngineCommand::Shutdown => {
+                if let Some(e) = engine.take() {
+                    if let Err(err) = e.shutdown() {
+                        log::warn!("engine shutdown failed: {err:#}");
+                    }
+                }
+                break;
+            }
+        }
+    }
+    log::info!("engine driver loop exited");
+}
+
+/// The expensive bit: resolve model paths, build the engine, install
+/// it into the driver-local slot, and start the event-forwarder task.
+async fn build_and_install<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    controller: &SharedController,
+    _status: &Arc<RwLock<EngineStatus>>,
+    events_tx: &broadcast::Sender<EngineEvent>,
+    config: AppEngineConfig,
+    slot: &mut Option<RunningEngine>,
+) -> Result<(), String> {
+    macro_rules! push {
+        ($phase:expr, $pct:expr) => {
+            controller
+                .set_status(
+                    app,
+                    EngineStatus::Loading {
+                        phase: $phase.to_string(),
+                        pct: $pct,
+                    },
+                )
+                .await;
+        };
+    }
+
+    push!("Resolving models", 5);
+    let paths = resolve_default_paths().map_err(|e| format!("{e:#}"))?;
+
+    push!("Configuring backends", 15);
+    let cfg = build_engine_config(&paths);
+
+    push!("Loading models (5–15s on cold cache)", 30);
+    // `build_direct` is a sync call that constructs each backend.
+    // Each backend constructor loads the underlying model file —
+    // this is the slow part. We're on the engine thread so blocking
+    // here is fine.
+    let mut builder = cfg
+        .build_direct()
+        .map_err(|e| format!("build_direct: {e:#}"))?
+        .cpal_defaults()
+        .map_err(|e| format!("cpal_defaults: {e:#}"))?
+        .with_manual_start();
+
+    if let Some(prompt) = config.system_prompt.as_deref().filter(|s| !s.is_empty()) {
+        builder = builder.with_system_prompt(prompt);
+    }
+    if let Some(text) = config
+        .greeting
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        builder = builder.with_greeting(GreetingConfig::text(text));
+    }
+    if config.filler_enabled.unwrap_or(true) {
+        builder = builder.with_filler(FillerConfig::default_phrases());
+    }
+
+    push!("Starting engine", 90);
+    let engine = builder
+        .run(NoOpHandler)
+        .map_err(|e| format!("run: {e:#}"))?;
+
+    // Spawn the event forwarder before installing so the first
+    // events the engine emits are captured.
+    let mut rx = engine.subscribe();
+    let events_tx = events_tx.clone();
+    tokio::task::spawn_local(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let _ = events_tx.send(ev);
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    log::warn!(
+                        "engine driver event forwarder lagged by {n} events"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    log::info!("engine broadcast closed; forwarder exiting");
+                    return;
+                }
+            }
+        }
+    });
+
+    *slot = Some(engine);
+    controller.set_status(app, EngineStatus::Ready).await;
+    log::info!("engine ready");
+    Ok(())
+}
+
+/// Pull together the same path-resolution logic the talking_demo uses.
+/// For v1 we read the same env vars + fall back to platform cache —
+/// the app stays compatible with whatever model layout the user
+/// already has working in the demo.
+struct ResolvedPaths {
+    models_root: std::path::PathBuf,
+    whisper_dir: std::path::PathBuf,
+    vad_file: std::path::PathBuf,
+    llm_file: std::path::PathBuf,
+    piper_voice: std::path::PathBuf,
+    kokoro_model: std::path::PathBuf,
+}
+
+fn resolve_default_paths() -> Result<ResolvedPaths> {
+    use std::env;
+    use std::path::PathBuf;
+    use voixtin_core::config::platform_cache_dir;
+
+    let models_root = match env::var_os("VOIXTIN_MODEL_DIR") {
+        Some(p) => PathBuf::from(p),
+        None => platform_cache_dir().context("resolving platform cache dir")?,
+    };
+    if !models_root.exists() {
+        std::fs::create_dir_all(&models_root)
+            .with_context(|| format!("creating model dir {models_root:?}"))?;
+    }
+
+    let pick = |env_var: &str, default: &str| -> PathBuf {
+        match env::var_os(env_var) {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    models_root.join(pb)
+                }
+            }
+            None => models_root.join(default),
+        }
+    };
+
+    Ok(ResolvedPaths {
+        whisper_dir: pick("VOIXTIN_WHISPER_DIR", "whisper-base.en"),
+        vad_file: pick("VOIXTIN_VAD_FILE", "silero-vad/silero_vad.onnx"),
+        llm_file: pick("VOIXTIN_LLM_MODEL", "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
+        piper_voice: pick("VOIXTIN_PIPER_VOICE", "piper/uk_UA-ukrainian_tts-medium/voice.onnx"),
+        kokoro_model: pick("VOIXTIN_KOKORO_MODEL", "kokoro/model_quantized.onnx"),
+        models_root,
+    })
+}
+
+fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
+    let resolver = ModelResolver::empty().with_path(&paths.models_root);
+
+    let vad = VadChoice::Silero {
+        model: paths.vad_file.to_string_lossy().into_owned(),
+        sample_rate: 16_000,
+        start_threshold: None,
+        end_threshold: None,
+        min_silence_ms: None,
+        min_speech_frames: None,
+    };
+    let stt = SttChoice::WhisperOnnx {
+        model: paths.whisper_dir.to_string_lossy().into_owned(),
+        sample_rate: 16_000,
+        use_gpu: false,
+        initial_prompt: None,
+    };
+    let llm = LlmChoice::LlamaCpp {
+        model: paths.llm_file.to_string_lossy().into_owned(),
+        n_ctx: 4096,
+        n_gpu_layers: 0,
+        seed: 0xFFFF_FFFF,
+        threads: 0,
+    };
+    // Prefer Kokoro when its model exists; fall back to Piper.
+    let tts = if paths.kokoro_model.exists() {
+        TtsChoice::Kokoro {
+            model: paths.kokoro_model.to_string_lossy().into_owned(),
+            voices_dir: None,
+            voice: None,
+            speed: 1.0,
+            british_english: false,
+        }
+    } else {
+        TtsChoice::Piper {
+            model: paths.piper_voice.to_string_lossy().into_owned(),
+            voice: None,
+            length_scale: 1.0,
+            noise_scale: 0.667,
+            noise_w: 0.8,
+        }
+    };
+
+    EngineConfig::new()
+        .with_vad(vad)
+        .with_stt(stt)
+        .with_llm(llm)
+        .with_tts(tts)
+        .with_model_resolver(resolver)
+}
