@@ -435,8 +435,8 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
             .await;
         let metrics = TurnMetrics {
             turn_id,
-            speech_started_at,
-            speech_ended_at,
+            speech_started_at: speech_started_at.into(),
+            speech_ended_at: speech_ended_at.into(),
             stt_final_latency,
             llm_ttft: first_token_at.map(|t| t.saturating_duration_since(speech_ended_at)),
             llm_first_sentence: first_sentence_at

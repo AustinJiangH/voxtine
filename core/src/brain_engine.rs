@@ -118,7 +118,7 @@ where
         let barge = pipeline.barge_in();
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
 
-        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now() });
+        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
         // TTS worker — identical to Direct mode.
         let (synth_tx, mut synth_rx) = mpsc::channel::<(String, u64)>(32);
@@ -134,7 +134,7 @@ where
                 let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
                     turn_id,
                     sentence: text.clone(),
-                    at: Instant::now(),
+                    at: Instant::now().into(),
                 });
                 let barge_for_emit = synth_barge.clone();
                 let sink_for_emit = Arc::clone(&synth_sink);
@@ -188,7 +188,7 @@ where
                         turn_id,
                         samples: pushed_samples,
                         duration_ms: pushed_duration_ms,
-                        at: Instant::now(),
+                        at: Instant::now().into(),
                     });
                     true
                 });
@@ -204,7 +204,7 @@ where
                     Ok(()) if chunks > 0 => {
                         let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
                             turn_id,
-                            at: Instant::now(),
+                            at: Instant::now().into(),
                         });
                     }
                     Ok(()) => {}

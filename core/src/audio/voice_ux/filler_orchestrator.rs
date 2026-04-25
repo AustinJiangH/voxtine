@@ -375,7 +375,7 @@ mod tests {
         );
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -395,7 +395,7 @@ mod tests {
         );
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -403,7 +403,7 @@ mod tests {
             turn_id: 1,
             samples: 100,
             duration_ms: 10,
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -427,14 +427,14 @@ mod tests {
         );
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         tx.send(EngineEvent::TtsSynthesisStarted {
             turn_id: 1,
             sentence: "hello".into(),
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -453,12 +453,12 @@ mod tests {
             Duration::from_millis(500),
         );
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         tx.send(EngineEvent::SpeechStarted {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -481,7 +481,7 @@ mod tests {
         );
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -505,7 +505,7 @@ mod tests {
             spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         // Let it start playing (grace expires + at least one frame).
@@ -517,7 +517,7 @@ mod tests {
             turn_id: 1,
             samples: 100,
             duration_ms: 10,
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -540,12 +540,12 @@ mod tests {
             spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         tx.send(EngineEvent::SpeechStarted {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
 
@@ -564,7 +564,7 @@ mod tests {
             spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -597,7 +597,7 @@ mod tests {
         // Armed poll catches it), and — critically — must not call
         // reset_for_new_generation which would clear `aborted`.
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -624,7 +624,7 @@ mod tests {
         );
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -632,7 +632,7 @@ mod tests {
         assert!(first >= 1, "first fire produced no frames");
 
         tx.send(EngineEvent::SpeechEnded {
-            at: std::time::Instant::now(),
+            at: std::time::Instant::now().into(),
         })
         .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
