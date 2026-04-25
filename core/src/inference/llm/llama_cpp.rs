@@ -933,9 +933,31 @@ fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
 /// free-text reply.
 fn flatten_messages(request: &GenerationRequest) -> Vec<(&'static str, String)> {
     let mut flat: Vec<(&'static str, String)> = Vec::with_capacity(request.messages.len() + 1);
-    if let Some(sys) = request.system_prompt.as_ref() {
-        flat.push(("system", sys.clone()));
+
+    // Build the effective system message. llama.cpp's
+    // `apply_chat_template` C API doesn't accept a `tools` parameter,
+    // so even though `request.tools` lists every available function the
+    // model never sees them via the template's normal path. We work
+    // around this by manually injecting a Hermes/Qwen-shaped tools
+    // section into the system message — this is the format Qwen3,
+    // Qwen2.5, Hermes-3, and Llama-3.1+ models are trained to expect.
+    // For models trained on a different format the section is harmless
+    // free-form text the model can still read.
+    let tools_section = if request.tools.is_empty() {
+        None
+    } else {
+        Some(render_tools_section(&request.tools))
+    };
+    let effective_system = match (request.system_prompt.as_ref(), tools_section.as_ref()) {
+        (None, None) => None,
+        (Some(s), None) => Some(s.clone()),
+        (None, Some(t)) => Some(t.clone()),
+        (Some(s), Some(t)) => Some(format!("{s}\n\n{t}")),
+    };
+    if let Some(sys) = effective_system {
+        flat.push(("system", sys));
     }
+
     for m in &request.messages {
         let content = if m.role == Role::Assistant && !m.tool_calls.is_empty() {
             render_assistant_with_tool_calls(&m.content, &m.tool_calls)
@@ -945,6 +967,58 @@ fn flatten_messages(request: &GenerationRequest) -> Vec<(&'static str, String)> 
         flat.push((role_str(m.role), content));
     }
     flat
+}
+
+/// Render the `request.tools` list into the Hermes/Qwen-shaped
+/// `<tools>...</tools>` system-message section. This is what
+/// Qwen2.5/3 and Hermes models are trained to produce `<tool_call>`
+/// markers in response to.
+///
+/// Each tool becomes one JSON line inside the `<tools>` block:
+/// `{"name": "...", "description": "...", "parameters": {<schema>}}`.
+/// The trailing prose tells the model the response format.
+///
+/// Note we don't go through any chat template here — this is raw text
+/// that the per-template renderer treats as the system message.
+fn render_tools_section(tools: &[crate::inference::llm::ToolDef]) -> String {
+    let mut out = String::from(
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>",
+    );
+    for t in tools {
+        // Parse parameters_schema as JSON so we can re-embed it as a
+        // proper JSON value (not a quoted string). If the schema isn't
+        // valid JSON, fall back to an empty object — the LLM will see
+        // a usable signature minus the param hints.
+        let parameters: serde_json::Value = serde_json::from_str(&t.parameters_schema)
+            .unwrap_or_else(|_| {
+                tracing::warn!(
+                    tool = %t.name,
+                    "parameters_schema is not valid JSON; rendering with empty parameters"
+                );
+                serde_json::Value::Object(serde_json::Map::new())
+            });
+        let entry = serde_json::json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": parameters,
+        });
+        out.push('\n');
+        // Compact JSON — the model just needs the structure, not pretty
+        // print. Saves tokens.
+        out.push_str(&serde_json::to_string(&entry).unwrap_or_default());
+    }
+    out.push_str(
+        "\n</tools>\n\n\
+         For each function call, return a json object with function name and arguments \
+         within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n\
+         {\"name\": <function-name>, \"arguments\": <args-json-object>}\n\
+         </tool_call>",
+    );
+    out
 }
 
 /// Render an assistant message's free-text content + its tool_calls
@@ -1157,6 +1231,87 @@ mod tests {
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].0, "user");
         assert_eq!(flat[0].1, "hi");
+    }
+
+    #[test]
+    fn flatten_messages_injects_tools_section_into_system_message() {
+        // Regression: llama.cpp's `apply_chat_template` doesn't accept
+        // a tools parameter, so the pipeline has to fold tools into
+        // the system message manually. Without this, the model never
+        // sees any tool definitions even when `request.tools` is
+        // populated — symptom: bot says "I can't access files" even
+        // with MCP fully wired.
+        use crate::inference::llm::ToolDef;
+        let req = GenerationRequest {
+            messages: vec![Message::user("list files")],
+            system_prompt: Some("be concise".into()),
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: vec![
+                ToolDef {
+                    name: "list_directory".into(),
+                    description: "List files in a directory.".into(),
+                    parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#.into(),
+                },
+                ToolDef {
+                    name: "read_file".into(),
+                    description: "Read the contents of a text file.".into(),
+                    parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#.into(),
+                },
+            ],
+        };
+        let flat = flatten_messages(&req);
+        // System message is present with both the user's prompt AND
+        // the tools section.
+        assert_eq!(flat[0].0, "system");
+        let sys = &flat[0].1;
+        assert!(sys.starts_with("be concise"));
+        assert!(sys.contains("# Tools"));
+        assert!(sys.contains("<tools>"));
+        assert!(sys.contains("</tools>"));
+        assert!(sys.contains("\"name\":\"list_directory\""));
+        assert!(sys.contains("\"name\":\"read_file\""));
+        // The Hermes/Qwen tool-call marker format is described.
+        assert!(sys.contains("<tool_call>"));
+        assert!(sys.contains("</tool_call>"));
+        // The user message follows intact.
+        assert_eq!(flat[1].0, "user");
+        assert_eq!(flat[1].1, "list files");
+    }
+
+    #[test]
+    fn flatten_messages_tools_section_without_user_system_prompt() {
+        // When the caller didn't supply a system prompt but tools are
+        // configured, the tools section stands alone as the system
+        // message.
+        use crate::inference::llm::ToolDef;
+        let req = GenerationRequest {
+            messages: vec![Message::user("hi")],
+            system_prompt: None,
+            sampling: SamplingParams::default(),
+            max_tokens: None,
+            stop: Vec::new(),
+            tools: vec![ToolDef {
+                name: "ping".into(),
+                description: "Ping.".into(),
+                parameters_schema: "{}".into(),
+            }],
+        };
+        let flat = flatten_messages(&req);
+        assert_eq!(flat[0].0, "system");
+        assert!(flat[0].1.contains("# Tools"));
+        assert!(flat[0].1.contains("\"name\":\"ping\""));
+    }
+
+    #[test]
+    fn flatten_messages_no_tools_no_system_produces_no_system_entry() {
+        // Sanity: empty tools + no system prompt → no synthesised
+        // system message. Matches original behaviour.
+        let req = GenerationRequest::from_user("hi");
+        let flat = flatten_messages(&req);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].0, "user");
     }
 
     #[test]

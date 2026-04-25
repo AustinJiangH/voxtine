@@ -19,7 +19,7 @@
 //! | `VOIXTIN_MODEL_DIR`     | `./models/` if it exists (dev tree), else the platform cache dir: `~/.cache/voixtin/models/` (Linux), `~/Library/Caches/voixtin/models/` (macOS), `%LOCALAPPDATA%\voixtin\Cache\models\` (Windows). Created on first use. |
 //! | `VOIXTIN_WHISPER_MODEL` | `whisper-base.en/` (a directory, not a file)  |
 //! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
-//! | `VOIXTIN_LLM_MODEL`     | `llm/qwen2.5-0.5b-instruct-q4_k_m.gguf`         |
+//! | `VOIXTIN_LLM_MODEL`     | `llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (tool-call-trained) |
 //! | `VOIXTIN_KOKORO_MODEL`  | `kokoro/model_quantized.onnx`                    |
 //! | `VOIXTIN_KOKORO_VOICE`  | `af_heart` (US female, HF default)               |
 //! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
@@ -82,7 +82,11 @@
 //!   `VOIXTIN_WHISPER_MODEL=whisper-large-v3-turbo` if you have a GPU
 //!   build of ORT or are willing to trade latency for accuracy.
 //! - `snakers4/silero-vad` → `src/silero_vad/data/silero_vad.onnx`
-//! - `Qwen/Qwen2.5-0.5B-Instruct-GGUF` → `qwen2.5-0.5b-instruct-q4_k_m.gguf`
+//! - `unsloth/Qwen3-4B-Instruct-2507-GGUF` → `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`
+//!   (~2.5 GB, default). Trained on Hermes-style `<tool_call>` markers so
+//!   MCP tool dispatch works reliably. Smaller alternatives
+//!   (`Qwen2.5-3B-Instruct`, `Qwen2.5-1.5B-Instruct`) work but tool-
+//!   calling gets flakier as the model shrinks.
 //! - `rhasspy/piper-voices` → any `phoneme_type: "text"` voice. The only
 //!   one at the time of writing is `uk_UA-ukrainian_tts-medium`.
 //!
@@ -126,7 +130,14 @@ use voixtin_core::pipeline::TurnMetrics;
 const LEGACY_MODELS_DIR: &str = "models";
 const DEFAULT_WHISPER_DIR: &str = "whisper-base.en";
 const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
-const DEFAULT_LLM_FILE: &str = "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+// Default to Qwen3-4B-Instruct-2507. Rationale: the 0.5B model we
+// shipped earlier doesn't reliably emit `<tool_call>` markers (it
+// wasn't trained on the protocol strongly enough), so with MCP wired
+// it hallucinates results instead of calling tools. Qwen3-4B is the
+// smallest size that tool-calls reliably for the filesystem demo.
+// Override with `VOIXTIN_LLM_MODEL=<relative-or-absolute-path>` if
+// you want a smaller/larger variant.
+const DEFAULT_LLM_FILE: &str = "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const DEFAULT_PIPER_VOICE: &str = "piper/uk_UA-ukrainian_tts-medium/voice.onnx";
 const DEFAULT_KOKORO_MODEL: &str = "kokoro/model_quantized.onnx";
 
