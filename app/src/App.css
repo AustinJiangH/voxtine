@@ -1,0 +1,27 @@
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  /* Inherit transparent body so the gradient + glass system handles
+   * all background painting. */
+  background: transparent;
+  /* Round the corners on the outer surface so the transparent window
+   * looks like a polished pane rather than a raw rectangle. The Tauri
+   * window itself is rectangular; this is purely visual masking. */
+  overflow: hidden;
+}
+
+.app__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.app__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}

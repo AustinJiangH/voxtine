@@ -11,9 +11,14 @@
     "windows": [
       {
         "title": "Voixtin",
-        "width": 960,
-        "height": 720,
-        "resizable": true
+        "width": 1080,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 540,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true
       }
     ],
     "security": {

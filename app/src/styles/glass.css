@@ -1,0 +1,49 @@
+/* Liquid Glass surface mixins. Three densities — keep them straight:
+ *   .glass     — content overlays (transcripts, popovers)
+ *   .glass-1   — chrome (sidebar, title bar)
+ *   .glass-2   — modal sheets, near-solid for legibility
+ *
+ * The inset top highlight + outer shadow are what give the glass its
+ * "edge" quality — without them the surface looks flat. Animating
+ * `backdrop-filter` is GPU-expensive, so we never transition it; we
+ * transition the surface color instead.
+ */
+
+.glass,
+.glass-1,
+.glass-2 {
+  border: 1px solid var(--border-hairline);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    inset 0 1px 0 var(--highlight-top),
+    var(--shadow-1);
+}
+
+.glass {
+  background-color: var(--surface-0);
+}
+
+.glass-1 {
+  background-color: var(--surface-1);
+}
+
+.glass-2 {
+  background-color: var(--surface-2);
+  box-shadow:
+    inset 0 1px 0 var(--highlight-top),
+    var(--shadow-3);
+}
+
+/* Reduced-transparency mode: kill the blur entirely so the body
+ * gradient doesn't bleed through. The token override pushes the
+ * surface color to opaque, but `backdrop-filter` is still expensive
+ * to compute even when the layer above is opaque, so drop it too. */
+@media (prefers-reduced-transparency) {
+  .glass,
+  .glass-1,
+  .glass-2 {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}

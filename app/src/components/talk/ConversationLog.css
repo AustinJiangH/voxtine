@@ -1,0 +1,112 @@
+.convo {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 24px;
+  border-radius: var(--radius-xl);
+  margin: 0 24px;
+  background-color: var(--surface-0);
+}
+
+.convo__empty {
+  margin: auto;
+  text-align: center;
+  font-size: 14px;
+  color: var(--text-tertiary);
+  max-width: 320px;
+  font-style: italic;
+}
+
+.convo__row {
+  display: flex;
+  width: 100%;
+}
+.convo__row.right { justify-content: flex-end; }
+.convo__row.left  { justify-content: flex-start; }
+.convo__row.center { justify-content: center; }
+
+.convo__bubble {
+  max-width: 70%;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  font-size: 14px;
+  line-height: 20px;
+  word-wrap: break-word;
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-1);
+  white-space: pre-wrap;
+}
+
+.convo__bubble--user {
+  background: var(--accent);
+  color: white;
+  border-color: transparent;
+  border-bottom-right-radius: var(--radius-sm);
+}
+
+.convo__bubble--assistant {
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border-bottom-left-radius: var(--radius-sm);
+}
+
+.convo__bubble--partial {
+  opacity: 0.55;
+  font-style: italic;
+}
+
+.convo__bubble--streaming {
+  border-color: var(--accent);
+  box-shadow:
+    var(--shadow-1),
+    inset 3px 0 0 var(--accent);
+}
+
+.convo__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: var(--radius-cap);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-0);
+}
+
+.convo__chip--tool {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.convo__chip--result {
+  color: var(--text-secondary);
+  background: var(--surface-1);
+}
+
+.convo__rule {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: var(--radius-cap);
+  font-size: 11px;
+  color: var(--warn);
+  background: rgba(255, 149, 0, 0.12);
+  border: 1px solid transparent;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: var(--weight-semibold);
+}
+
+.convo__system {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+}

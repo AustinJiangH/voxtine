@@ -1,0 +1,126 @@
+/* Design tokens — see `2026-04-24 Voixtin App Visual Design.md` in the
+ * Obsidian vault for the full spec + rationale. Values here are the
+ * concrete starting points; iterate visually as the app fills in.
+ */
+
+:root {
+  /* ---- Surfaces (light) -------------------------------------- */
+  --surface-0: rgba(255, 255, 255, 0.55);
+  --surface-1: rgba(255, 255, 255, 0.72);
+  --surface-2: rgba(255, 255, 255, 0.92);
+  --surface-solid: #fafafa;
+
+  /* ---- Text (light) ------------------------------------------ */
+  --text-primary: rgba(0, 0, 0, 0.88);
+  --text-secondary: rgba(0, 0, 0, 0.58);
+  --text-tertiary: rgba(0, 0, 0, 0.36);
+  --text-disabled: rgba(0, 0, 0, 0.20);
+
+  /* ---- Accents (shared) -------------------------------------- */
+  --accent: #007aff;
+  --accent-hover: #0066d6;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --danger: #ff3b30;
+  --warn:   #ff9500;
+  --ok:     #34c759;
+
+  /* ---- Edges (light) ----------------------------------------- */
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --highlight-top:   rgba(255, 255, 255, 0.55);
+
+  /* ---- Background gradient (window-level, light) ------------- */
+  --bg-gradient:
+    radial-gradient(1200px 800px at 30% 20%, #d4e4ff 0%, transparent 60%),
+    radial-gradient(1000px 700px at 80% 90%, #ffd4e8 0%, transparent 55%),
+    linear-gradient(180deg, #f5f5f7 0%, #e8e8ed 100%);
+
+  /* ---- Radii ------------------------------------------------- */
+  --radius-xs:  6px;
+  --radius-sm:  10px;
+  --radius-md:  14px;
+  --radius-lg:  20px;
+  --radius-xl:  28px;
+  --radius-cap: 9999px;
+
+  /* ---- Shadows ----------------------------------------------- */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.08);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.16);
+  --shadow-orb: 0 20px 60px rgba(0, 122, 255, 0.22);
+
+  /* ---- Typography -------------------------------------------- */
+  --font-display: 28px / 36px;
+  --font-title:   18px / 24px;
+  --font-body:    14px / 20px;
+  --font-meta:    12px / 16px;
+  --font-mono:    13px "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --weight-regular:  400;
+  --weight-medium:   500;
+  --weight-semibold: 600;
+  --weight-bold:     700;
+
+  /* ---- Motion ------------------------------------------------ */
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out:    cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  --dur-fast:   150ms;
+  --dur-base:   240ms;
+  --dur-slow:   400ms;
+  --dur-slower: 600ms;
+}
+
+:root.dark {
+  --surface-0: rgba(28, 28, 30, 0.55);
+  --surface-1: rgba(28, 28, 30, 0.72);
+  --surface-2: rgba(28, 28, 30, 0.92);
+  --surface-solid: #1c1c1e;
+
+  --text-primary: rgba(255, 255, 255, 0.92);
+  --text-secondary: rgba(255, 255, 255, 0.62);
+  --text-tertiary: rgba(255, 255, 255, 0.40);
+  --text-disabled: rgba(255, 255, 255, 0.22);
+
+  --accent: #0a84ff;
+  --accent-hover: #4ba3ff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+  --danger: #ff453a;
+  --warn:   #ff9f0a;
+  --ok:     #30d158;
+
+  --border-hairline: rgba(255, 255, 255, 0.10);
+  --highlight-top:   rgba(255, 255, 255, 0.18);
+
+  --bg-gradient:
+    radial-gradient(1200px 800px at 30% 20%, #2a3a5c 0%, transparent 60%),
+    radial-gradient(1000px 700px at 80% 90%, #3a2a44 0%, transparent 55%),
+    linear-gradient(180deg, #1a1a1c 0%, #0e0e10 100%);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.50);
+  --shadow-orb: 0 20px 60px rgba(10, 132, 255, 0.30);
+}
+
+/* ---- Accessibility honors --------------------------------------- */
+@media (prefers-reduced-transparency) {
+  :root {
+    --surface-0: var(--surface-solid);
+    --surface-1: var(--surface-solid);
+    --surface-2: var(--surface-solid);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --text-primary: rgba(0, 0, 0, 1);
+    --text-secondary: rgba(0, 0, 0, 0.78);
+    --border-hairline: rgba(0, 0, 0, 0.32);
+  }
+  :root.dark {
+    --text-primary: rgba(255, 255, 255, 1);
+    --text-secondary: rgba(255, 255, 255, 0.82);
+    --border-hairline: rgba(255, 255, 255, 0.32);
+  }
+}
