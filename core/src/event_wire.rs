@@ -4,31 +4,31 @@
 //! consumers that try to serialize events get a clear compile error
 //! ("`Serialize` is not implemented for `EngineEvent`").
 //!
-//! ## Timestamp semantics
+//! ## What lives here
 //!
-//! [`Timestamp`](crate::event::Timestamp) (which wraps `Instant`) is
-//! serialized as an approximate unix-millis value captured via
-//! [`std::time::SystemTime::now`] at **serialization time**. Typical
-//! error: <1ms vs event emission. Plenty for driving UI like "bot
-//! started speaking at 12:34:56"; NOT suitable for sub-ms latency
-//! measurement — for that use the `Duration` fields on
-//! [`crate::pipeline::TurnMetrics`], which are computed at the emit
-//! site from monotonic `Instant`s and are exact.
-//!
-//! `Duration` fields are serialized as whole milliseconds (u64) so
-//! JSON consumers don't have to pick apart a `{secs, nanos}` struct.
-//! This matches the convention already used for `duration_ms` in
-//! [`crate::event::EngineEvent::McpDispatchCompleted`] (which keeps
-//! that explicit name even when serde is off).
+//! Serialization adapters that can't be expressed as `#[derive]`:
+//! custom `Duration` → `u64` ms helpers consumed by `TurnMetrics`
+//! fields. `Timestamp`'s `Serialize` impl lives on the type itself
+//! (see [`crate::event::Timestamp`] — its doc comment has the full
+//! precision contract).
 //!
 //! ## JSON shape
 //!
-//! Events use `#[serde(tag = "type", rename_all = "snake_case")]`:
+//! `EngineEvent` is internally-tagged (`tag = "type"`) with
+//! snake_case variants:
 //!
 //! ```json
 //! {"type": "speech_started", "at": 1735084800123}
 //! {"type": "llm_token", "text": "hello", "at": 1735084800125, "turn_id": 42}
 //! ```
+//!
+//! `FinishReason` is adjacently-tagged (`tag = "type", content =
+//! "value"`) because internally-tagged can't encode its
+//! `Error(String)` variant.
+//!
+//! Durations serialize as whole milliseconds (`u64`) under renamed
+//! keys (`llm_ttft_ms`, `llm_total_ms`, etc.) so JSON consumers
+//! don't have to pick apart serde's default `{secs, nanos}` struct.
 
 #![cfg(feature = "serde")]
 

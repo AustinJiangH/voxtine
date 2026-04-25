@@ -15,23 +15,62 @@ use crate::inference::llm::{FinishReason, ToolCall};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use std::time::Instant;
 
-/// Monotonic event timestamp. Transparent wrapper around `Instant` so
-/// all existing `.elapsed()` / subtraction math keeps working via
-/// `Deref`, but gains a `Serialize` impl (under the `serde` feature)
-/// that avoids sprinkling `#[serde(serialize_with = ...)]` across every
-/// variant of every event enum.
+/// Monotonic event timestamp — a transparent `Instant` wrapper.
 ///
-/// Wall-clock conversion at serialize time is approximate — see
-/// [`crate::event_wire`] for the precision contract. For precise
-/// latencies use the `Duration` fields on
-/// [`crate::pipeline::TurnMetrics`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timestamp(pub Instant);
+/// `Timestamp` exists so event variants can carry a time value that
+/// is (a) usable for cross-event duration math via `Deref<Target =
+/// Instant>` and (b) directly `Serialize`-able when the `serde`
+/// feature is on. Without this type, every `at: Instant` field on
+/// every variant would need its own `#[serde(serialize_with = "...")]`
+/// attribute.
+///
+/// # Precision contract for the serialized form
+///
+/// The `Serialize` impl calls `SystemTime::now()` at **serialization
+/// time** (not at emit time) and emits the result as unix-millis
+/// `u64`. Two consequences:
+///
+/// * **Per-event absolute error is typically <1 ms.** Suitable for
+///   UI display ("bot started speaking at 12:34:56") and coarse
+///   logging.
+/// * **Relative error between events is NOT bounded by emit-time
+///   ordering.** Two events produced 1 s apart at the emit site may
+///   serialize with wall-clock deltas that differ by the gap between
+///   their `serialize` calls. If a subscriber serializes events from
+///   a queue that lagged 200 ms, the first event's serialized
+///   timestamp is ~200 ms after its emit time, while the most recent
+///   event's is ~0 ms after. Do NOT use serialized `at` values for
+///   latency calculation or ordering assertions.
+///
+/// For exact latency measurements, use the `Duration` fields on
+/// [`crate::pipeline::TurnMetrics`] — they're computed at the emit
+/// site from monotonic `Instant`s and serialize as exact millis.
+/// For ordering, use the `turn_id` field that most event variants
+/// carry, or sort by emit-site receive order.
+///
+/// # Invariants
+///
+/// The inner `Instant` field is not publicly exposed: callers must
+/// go through [`Timestamp::now`] or [`From<Instant>`] so a stale
+/// `Instant` (one captured seconds or minutes ago) can't land in a
+/// struct that serializes assuming the `Instant` is "recent". The
+/// `Deref` impl gives read-only access to the inner value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(Instant);
 
 impl Timestamp {
-    /// `Timestamp::now()` — sugar for `Instant::now().into()`.
+    /// Capture the current `Instant` as a `Timestamp`. Equivalent to
+    /// `Instant::now().into()`.
     pub fn now() -> Self {
         Self(Instant::now())
+    }
+
+    /// Borrow the inner `Instant`. Rarely needed — `Deref` makes
+    /// `Instant`'s methods available on `Timestamp` directly — but
+    /// exposed for call sites that need `Instant` by value without
+    /// copying (cheap: `Instant: Copy`).
+    pub fn as_instant(&self) -> Instant {
+        self.0
     }
 }
 
@@ -51,10 +90,9 @@ impl std::ops::Deref for Timestamp {
 #[cfg(feature = "serde")]
 impl serde::Serialize for Timestamp {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        // See module docs in `event_wire` — we emit an approximate
-        // wall-clock unix-millis using `SystemTime::now()` at
-        // serialization time (not emit time). Good enough for UI;
-        // exact latency comes from `TurnMetrics` durations.
+        // See the type doc for the precision contract. We emit an
+        // approximate wall-clock unix-millis using `SystemTime::now()`
+        // at serialization time, not at emit time.
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -345,6 +383,48 @@ impl From<PipelineEvent> for EngineEvent {
     }
 }
 
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn from_instant_round_trips() {
+        let inst = Instant::now();
+        let ts: Timestamp = inst.into();
+        assert_eq!(ts.as_instant(), inst);
+        // `Deref` gives us access to `Instant` methods directly.
+        let _ = ts.elapsed();
+    }
+
+    #[test]
+    fn timestamps_are_ordered_like_instants() {
+        // Derives `PartialOrd` + `Ord` so consumers can sort events.
+        // Slight sleep to ensure the second timestamp is strictly
+        // later even under wall-clock jitter.
+        let a = Timestamp::now();
+        sleep(Duration::from_millis(2));
+        let b = Timestamp::now();
+        assert!(a < b, "a={a:?} b={b:?}");
+        let mut v = vec![b, a];
+        v.sort();
+        assert_eq!(v[0], a);
+        assert_eq!(v[1], b);
+    }
+
+    #[test]
+    fn deref_to_instant_enables_subtraction() {
+        // Call-site ergonomics check: `ts_a.duration_since(*ts_b)`
+        // works via `Deref<Target = Instant>`.
+        let a = Instant::now();
+        sleep(Duration::from_millis(1));
+        let b: Timestamp = Instant::now().into();
+        let d = b.duration_since(a);
+        assert!(d >= Duration::from_millis(1));
+    }
+}
+
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::*;
@@ -591,5 +671,25 @@ mod serde_tests {
                 "type must be snake_case lowercase: {t}"
             );
         }
+    }
+
+    /// Regression guard: the `mcp` Cargo feature composes onto
+    /// `serde` (see `core/Cargo.toml`), so enabling `mcp` alone must
+    /// still produce serializable events. If someone later swaps
+    /// `"serde"` back out of mcp's feature list, this test stops
+    /// compiling — which is exactly the signal we want, since Tauri
+    /// and Python FFI consumers rely on that transitive pull.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_feature_transitively_serializes_mcp_variants() {
+        let ev = EngineEvent::McpServerConnected {
+            server: "filesystem".into(),
+            tool_count: 3,
+            at: Instant::now().into(),
+        };
+        let v = serde_json::to_value(&ev).expect("mcp feature should imply serde");
+        assert_eq!(v["type"], "mcp_server_connected");
+        assert_eq!(v["server"], "filesystem");
+        assert_eq!(v["tool_count"], 3);
     }
 }
