@@ -1,8 +1,6 @@
 // Talk page — main view. Layout:
 //   ┌──────────────────────────────────────────┐
-//   │                                          │
-//   │       [ ConversationLog (scrolls) ]      │
-//   │                                          │
+//   │   ConversationLog (scrolls)              │
 //   │                                          │
 //   ├──────────────────────────────────────────┤
 //   │              [ MicButton ]               │
@@ -14,13 +12,15 @@ import { useConversation } from "../../hooks/useEvents";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
-import "./TalkPage.css";
 
 export function TalkPage() {
   const { initialize, start, end, pending } = useEngine();
   const { entries, partial, audioLevel, status } = useConversation();
 
-  const micState: MicState = useMemo(() => deriveMicState(status, partial), [status, partial]);
+  const micState: MicState = useMemo(
+    () => deriveMicState(status, partial),
+    [status, partial],
+  );
 
   const onMicClick = useCallback(async () => {
     if (status.kind === "uninitialized") {
@@ -38,7 +38,6 @@ export function TalkPage() {
       await end();
       return;
     }
-    // loading / error: ignore
   }, [status, initialize, start, end]);
 
   const caption = (() => {
@@ -55,7 +54,7 @@ export function TalkPage() {
   })();
 
   return (
-    <div className="talk">
+    <div className="flex-1 flex flex-col min-h-0 pt-5">
       <ConversationLog
         entries={entries}
         partial={partial}
@@ -67,7 +66,7 @@ export function TalkPage() {
               : undefined
         }
       />
-      <div className="talk__dock">
+      <div className="flex-shrink-0 flex justify-center px-6 pt-2 pb-6">
         <MicButton
           state={micState}
           audioLevel={audioLevel}
@@ -94,12 +93,7 @@ function deriveMicState(
     case "error":
       return "error";
     case "active":
-      // partial transcript means user is currently speaking
       if (partial) return "listening";
-      // No specific signal for "thinking" vs "speaking" yet — surface
-      // "listening" as the steady state during active. A future
-      // enhancement: drive thinking/speaking via TtsSynthesisStarted /
-      // TtsChunkReady events tracked in the conversation reducer.
       return "listening";
   }
 }

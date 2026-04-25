@@ -1,15 +1,17 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
 
 // Tauri-friendly Vite config:
-//   * Fixed port 1420 for the dev server (matches what tauri.conf.json
-//     would expect when devUrl is set; left here for `npm run dev`
-//     standalone testing too).
+//   * Tailwind v4 via the official Vite plugin — no PostCSS config,
+//     no `tailwind.config.js`. Theme + custom utilities live in CSS
+//     (see `src/index.css`).
+//   * Fixed port 1420 for the dev server.
 //   * `clearScreen: false` so Tauri's compile output isn't clobbered.
 //   * Build output to `app/dist/` — matches `frontendDist` in
 //     tauri.conf.json.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   clearScreen: false,
   server: {
     port: 1420,

@@ -1,16 +1,9 @@
 // Scrollable conversation log. Renders the reduced ConversationEntry
-// list from `useConversation` as bubbles + annotations.
-//
-//   user_final / user_partial → right-aligned bubble (partial = ghost)
-//   assistant_streaming / assistant_sentence → left bubble
-//   tool_call / tool_result → centered annotation chip
-//   interruption → centered "—— interrupted ——" rule
-//   system → centered subtle text
+// list as bubbles + annotations.
 
 import { useEffect, useRef } from "react";
 import type { ConversationEntry } from "../../hooks/useEvents";
 import { AlertIcon, WrenchIcon } from "../chrome/icons";
-import "./ConversationLog.css";
 
 interface Props {
   entries: ConversationEntry[];
@@ -21,9 +14,7 @@ interface Props {
 export function ConversationLog({ entries, partial, emptyHint }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll to bottom when new entries arrive — but only if the
-  // user is already near the bottom, so we don't yank them away
-  // mid-scroll-up.
+  // Auto-scroll only when the user is already near the bottom.
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -36,21 +27,25 @@ export function ConversationLog({ entries, partial, emptyHint }: Props) {
   const isEmpty = entries.length === 0 && !partial;
 
   return (
-    <div className="convo glass" ref={scroller}>
+    <div
+      ref={scroller}
+      className="glass flex-1 min-h-0 overflow-y-auto flex flex-col gap-2.5 p-6 mx-6 rounded-[28px]"
+    >
       {isEmpty && (
-        <div className="convo__empty">
-          {emptyHint ?? "Tap the microphone to start. Your conversation will appear here."}
+        <div className="m-auto text-center text-sm text-[var(--color-text-tertiary)] max-w-[320px] italic">
+          {emptyHint ??
+            "Tap the microphone to start. Your conversation will appear here."}
         </div>
       )}
       {entries.map((entry) => (
         <Entry key={entry.id} entry={entry} />
       ))}
       {partial && (
-        <div className="convo__row right">
-          <div className="convo__bubble convo__bubble--user convo__bubble--partial">
+        <Row align="right">
+          <Bubble role="user" partial>
             {partial}
-          </div>
-        </div>
+          </Bubble>
+        </Row>
       )}
     </div>
   );
@@ -61,66 +56,130 @@ function Entry({ entry }: { entry: ConversationEntry }) {
     case "user_final":
     case "user_partial":
       return (
-        <div className="convo__row right">
-          <div
-            className={`convo__bubble convo__bubble--user ${
-              entry.role === "user_partial" ? "convo__bubble--partial" : ""
-            }`}
-          >
+        <Row align="right">
+          <Bubble role="user" partial={entry.role === "user_partial"}>
             {entry.text}
-          </div>
-        </div>
+          </Bubble>
+        </Row>
       );
 
     case "assistant_streaming":
     case "assistant_sentence":
       return (
-        <div className="convo__row left">
-          <div
-            className={`convo__bubble convo__bubble--assistant ${
-              entry.role === "assistant_streaming" ? "convo__bubble--streaming" : ""
-            }`}
+        <Row align="left">
+          <Bubble
+            role="assistant"
+            streaming={entry.role === "assistant_streaming"}
           >
             {entry.text}
-          </div>
-        </div>
+          </Bubble>
+        </Row>
       );
 
     case "tool_call":
       return (
-        <div className="convo__row center">
-          <div className="convo__chip convo__chip--tool">
+        <Row align="center">
+          <Chip variant="tool">
             <WrenchIcon width={12} height={12} />
             <span>{entry.text}</span>
-          </div>
-        </div>
+          </Chip>
+        </Row>
       );
 
     case "tool_result":
       return (
-        <div className="convo__row center">
-          <div className="convo__chip convo__chip--result">
+        <Row align="center">
+          <Chip variant="result">
             <span>{entry.text}</span>
-          </div>
-        </div>
+          </Chip>
+        </Row>
       );
 
     case "interruption":
       return (
-        <div className="convo__row center">
-          <div className="convo__rule">
+        <Row align="center">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] uppercase tracking-[0.05em] font-semibold text-[var(--color-warn)] bg-[rgba(255,149,0,0.12)]">
             <AlertIcon width={12} height={12} />
             <span>{entry.text}</span>
           </div>
-        </div>
+        </Row>
       );
 
     case "system":
     default:
       return (
-        <div className="convo__row center">
-          <div className="convo__system">{entry.text}</div>
-        </div>
+        <Row align="center">
+          <div className="text-[11px] text-[var(--color-text-tertiary)] tracking-[0.04em] uppercase px-2 py-0.5">
+            {entry.text}
+          </div>
+        </Row>
       );
   }
+}
+
+function Row({
+  align,
+  children,
+}: {
+  align: "left" | "right" | "center";
+  children: React.ReactNode;
+}) {
+  const justify =
+    align === "right"
+      ? "justify-end"
+      : align === "center"
+        ? "justify-center"
+        : "justify-start";
+  return <div className={`flex w-full ${justify}`}>{children}</div>;
+}
+
+function Bubble({
+  role,
+  partial,
+  streaming,
+  children,
+}: {
+  role: "user" | "assistant";
+  partial?: boolean;
+  streaming?: boolean;
+  children: React.ReactNode;
+}) {
+  const base =
+    "max-w-[70%] px-3.5 py-2.5 text-sm leading-5 break-words border whitespace-pre-wrap shadow-[var(--shadow-1)]";
+
+  const roleClass =
+    role === "user"
+      ? "bg-[var(--color-accent)] text-white border-transparent rounded-[20px] rounded-br-[10px]"
+      : "bg-[var(--color-surface-1)] text-[var(--color-text-primary)] border-[var(--color-hairline)] rounded-[20px] rounded-bl-[10px]";
+
+  const partialClass = partial ? "opacity-55 italic" : "";
+  const streamingClass = streaming
+    ? "border-[var(--color-accent)] shadow-[var(--shadow-1),inset_3px_0_0_var(--color-accent)]"
+    : "";
+
+  return (
+    <div className={`${base} ${roleClass} ${partialClass} ${streamingClass}`}>
+      {children}
+    </div>
+  );
+}
+
+function Chip({
+  variant,
+  children,
+}: {
+  variant: "tool" | "result";
+  children: React.ReactNode;
+}) {
+  const variantClass =
+    variant === "tool"
+      ? "text-[var(--color-accent)] bg-[var(--color-accent-soft)] border-transparent"
+      : "text-[var(--color-text-secondary)] bg-[var(--color-surface-1)] border-[var(--color-hairline)]";
+  return (
+    <div
+      className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-[11px] font-mono border ${variantClass}`}
+    >
+      {children}
+    </div>
+  );
 }

@@ -1,1 +1,333 @@
-@import "./styles/globals.css";
+@import "tailwindcss";
+
+/* ============================================================
+ * Dark-mode strategy: class-based.
+ * `useTheme` toggles `.dark` on <html>; the `dark:` variant maps
+ * to "any element under .dark".
+ * ============================================================ */
+@variant dark (&:where(.dark, .dark *));
+
+/* ============================================================
+ * Design tokens — Liquid Glass / macOS 26.
+ * Exposed as Tailwind theme tokens so utilities like
+ *   bg-surface-1, text-accent, rounded-cap
+ * work directly in JSX className.
+ *
+ * See `2026-04-24 Voixtin App Visual Design.md` for rationale.
+ * ============================================================ */
+@theme {
+  --color-surface-0: rgba(255, 255, 255, 0.55);
+  --color-surface-1: rgba(255, 255, 255, 0.72);
+  --color-surface-2: rgba(255, 255, 255, 0.92);
+  --color-surface-solid: #fafafa;
+
+  --color-text-primary: rgba(0, 0, 0, 0.88);
+  --color-text-secondary: rgba(0, 0, 0, 0.58);
+  --color-text-tertiary: rgba(0, 0, 0, 0.36);
+  --color-text-disabled: rgba(0, 0, 0, 0.20);
+
+  --color-accent: #007aff;
+  --color-accent-hover: #0066d6;
+  --color-accent-soft: rgba(0, 122, 255, 0.12);
+  --color-danger: #ff3b30;
+  --color-warn: #ff9500;
+  --color-ok: #34c759;
+
+  --color-hairline: rgba(0, 0, 0, 0.08);
+  --color-highlight-top: rgba(255, 255, 255, 0.55);
+
+  --color-tlight-close: #ff5f57;
+  --color-tlight-min: #febc2e;
+  --color-tlight-max: #28c840;
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+  --radius-cap: 9999px;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.08);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.16);
+  --shadow-orb: 0 20px 60px rgba(0, 122, 255, 0.22);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui,
+    sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+/* Dark-mode token overrides — same names, different values. The
+ * @theme system + a runtime CSS-var override is the cleanest way to
+ * theme without per-component dark: classes everywhere. */
+.dark {
+  --color-surface-0: rgba(28, 28, 30, 0.55);
+  --color-surface-1: rgba(28, 28, 30, 0.72);
+  --color-surface-2: rgba(28, 28, 30, 0.92);
+  --color-surface-solid: #1c1c1e;
+
+  --color-text-primary: rgba(255, 255, 255, 0.92);
+  --color-text-secondary: rgba(255, 255, 255, 0.62);
+  --color-text-tertiary: rgba(255, 255, 255, 0.40);
+  --color-text-disabled: rgba(255, 255, 255, 0.22);
+
+  --color-accent: #0a84ff;
+  --color-accent-hover: #4ba3ff;
+  --color-accent-soft: rgba(10, 132, 255, 0.18);
+  --color-danger: #ff453a;
+  --color-warn: #ff9f0a;
+  --color-ok: #30d158;
+
+  --color-hairline: rgba(255, 255, 255, 0.10);
+  --color-highlight-top: rgba(255, 255, 255, 0.18);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.50);
+  --shadow-orb: 0 20px 60px rgba(10, 132, 255, 0.30);
+}
+
+/* ============================================================
+ * Reset + base
+ * ============================================================ */
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--color-text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: transparent;
+  user-select: none;
+}
+
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+::selection {
+  background: var(--color-accent-soft);
+  color: inherit;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--color-hairline);
+  border-radius: var(--radius-cap);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-tertiary);
+  background-clip: content-box;
+}
+
+/* Window background gradient — the glass effect refracts this. */
+.window-bg {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(1200px 800px at 30% 20%, #d4e4ff 0%, transparent 60%),
+    radial-gradient(1000px 700px at 80% 90%, #ffd4e8 0%, transparent 55%),
+    linear-gradient(180deg, #f5f5f7 0%, #e8e8ed 100%);
+}
+.dark .window-bg {
+  background:
+    radial-gradient(1200px 800px at 30% 20%, #2a3a5c 0%, transparent 60%),
+    radial-gradient(1000px 700px at 80% 90%, #3a2a44 0%, transparent 55%),
+    linear-gradient(180deg, #1a1a1c 0%, #0e0e10 100%);
+}
+
+/* ============================================================
+ * Glass surface utilities. Three densities — chrome / content /
+ * modal. Used via @apply or bare class names. Keeping them as
+ * class-level utilities (not @theme) because backdrop-filter +
+ * inset-shadow + border can't be expressed cleanly with single
+ * Tailwind tokens.
+ * ============================================================ */
+@layer components {
+  .glass {
+    background-color: var(--color-surface-0);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-1);
+  }
+  .glass-1 {
+    background-color: var(--color-surface-1);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-1);
+  }
+  .glass-2 {
+    background-color: var(--color-surface-2);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-3);
+  }
+
+  /* Capsule traffic-light buttons — three colors share the layout. */
+  .tlight {
+    width: 12px;
+    height: 12px;
+    border-radius: var(--radius-cap);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: transparent;
+    border: 1px solid rgba(0, 0, 0, 0.06);
+    transition:
+      color var(--ease-out) 150ms,
+      transform var(--ease-out) 150ms;
+  }
+  .dark .tlight {
+    border-color: rgba(0, 0, 0, 0.3);
+  }
+  .tlight:hover,
+  .tlight-group:hover .tlight {
+    color: rgba(0, 0, 0, 0.55);
+  }
+  .tlight:active {
+    transform: scale(0.92);
+  }
+}
+
+/* ============================================================
+ * Mic button animations. CSS @keyframes — Tailwind v4 supports
+ * `animate-` utilities but defining ripples + spin in CSS is
+ * cleaner here than configuring three custom animation tokens.
+ * ============================================================ */
+@keyframes mic-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.6;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.1);
+    opacity: 0;
+  }
+}
+@keyframes mic-pulse {
+  0%, 100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.6;
+  }
+  50% {
+    transform: translate(-50%, -50%) scale(1.4);
+    opacity: 0.2;
+  }
+}
+@keyframes mic-spin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.mic-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 96px;
+  height: 96px;
+  border-radius: var(--radius-cap);
+  border: 1.5px solid var(--color-accent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+}
+.mic-state-listening .mic-ring--outer {
+  opacity: 0.6;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+}
+.mic-state-listening .mic-ring--mid {
+  opacity: 0.5;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+  animation-delay: 0.4s;
+}
+.mic-state-listening .mic-ring--inner {
+  opacity: 0.4;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+  animation-delay: 0.8s;
+}
+.mic-state-thinking .mic-ring--outer {
+  opacity: 0.7;
+  border-top-color: transparent;
+  border-right-color: transparent;
+  animation: mic-spin 2.5s linear infinite;
+}
+.mic-state-speaking .mic-ring--outer {
+  opacity: 0.7;
+  animation: mic-pulse 0.9s var(--ease-in-out) infinite;
+}
+.mic-state-speaking .mic-ring--mid {
+  opacity: 0.5;
+  animation: mic-pulse 0.9s var(--ease-in-out) infinite;
+  animation-delay: 0.2s;
+}
+.mic-state-loading .mic-ring--outer {
+  opacity: 0.6;
+  border-color: var(--color-text-tertiary);
+  border-top-color: transparent;
+  border-right-color: transparent;
+  animation: mic-spin 1.4s linear infinite;
+}
+
+/* ============================================================
+ * Accessibility honors
+ * ============================================================ */
+@media (prefers-reduced-transparency) {
+  .glass,
+  .glass-1,
+  .glass-2 {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--color-surface-solid);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

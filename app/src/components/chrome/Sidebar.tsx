@@ -1,27 +1,23 @@
-// Sidebar: collapsible left rail. Top: page navigation. Bottom:
-// quick model config + theme toggle.
-//
-// Two widths:
-//   - expanded: 220px, shows labels + the model picker widget
-//   - collapsed: 60px, icon-only
-//
-// Adaptive default: collapsed below 820px window width (per
-// `useSidebar`). User can override via the chevron toggle at the
-// bottom of the rail.
+// Floating sidebar panel — macOS 26 / Liquid Glass shape. Self-
+// contained with its own traffic-light controls at the top, so the
+// app has no separate title bar.
 
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEngine } from "../../hooks/useEngine";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
   ChevronUpDownIcon,
+  CloseIcon,
   HistoryIcon,
+  MaximizeIcon,
   MicIcon,
+  MinimizeIcon,
   MoonIcon,
   SettingsIcon,
   SunIcon,
   WrenchIcon,
 } from "./icons";
-import "./Sidebar.css";
 
 export type ViewKey = "talk" | "history" | "settings";
 
@@ -49,42 +45,93 @@ export function Sidebar({
   onToggleTheme,
 }: Props) {
   const { bootStatus } = useEngine();
+  const win = getCurrentWindow();
+
+  const widthClass = collapsed ? "w-[60px]" : "w-[220px]";
 
   return (
     <aside
-      className={`sidebar glass-1 ${collapsed ? "collapsed" : "expanded"}`}
-      data-collapsed={collapsed || undefined}
+      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[28px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
     >
-      <nav className="sidebar__nav">
+      {/* Header: traffic lights + drag region + brand. Doubles as the
+       * window-drag handle since there's no separate title bar. */}
+      <header
+        className={`flex items-center h-9 flex-shrink-0 border-b border-[var(--color-hairline)] ${
+          collapsed ? "justify-center px-1.5" : "px-3"
+        }`}
+        data-tauri-drag-region
+      >
+        <div className="tlight-group flex items-center gap-1.5 [-webkit-app-region:no-drag]">
+          <button
+            className="tlight bg-[var(--color-tlight-close)]"
+            onClick={() => win.close()}
+            title="Close"
+          >
+            <CloseIcon />
+          </button>
+          <button
+            className="tlight bg-[var(--color-tlight-min)]"
+            onClick={() => win.minimize()}
+            title="Minimize"
+          >
+            <MinimizeIcon />
+          </button>
+          <button
+            className="tlight bg-[var(--color-tlight-max)]"
+            onClick={() => win.toggleMaximize()}
+            title="Maximize"
+          >
+            <MaximizeIcon />
+          </button>
+        </div>
+        {!collapsed && (
+          <span
+            className="flex-1 text-right text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--color-text-tertiary)] pointer-events-none"
+            data-tauri-drag-region
+          >
+            Voixtin
+          </span>
+        )}
+      </header>
+
+      {/* Nav */}
+      <nav className="flex flex-col gap-1 p-2 flex-1 overflow-y-auto">
         {NAV.map(({ key, label, Icon }) => {
           const active = view === key;
           return (
             <button
               key={key}
-              className={`sidebar__navitem ${active ? "active" : ""}`}
               onClick={() => onChangeView(key)}
               title={collapsed ? label : undefined}
+              className={`flex items-center gap-3 rounded-[14px] text-[13px] font-medium text-left whitespace-nowrap overflow-hidden transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                collapsed ? "justify-center p-2.5" : "px-3 py-2"
+              } ${
+                active
+                  ? "bg-[var(--color-accent-soft)] text-[var(--color-accent)]"
+                  : "text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)]"
+              }`}
             >
               <Icon />
-              {!collapsed && <span className="sidebar__label">{label}</span>}
+              {!collapsed && <span>{label}</span>}
             </button>
           );
         })}
       </nav>
 
-      <div className="sidebar__footer">
+      {/* Footer: model picker shortcut + utils */}
+      <div className="border-t border-[var(--color-hairline)] p-2 flex flex-col gap-2">
         {!collapsed && (
-          <div className="sidebar__model">
-            <div className="sidebar__model-label">
+          <div className="px-1 py-1.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-tertiary)] mb-1.5 px-1">
               <WrenchIcon />
               <span>Model</span>
             </div>
             <button
-              className="sidebar__model-pick"
               onClick={() => onChangeView("settings")}
               title="Configure models"
+              className="flex items-center justify-between w-full px-2.5 py-2 rounded-[10px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px] transition-colors duration-150 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)]"
             >
-              <span className="sidebar__model-name">
+              <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1 text-left">
                 {summarizeStatus(bootStatus)}
               </span>
               <ChevronUpDownIcon />
@@ -92,26 +139,51 @@ export function Sidebar({
           </div>
         )}
 
-        <div className="sidebar__utils">
-          <button
-            className="sidebar__util"
+        <div className="flex flex-col gap-0.5">
+          <SidebarUtilButton
+            collapsed={collapsed}
             onClick={onToggleTheme}
             title={isDark ? "Light mode" : "Dark mode"}
-          >
-            {isDark ? <SunIcon /> : <MoonIcon />}
-            {!collapsed && <span>{isDark ? "Light" : "Dark"}</span>}
-          </button>
-          <button
-            className="sidebar__util"
+            icon={isDark ? <SunIcon /> : <MoonIcon />}
+            label={isDark ? "Light" : "Dark"}
+          />
+          <SidebarUtilButton
+            collapsed={collapsed}
             onClick={onToggle}
             title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          >
-            {collapsed ? <ChevronRightIcon /> : <ChevronLeftIcon />}
-            {!collapsed && <span>Collapse</span>}
-          </button>
+            icon={collapsed ? <ChevronRightIcon /> : <ChevronLeftIcon />}
+            label="Collapse"
+          />
         </div>
       </div>
     </aside>
+  );
+}
+
+function SidebarUtilButton({
+  collapsed,
+  onClick,
+  title,
+  icon,
+  label,
+}: {
+  collapsed: boolean;
+  onClick: () => void;
+  title: string;
+  icon: React.ReactNode;
+  label: string;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      className={`flex items-center gap-3 rounded-[14px] text-[12px] font-medium whitespace-nowrap overflow-hidden text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)] transition-colors duration-150 ${
+        collapsed ? "justify-center p-2.5" : "px-3 py-2"
+      }`}
+    >
+      {icon}
+      {!collapsed && <span>{label}</span>}
+    </button>
   );
 }
 
