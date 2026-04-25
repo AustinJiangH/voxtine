@@ -6,6 +6,7 @@ pub mod core;
 pub mod io;
 pub mod test_support;
 pub mod vad;
+pub mod voice_ux;
 
 pub use core::barge_in::{BargeInController, Flushable};
 pub use core::buffer::{AudioBuffer, RingBuffer};
@@ -14,6 +15,7 @@ pub use core::resampler::{Resampler, ResamplingAudioSource};
 pub use io::cpal::{CpalAudioSource, CpalPlaybackSink, PlaybackHandle};
 pub use io::{AudioDriverConfig, AudioSink, AudioSource, PlaybackConfig};
 pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};
+pub use voice_ux::{FillerConfig, FillerSource, GreetingConfig, GreetingSource};
 
 /// Audio format specifications
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -539,6 +539,70 @@ async fn main() -> Result<()> {
         builder
     };
 
+    // Greeting: short phrase played at every `start_conversation`.
+    // `VOIXTIN_DEMO_GREETING=<text>` for a single fixed phrase.
+    // Multi-phrase variants / audio-file uploads come from a proper
+    // settings UI later; the env var covers the dev demo flow.
+    // Default on when no env is set is "Hi, how can I help you today?"
+    // — the voice cue that the agent is ready to listen, and a
+    // natural target for barge-in testing.
+    let builder = {
+        use voixtin_core::audio::GreetingConfig;
+        let greeting = match env::var("VOIXTIN_DEMO_GREETING") {
+            Ok(text) if text.trim().is_empty() => {
+                eprintln!("  greeting: disabled (empty env)");
+                GreetingConfig::default()
+            }
+            Ok(text) => {
+                eprintln!("  greeting: {text:?}");
+                GreetingConfig::text(text)
+            }
+            Err(_) => {
+                let default = "Hi, how can I help you today?";
+                eprintln!("  greeting: {default:?} (default — set VOIXTIN_DEMO_GREETING to override or \"\" to disable)");
+                GreetingConfig::text(default)
+            }
+        };
+        builder.with_greeting(greeting)
+    };
+
+    // Filler audio: short "thinking" sound played during long silences
+    // between user speech end and bot response start. Default ON with
+    // the stock phrase bank — makes slow LLM turns feel alive. Set
+    // `VOIXTIN_DEMO_FILLER=off` (or `0`, `false`, `disabled`) to mute
+    // it. Set `VOIXTIN_DEMO_FILLER=<comma,separated,phrases>` to
+    // override the phrase pool with custom text; each phrase is
+    // pre-rendered at boot through whatever TTS backend is configured.
+    let builder = {
+        use voixtin_core::audio::FillerConfig;
+        let filler = match env::var("VOIXTIN_DEMO_FILLER") {
+            Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "disabled" | "no") => {
+                eprintln!("  filler: disabled");
+                FillerConfig::default()
+            }
+            Ok(v) if v.contains(',') => {
+                let phrases: Vec<String> = v
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                eprintln!("  filler: {} custom phrase(s)", phrases.len());
+                FillerConfig::tts_phrases(phrases)
+            }
+            Ok(v) if !v.trim().is_empty() => {
+                eprintln!("  filler: 1 custom phrase ({v:?})");
+                FillerConfig::tts_phrases([v])
+            }
+            _ => {
+                eprintln!(
+                    "  filler: stock phrase bank (default — set VOIXTIN_DEMO_FILLER=off to disable)"
+                );
+                FillerConfig::default_phrases()
+            }
+        };
+        builder.with_filler(filler)
+    };
+
     // MCP: if `VOIXTIN_MCP_FILESYSTEM_ROOT` is set, connect to
     // `@modelcontextprotocol/server-filesystem` via `npx` and expose
     // its tools to the LLM. The user can say "list the files in that
