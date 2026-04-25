@@ -183,3 +183,7 @@ tracing-subscriber.workspace = true
 # `serial_test` serialises tests that mutate process-wide env so they
 # don't trample each other under `cargo test`'s default thread pool.
 serial_test = "3"
+# Enables `tokio::time::pause` / `#[tokio::test(start_paused = true)]`
+# for deterministic time-based tests (filler orchestrator state
+# machine, etc.). Dev-only — no effect on production timing.
+tokio = { workspace = true, features = ["test-util"] }

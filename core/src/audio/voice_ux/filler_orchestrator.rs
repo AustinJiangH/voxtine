@@ -114,23 +114,58 @@ impl FillerOrchestrator {
         }
     }
 
+    /// Events that mean "stop filler immediately". Used by both the
+    /// Armed and Playing states.
+    ///
+    /// * `TtsSynthesisStarted` — the TTS worker accepted the first
+    ///   real-response sentence. Synthesis can take 300-500 ms before
+    ///   the first chunk surfaces; without this trigger, filler would
+    ///   keep playing into the start of the reply.
+    /// * `TtsChunkReady` — real audio is actually hitting the sink.
+    ///   Redundant when `TtsSynthesisStarted` already fired but
+    ///   cheap to check and harmless.
+    /// * `SpeechStarted` — user started talking again. Filler is
+    ///   about to be flushed by the normal barge path; bail first.
+    /// * `EngineStopped` — engine shutdown. Hand back control fast.
+    fn event_cancels(ev: &EngineEvent) -> bool {
+        matches!(
+            ev,
+            EngineEvent::TtsSynthesisStarted { .. }
+                | EngineEvent::TtsChunkReady { .. }
+                | EngineEvent::SpeechStarted { .. }
+                | EngineEvent::EngineStopped { .. }
+        )
+    }
+
     /// Single armed cycle: wait out the grace window, then (if nothing
     /// cancelled it) play one filler phrase. Returns to idle when done.
     async fn armed_cycle(&mut self) {
         let grace = tokio::time::sleep(self.grace_window);
         tokio::pin!(grace);
 
-        // Wait for grace timer, cancelled by any of:
-        //   * TtsChunkReady (real audio arrived — no filler needed)
-        //   * SpeechStarted (user spoke again)
-        //   * event channel closed
+        // In addition to events, poll `barge.is_aborted()` at a steady
+        // cadence. The pipeline calls `barge.trigger()` on
+        // `end_conversation` (and on a user barge-in that pre-dates
+        // `SpeechStarted`); trigger doesn't emit an event, so without
+        // a poll we'd happily wait out the grace timer and start
+        // playing filler into a finished conversation.
+        let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate tick so the first poll fires after 50 ms,
+        // not at t=0.
+        poll.tick().await;
+
         loop {
             tokio::select! {
                 biased;
                 _ = &mut grace => break, // timer expired → play
+                _ = poll.tick() => {
+                    if self.barge.is_aborted() {
+                        return;
+                    }
+                }
                 ev = self.events.recv() => match ev {
-                    Ok(EngineEvent::TtsChunkReady { .. }) => return,
-                    Ok(EngineEvent::SpeechStarted { .. }) => return,
+                    Ok(ref e) if Self::event_cancels(e) => return,
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return,
@@ -148,11 +183,13 @@ impl FillerOrchestrator {
             Some(f) => f,
             None => return,
         };
-        // Take a fresh generation so a barge during filler flushes the
-        // sink and our cancellation check picks it up. Mirrors the
-        // greeting path — each filler "utterance" is its own turn as
-        // far as barge semantics go.
-        let turn_id = self.barge.reset_for_new_generation();
+        // Snapshot the current generation so any subsequent bump —
+        // from the pipeline starting a new turn, or a barge — cancels
+        // our push loop. We deliberately do NOT call
+        // `reset_for_new_generation()` here: that would clear the
+        // `aborted` flag that in-flight LLM / TTS producers poll,
+        // letting them run past a user barge.
+        let turn_id = self.barge.generation();
 
         let start = std::time::Instant::now();
         for frame in frames.iter() {
@@ -163,29 +200,32 @@ impl FillerOrchestrator {
                 );
                 break;
             }
-            // Drain any events that accumulated while we slept; bail on
-            // cancellation signals before pushing the next frame.
+            // Drain any events that accumulated while we slept; bail
+            // on cancellation signals before pushing the next frame.
             loop {
                 match self.events.try_recv() {
-                    Ok(EngineEvent::TtsChunkReady { .. })
-                    | Ok(EngineEvent::SpeechStarted { .. }) => return,
+                    Ok(ref e) if Self::event_cancels(e) => return,
                     Ok(_) => continue,
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                     Err(broadcast::error::TryRecvError::Closed) => return,
                 }
             }
-            if self.barge.generation() != turn_id {
-                // Some other producer bumped the generation (real TTS
-                // started, or a barge landed). Stop pushing.
+            // Two generation-related checks:
+            //   * Generation bumped out from under us (real TTS
+            //     turn started, or a barge landed).
+            //   * Abort flag set but generation happened to stay the
+            //     same (shouldn't happen with current primitives, but
+            //     belt-and-braces — costs nothing).
+            if self.barge.generation() != turn_id || self.barge.is_aborted() {
                 return;
             }
             if let Err(e) = self.sink.push_frame(frame) {
                 tracing::warn!("filler: sink rejected frame: {e}");
                 return;
             }
-            // Sleep roughly one frame's duration so cancellation latency
-            // is bounded by frame size, not phrase length.
+            // Sleep roughly one frame's duration so cancellation
+            // latency is bounded by frame size, not phrase length.
             tokio::time::sleep(frame.duration()).await;
         }
     }
@@ -300,56 +340,64 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn fires_after_grace_when_no_tts_arrives() {
+    /// Spawn an orchestrator with the given bank + shared state.
+    /// Returns the event sender, the sink, the barge (for tests that
+    /// trigger a barge manually), and a join handle.
+    fn spawn_orch(
+        bank: FillerBank,
+        grace: Duration,
+    ) -> (
+        broadcast::Sender<EngineEvent>,
+        Arc<CapturingSink>,
+        BargeInController,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = broadcast::channel::<EngineEvent>(32);
         let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let barge = BargeInController::new();
         let orch = FillerOrchestrator {
-            bank: mk_bank(vec![vec![make_frame(160, 16_000), make_frame(160, 16_000)]]),
+            bank,
             sink: sink.clone() as Arc<dyn AudioSink>,
-            barge: BargeInController::new(),
+            barge: barge.clone(),
             events: rx,
-            grace_window: Duration::from_millis(100),
+            grace_window: grace,
             max_play_duration: Duration::from_secs(30),
         };
         let handle = tokio::spawn(orch.run());
+        (tx, sink, barge, handle)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fires_after_grace_when_no_tts_arrives() {
+        let (tx, sink, _barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(160, 16_000), make_frame(160, 16_000)]]),
+            Duration::from_millis(100),
+        );
 
         tx.send(EngineEvent::SpeechEnded {
             at: std::time::Instant::now(),
         })
         .unwrap();
 
-        // Advance past grace + enough to cover two ~10-ms frames.
         tokio::time::sleep(Duration::from_millis(140)).await;
-
-        let frames = sink.frames();
         assert!(
-            !frames.is_empty(),
-            "expected filler frames on sink after grace window; got {}",
-            frames.len()
+            !sink.frames().is_empty(),
+            "expected filler frames on sink after grace window"
         );
         handle.abort();
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn cancelled_by_tts_chunk_ready_before_grace_expires() {
-        let (tx, rx) = broadcast::channel::<EngineEvent>(32);
-        let sink = Arc::new(CapturingSink::new(16_000, 1));
-        let orch = FillerOrchestrator {
-            bank: mk_bank(vec![vec![make_frame(160, 16_000)]]),
-            sink: sink.clone() as Arc<dyn AudioSink>,
-            barge: BargeInController::new(),
-            events: rx,
-            grace_window: Duration::from_millis(500),
-            max_play_duration: Duration::from_secs(30),
-        };
-        let handle = tokio::spawn(orch.run());
+        let (tx, sink, _barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(160, 16_000)]]),
+            Duration::from_millis(500),
+        );
 
         tx.send(EngineEvent::SpeechEnded {
             at: std::time::Instant::now(),
         })
         .unwrap();
-        // Before grace expires, real TTS arrives.
         tokio::time::sleep(Duration::from_millis(50)).await;
         tx.send(EngineEvent::TtsChunkReady {
             turn_id: 1,
@@ -359,30 +407,51 @@ mod tests {
         })
         .unwrap();
 
-        // Let time pass well beyond grace.
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(
             sink.frames().is_empty(),
-            "filler should be cancelled by TtsChunkReady; got {} frames",
-            sink.frames().len()
+            "filler should be cancelled by TtsChunkReady"
         );
         handle.abort();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn cancelled_by_speech_started_during_arm() {
-        let (tx, rx) = broadcast::channel::<EngineEvent>(32);
-        let sink = Arc::new(CapturingSink::new(16_000, 1));
-        let orch = FillerOrchestrator {
-            bank: mk_bank(vec![vec![make_frame(160, 16_000)]]),
-            sink: sink.clone() as Arc<dyn AudioSink>,
-            barge: BargeInController::new(),
-            events: rx,
-            grace_window: Duration::from_millis(500),
-            max_play_duration: Duration::from_secs(30),
-        };
-        let handle = tokio::spawn(orch.run());
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_tts_synthesis_started_before_grace_expires() {
+        // Regression: TtsSynthesisStarted fires BEFORE TtsChunkReady
+        // (the backend may take 300-500ms to produce the first chunk).
+        // Without this trigger, filler plays into the start of the
+        // reply.
+        let (tx, sink, _barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(160, 16_000)]]),
+            Duration::from_millis(500),
+        );
 
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(EngineEvent::TtsSynthesisStarted {
+            turn_id: 1,
+            sentence: "hello".into(),
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            sink.frames().is_empty(),
+            "filler should be cancelled by TtsSynthesisStarted"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_speech_started_during_arm() {
+        let (tx, sink, _barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(160, 16_000)]]),
+            Duration::from_millis(500),
+        );
         tx.send(EngineEvent::SpeechEnded {
             at: std::time::Instant::now(),
         })
@@ -401,21 +470,158 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_barge_trigger_during_arm() {
+        // Regression: the pipeline's `handle_end_conversation` calls
+        // `barge.trigger()` but does NOT emit an event. The Armed
+        // state needs a periodic poll of `is_aborted()` to catch this.
+        let (tx, sink, barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(160, 16_000)]]),
+            Duration::from_millis(500),
+        );
+
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        barge.trigger();
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            sink.frames().is_empty(),
+            "filler should be cancelled by barge.trigger() during Armed (end_conversation path)"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_tts_chunk_ready_during_play() {
+        // Regression: Playing state must respond to cancellation. Use
+        // a bank with many frames so the player is mid-push when the
+        // cancel arrives.
+        let frames: Vec<AudioFrame> = (0..20).map(|_| make_frame(160, 16_000)).collect();
+        let (tx, sink, _barge, handle) =
+            spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
+
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        // Let it start playing (grace expires + at least one frame).
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let before = sink.frames().len();
+        assert!(before >= 1, "expected Playing state to push ≥1 frame");
+
+        tx.send(EngineEvent::TtsChunkReady {
+            turn_id: 1,
+            samples: 100,
+            duration_ms: 10,
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+
+        // Give the orchestrator time to see the event and bail.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = sink.frames().len();
+
+        // Full phrase would be 20 frames; we should see far fewer.
+        assert!(
+            after < 20,
+            "filler should have stopped mid-play after TtsChunkReady; got {after}/20 frames"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_speech_started_during_play() {
+        let frames: Vec<AudioFrame> = (0..20).map(|_| make_frame(160, 16_000)).collect();
+        let (tx, sink, _barge, handle) =
+            spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
+
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx.send(EngineEvent::SpeechStarted {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            sink.frames().len() < 20,
+            "filler should have stopped mid-play after SpeechStarted"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelled_by_barge_trigger_during_play() {
+        let frames: Vec<AudioFrame> = (0..20).map(|_| make_frame(160, 16_000)).collect();
+        let (tx, sink, barge, handle) =
+            spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
+
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        barge.trigger();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            sink.frames().len() < 20,
+            "filler should have stopped mid-play after barge.trigger()"
+        );
+        handle.abort();
+    }
+
+    /// Regression test for the barge-flag correctness hole surfaced
+    /// in review: filler must NOT clear the `aborted` flag that LLM /
+    /// TTS producers poll. If it did, a user barge would be silently
+    /// un-aborted whenever filler ran next.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn play_phrase_preserves_aborted_flag() {
+        let frames: Vec<AudioFrame> = (0..5).map(|_| make_frame(160, 16_000)).collect();
+        let (tx, _sink, barge, handle) =
+            spawn_orch(mk_bank(vec![frames]), Duration::from_millis(20));
+
+        // Simulate a user barge that set aborted + bumped generation.
+        barge.trigger();
+        assert!(barge.is_aborted());
+        let gen_after_trigger = barge.generation();
+
+        // Now arm filler. It should NOT play (aborted is set; the
+        // Armed poll catches it), and — critically — must not call
+        // reset_for_new_generation which would clear `aborted`.
+        tx.send(EngineEvent::SpeechEnded {
+            at: std::time::Instant::now(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(
+            barge.is_aborted(),
+            "filler must not clear the aborted flag"
+        );
+        assert_eq!(
+            barge.generation(),
+            gen_after_trigger,
+            "filler must not bump generation in the armed-then-aborted path"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn consecutive_speech_ended_fires_twice() {
         // Ensures we loop back to idle after playing, not get stuck in
         // a one-shot state.
-        let (tx, rx) = broadcast::channel::<EngineEvent>(32);
-        let sink = Arc::new(CapturingSink::new(16_000, 1));
-        let orch = FillerOrchestrator {
-            bank: mk_bank(vec![vec![make_frame(80, 16_000)]]), // ~5ms frame
-            sink: sink.clone() as Arc<dyn AudioSink>,
-            barge: BargeInController::new(),
-            events: rx,
-            grace_window: Duration::from_millis(20),
-            max_play_duration: Duration::from_secs(30),
-        };
-        let handle = tokio::spawn(orch.run());
+        let (tx, sink, _barge, handle) = spawn_orch(
+            mk_bank(vec![vec![make_frame(80, 16_000)]]), // ~5ms frame
+            Duration::from_millis(20),
+        );
 
         tx.send(EngineEvent::SpeechEnded {
             at: std::time::Instant::now(),

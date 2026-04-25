@@ -965,13 +965,16 @@ impl RunningEngine {
         };
         match resolved {
             crate::audio::voice_ux::greeting::ResolvedGreeting::Text(text) => {
-                // Use the next generation so the TTS worker's
-                // `synth_barge.generation() != req.turn_id` check
-                // accepts the request. A `reset_for_new_generation`
-                // call here mirrors what the pipeline does at turn
-                // start — any in-flight TTS from a prior run gets
-                // naturally preempted, which is what we want.
-                let turn_id = self.core.barge.reset_for_new_generation();
+                // Snapshot the current generation so the TTS worker's
+                // `synth_barge.generation() != req.turn_id` entry
+                // check accepts the request. We deliberately do NOT
+                // call `reset_for_new_generation()`: that clears the
+                // `aborted` flag, and the next real user turn will
+                // reset the generation itself (pipeline line 769). If
+                // a subsequent barge lands before that first turn,
+                // its generation bump cancels this greeting via the
+                // TTS worker's per-frame generation check.
+                let turn_id = self.core.barge.generation();
                 let req = SynthRequest { text, turn_id };
                 if let Err(e) = synth_tx.send(req).await {
                     tracing::warn!(
