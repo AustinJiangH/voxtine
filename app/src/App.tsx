@@ -9,6 +9,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Sidebar, type ViewKey } from "./components/chrome/Sidebar";
+import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
@@ -47,11 +48,31 @@ export default function App() {
   return (
     <>
       <div className="window-bg" />
+
+      {/* Top-of-window region. Mac: thin invisible drag strip
+       * (controls live in the sidebar header). Win/Linux: a full
+       * title strip with the window controls in the top-right
+       * corner, per platform convention. The whole strip is a drag
+       * region except the buttons themselves. */}
+      {isMac ? (
+        <div
+          className="fixed top-0 left-0 right-0 h-2 z-[100]"
+          data-tauri-drag-region
+        />
+      ) : (
+        <div
+          className="fixed top-0 left-0 right-0 h-9 z-[100] flex justify-end items-start"
+          data-tauri-drag-region
+        >
+          <WinControls />
+        </div>
+      )}
+
       <div
-        className="fixed top-0 left-0 right-0 h-2 z-[100]"
-        data-tauri-drag-region
-      />
-      <div className="flex h-screen w-screen p-3.5 gap-3.5 bg-transparent overflow-hidden">
+        className={`flex h-screen w-screen gap-2 bg-transparent overflow-hidden ${
+          isMac ? "p-2" : "p-2 pt-9"
+        }`}
+      >
         <Sidebar
           collapsed={collapsed}
           onToggle={toggleSidebar}
@@ -60,7 +81,10 @@ export default function App() {
           isDark={isDark}
           onToggleTheme={toggleTheme}
         />
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {/* Main panel matches the sidebar's floating-glass treatment
+         * so the two read as siblings, not as "panel + bare canvas".
+         * Page components render directly inside this panel. */}
+        <main className="glass-1 flex-1 min-w-0 flex flex-col overflow-hidden rounded-[18px] relative">
           {view === "talk" && <TalkPage />}
           {view === "history" && <HistoryPage />}
           {view === "settings" && <SettingsPage />}

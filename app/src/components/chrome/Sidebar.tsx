@@ -2,22 +2,19 @@
 // contained with its own traffic-light controls at the top, so the
 // app has no separate title bar.
 
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEngine } from "../../hooks/useEngine";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
   ChevronUpDownIcon,
-  CloseIcon,
   HistoryIcon,
-  MaximizeIcon,
   MicIcon,
-  MinimizeIcon,
   MoonIcon,
   SettingsIcon,
   SunIcon,
   WrenchIcon,
 } from "./icons";
+import { isMac, MacTrafficLights } from "./WindowControls";
 
 export type ViewKey = "talk" | "history" | "settings";
 
@@ -45,48 +42,29 @@ export function Sidebar({
   onToggleTheme,
 }: Props) {
   const { bootStatus } = useEngine();
-  const win = getCurrentWindow();
 
   const widthClass = collapsed ? "w-[60px]" : "w-[220px]";
 
+  // Mac convention: window controls (traffic lights) live in the
+  // sidebar header. Win/Linux: controls live top-right of the
+  // window itself (rendered by App.tsx), so the sidebar header just
+  // shows the brand + drag region.
   return (
     <aside
       className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[18px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
     >
-      {/* Header: traffic lights + drag region + brand. Doubles as the
-       * window-drag handle since there's no separate title bar. */}
       <header
         className={`flex items-center h-9 flex-shrink-0 border-b border-[var(--color-hairline)] ${
           collapsed ? "justify-center px-1.5" : "px-3"
         }`}
         data-tauri-drag-region
       >
-        <div className="tlight-group flex items-center gap-1.5 [-webkit-app-region:no-drag]">
-          <button
-            className="tlight bg-[var(--color-tlight-close)]"
-            onClick={() => win.close()}
-            title="Close"
-          >
-            <CloseIcon />
-          </button>
-          <button
-            className="tlight bg-[var(--color-tlight-min)]"
-            onClick={() => win.minimize()}
-            title="Minimize"
-          >
-            <MinimizeIcon />
-          </button>
-          <button
-            className="tlight bg-[var(--color-tlight-max)]"
-            onClick={() => win.toggleMaximize()}
-            title="Maximize"
-          >
-            <MaximizeIcon />
-          </button>
-        </div>
+        {isMac && <MacTrafficLights />}
         {!collapsed && (
           <span
-            className="flex-1 text-right text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--color-text-tertiary)] pointer-events-none"
+            className={`flex-1 text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--color-text-tertiary)] pointer-events-none ${
+              isMac ? "text-right" : "text-left pl-1"
+            }`}
             data-tauri-drag-region
           >
             Voixtin

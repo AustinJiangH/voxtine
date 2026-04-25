@@ -51,7 +51,9 @@ export function TalkPage() {
   })();
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 pt-5">
+    // The Talk page fills its parent (the main panel). Conversation
+    // scrolls underneath; mic button floats above it at the bottom.
+    <div className="flex-1 flex flex-col min-h-0 relative">
       <ConversationLog
         entries={entries}
         partial={partial}
@@ -65,14 +67,19 @@ export function TalkPage() {
                 : undefined
         }
       />
-      <div className="flex-shrink-0 flex justify-center px-6 pt-2 pb-6">
-        <MicButton
-          state={micState}
-          audioLevel={audioLevel}
-          pending={pending}
-          onClick={onMicClick}
-          caption={caption}
-        />
+      {/* Floating mic dock — absolutely positioned so the conversation
+       * scrolls underneath. Slight backdrop fade at the dock's top
+       * edge so bubbles don't read as "behind glass" abruptly. */}
+      <div className="absolute left-0 right-0 bottom-0 flex justify-center pointer-events-none pb-5">
+        <div className="pointer-events-auto">
+          <MicButton
+            state={micState}
+            audioLevel={audioLevel}
+            pending={pending}
+            onClick={onMicClick}
+            caption={caption}
+          />
+        </div>
       </div>
     </div>
   );

@@ -29,3 +29,12 @@ anyhow.workspace = true
 log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# Native OS-level translucency. macOS: NSVisualEffectView via the
+# private "vibrancy" API. Windows 11+: Mica / Acrylic via the modern
+# composition layer. Without this, `transparent: true` in
+# tauri.conf.json gives a transparent webview but no actual blur of
+# what's behind the window — panels look flat. With it, the desktop
+# (or what's beneath the window) shows through, matching the macOS
+# 26 Liquid Glass feel.
+window-vibrancy = "0.6"

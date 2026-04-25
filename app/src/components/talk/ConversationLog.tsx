@@ -29,7 +29,9 @@ export function ConversationLog({ entries, partial, emptyHint }: Props) {
   return (
     <div
       ref={scroller}
-      className="glass flex-1 min-h-0 overflow-y-auto flex flex-col gap-2.5 p-6 mx-6 rounded-[18px]"
+      // Conversation lays out directly on the main panel — no
+      // inner card. Bottom padding clears the floating mic button.
+      className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-2.5 px-8 pt-6 pb-[140px]"
     >
       {isEmpty && (
         <div className="m-auto text-center text-sm text-[var(--color-text-tertiary)] max-w-[320px] italic">
