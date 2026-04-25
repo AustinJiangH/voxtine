@@ -279,7 +279,7 @@ where
     }
 
     /// Build and start the engine.
-    pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
+    pub fn run<H: AgentHandler>(mut self, handler: H) -> Result<RunningEngine> {
         let raw_source = self.source.ok_or_else(|| {
             anyhow!(
                 "EngineBuilder requires an audio source — call cpal_defaults() or with_source()"
@@ -350,12 +350,6 @@ where
             }
         };
 
-        let mut pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
-            .with_conversation_control(conv_rx, !self.manual_start);
-        #[cfg(feature = "mcp")]
-        if let Some(dispatcher) = mcp_dispatcher.as_ref() {
-            pipeline = pipeline.with_mcp_dispatcher(Arc::clone(dispatcher));
-        }
         // Compose the effective system prompt: caller-supplied text +
         // MCP narration guidance when MCP is wired with non-empty
         // tools. Without the addendum, small/medium models tend to
@@ -370,6 +364,50 @@ where
             #[cfg(not(feature = "mcp"))]
             false,
         );
+
+        // Prime the LLM's KV cache with the real system prompt + tools
+        // BEFORE moving `self.llm` into the pipeline. On cold start
+        // with a 4B model + large tools block the system prefix can
+        // be 900+ tokens and take 10-15 s to decode; priming does
+        // that decode synchronously here so the first user turn's
+        // LCP match skips it entirely (<1 s to first token instead
+        // of 15).
+        //
+        // `prime` is a no-op default on `LlmProvider`, overridden by
+        // backends with real KV caches (llama.cpp today, MLX and
+        // OpenVINO when they ship). Errors are logged but not fatal —
+        // worst case the first turn pays the cold cost.
+        #[cfg(feature = "mcp")]
+        let prime_tools: Vec<crate::inference::llm::ToolDef> = mcp_dispatcher
+            .as_ref()
+            .map(|d| d.tool_defs().to_vec())
+            .unwrap_or_default();
+        #[cfg(not(feature = "mcp"))]
+        let prime_tools: Vec<crate::inference::llm::ToolDef> = Vec::new();
+        let should_prime = composed_prompt.is_some() || !prime_tools.is_empty();
+        if should_prime {
+            let prime_request = crate::inference::llm::GenerationRequest {
+                messages: vec![crate::inference::llm::Message::user("hello")],
+                system_prompt: composed_prompt.clone(),
+                sampling: Default::default(),
+                max_tokens: Some(1),
+                stop: Vec::new(),
+                tools: prime_tools,
+            };
+            if let Err(e) = self.llm.prime(prime_request) {
+                log::warn!(
+                    "engine: LLM prime failed ({e}); first turn will pay the \
+                     cold-prefix cost — should still work"
+                );
+            }
+        }
+
+        let mut pipeline = Pipeline::new(self.vad, self.stt, self.llm, event_tx)
+            .with_conversation_control(conv_rx, !self.manual_start);
+        #[cfg(feature = "mcp")]
+        if let Some(dispatcher) = mcp_dispatcher.as_ref() {
+            pipeline = pipeline.with_mcp_dispatcher(Arc::clone(dispatcher));
+        }
         if let Some(prompt) = composed_prompt {
             pipeline = pipeline.with_system_prompt(prompt);
         }

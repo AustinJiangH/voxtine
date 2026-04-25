@@ -286,6 +286,31 @@ pub trait LlmProvider {
     /// barge-in turns is tracked separately; the trait default keeps
     /// this change purely additive for now.
     fn reset_conversation(&mut self) {}
+
+    /// Pre-decode a representative request so the backend's KV cache
+    /// warms with the expensive prompt prefix (system prompt + tools
+    /// section + chat-template scaffolding). On the first real turn,
+    /// the longest-common-prefix match skips re-decoding that prefix
+    /// and the model produces its first token in <1 s instead of
+    /// 10-15 s.
+    ///
+    /// Engines should:
+    /// 1. Run the provided request through `generate_stream` (the
+    ///    `max_tokens` is already clamped small by the caller — 1 is
+    ///    enough to complete the sampling loop).
+    /// 2. Drain the event stream until `Finished`.
+    /// 3. **NOT** reset the KV cache afterwards — the whole point is
+    ///    to leave the prefix in place. `reset_conversation` remains
+    ///    the correct escape hatch when a fresh context is needed.
+    ///
+    /// Default: no-op. Backends that don't cache across calls have
+    /// nothing to prime; backends with KV caches should override.
+    /// Returns a result so backends can surface real errors (bad
+    /// prompt, worker crash), but the caller will treat a failure
+    /// as non-fatal — the first real turn just pays the cold cost.
+    fn prime(&mut self, _request: GenerationRequest) -> Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------

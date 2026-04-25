@@ -416,6 +416,76 @@ impl LlmProvider for LlamaCppEngine {
         // will surface the real error. Nothing here warrants a panic.
         let _ = self.cmd_tx.send(WorkerCmd::Reset);
     }
+
+    fn prime(&mut self, request: GenerationRequest) -> Result<()> {
+        // Run a synthetic generation with the real system prompt +
+        // tools, drain to Finished, and CRUCIALLY do NOT clear the KV
+        // cache afterwards. That leaves the expensive prompt prefix
+        // decoded and cached so the first real turn's LCP match skips
+        // re-decoding it. On CPU with a 4B model + 900-token prompt
+        // this is the difference between 12 s to first token and <1 s.
+        //
+        // Priming runs on a std thread with `blocking_recv` for the
+        // same reason as the base `warmup`: the caller may already be
+        // inside a tokio runtime and can't `block_on` another one.
+        let started = std::time::Instant::now();
+        let (tx, rx) = tokio::sync::mpsc::channel::<LlmEvent>(16);
+        let abort = Arc::new(AtomicBool::new(false));
+        // Force max_tokens=1 so we only need one sample iteration
+        // after prompt decode — whatever the model would say is
+        // discarded.
+        let prime_request = GenerationRequest {
+            max_tokens: Some(1),
+            ..request
+        };
+        let tokens_total = prime_request.messages.len();
+
+        self.cmd_tx
+            .send(WorkerCmd::Generate {
+                request: prime_request,
+                tx,
+                abort,
+            })
+            .map_err(|e| {
+                anyhow!("llama.cpp worker hung up before prime request: {e}")
+            })?;
+
+        let drain_handle = std::thread::Builder::new()
+            .name("voixtin-llama-cpp-prime-drain".into())
+            .spawn(move || {
+                let mut rx = rx;
+                while let Some(ev) = rx.blocking_recv() {
+                    if matches!(ev, LlmEvent::Finished { .. }) {
+                        break;
+                    }
+                }
+            });
+        match drain_handle {
+            Ok(h) => {
+                if let Err(e) = h.join() {
+                    log::warn!(
+                        "llama.cpp: prime drain thread panicked: {e:?} \
+                         (first real turn will pay cold-prefix cost)"
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "llama.cpp: prime drain thread spawn failed: {e}"
+                ));
+            }
+        }
+
+        // No Reset here — the whole point is to keep the KV cache
+        // warm with the system + tools prefix.
+        log::info!(
+            "llama.cpp: KV cache primed with {} message(s) in {} ms \
+             (first turn's LCP match will skip the prefix)",
+            tokens_total,
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------
