@@ -53,6 +53,17 @@ impl LlmProvider for LlmBackend {
             LlmBackend::LlamaCpp(l) => l.reset_conversation(),
         }
     }
+    fn prime(&mut self, request: GenerationRequest) -> Result<()> {
+        // Forward to the concrete backend. Missing this forwarder was
+        // why `prime` silently did nothing when the engine was built
+        // via `EngineConfig` — every backend ships through this enum,
+        // and the trait's default no-op masked the bug.
+        match self {
+            LlmBackend::Mock(m) => m.prime(request),
+            #[cfg(feature = "llm-llama-cpp")]
+            LlmBackend::LlamaCpp(l) => l.prime(request),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
