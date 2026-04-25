@@ -156,6 +156,27 @@ impl FillerConfig {
     pub fn is_enabled(&self) -> bool {
         !matches!(self.source, FillerSource::Disabled)
     }
+
+    /// Convenience: "turn filler on with the default phrase bank".
+    /// What the demo + settings UI's "stock filler" switch produces.
+    pub fn default_phrases() -> Self {
+        Self::tts_phrases(DEFAULT_FILLER_PHRASES.iter().map(|s| s.to_string()))
+    }
+
+    /// Resolve to the list of phrases the orchestrator should
+    /// pre-render at boot. Returns `None` for non-TTS sources (audio
+    /// file / custom) or when the source is disabled — callers fall
+    /// back to those code paths separately. `Adaptive` returns its
+    /// inner phrase pool so the orchestrator can pre-render that
+    /// portion; ambience handling ships separately.
+    pub fn phrase_pool(&self) -> Option<Vec<String>> {
+        match &self.source {
+            FillerSource::Disabled => None,
+            FillerSource::TtsPhrases(v) => Some(v.clone()),
+            FillerSource::Adaptive { phrases, .. } => Some(phrases.clone()),
+            FillerSource::AudioFile(_) | FillerSource::Custom(_) => None,
+        }
+    }
 }
 
 /// Default phrase bank the UI can offer as "use the stock phrases".

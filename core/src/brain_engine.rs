@@ -290,6 +290,9 @@ where
             // lands in Agent mode too.
             greeting: None,
             synth_tx: None,
+            // Filler ships Direct-mode-only in this pass; Agent-mode
+            // parity lands alongside the greeting unification above.
+            filler_task: None,
         }))
     }
 }

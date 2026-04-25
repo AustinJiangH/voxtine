@@ -131,6 +131,13 @@ where
     /// shape; a future settings UI enumerates the built-in variants
     /// and surfaces a file picker for the audio-file path.
     greeting: crate::audio::GreetingConfig,
+    /// Filler-audio config. Default disabled. When enabled with a TTS
+    /// phrase source, phrases are pre-rendered at `run()` into
+    /// sink-rate frames (blocks the builder for the synthesis time —
+    /// a handful of short phrases through a warm TTS provider typically
+    /// finishes in a couple of seconds). The filler orchestrator runs
+    /// as a sidecar task that subscribes to the engine's event stream.
+    filler: crate::audio::FillerConfig,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -156,7 +163,20 @@ where
             history_limit: None,
             manual_start: false,
             greeting: crate::audio::GreetingConfig::default(),
+            filler: crate::audio::FillerConfig::default(),
         }
+    }
+
+    /// Enable filler audio: a short "thinking" sound played during
+    /// long silences between user speech end and bot response start.
+    /// See [`crate::audio::FillerConfig`]. Default is disabled. When
+    /// the config specifies TTS phrases, they're synthesised once at
+    /// `run()` through the configured TTS backend and cached —
+    /// zero-cost per fire thereafter. Audio-file and custom sources
+    /// bypass pre-rendering.
+    pub fn with_filler(mut self, filler: crate::audio::FillerConfig) -> Self {
+        self.filler = filler;
+        self
     }
 
     /// Set a greeting to play at every `start_conversation` call.
@@ -441,6 +461,49 @@ where
         // still observes the right state via the subsequent events.
         let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now() });
 
+        // --- Filler pre-render --------------------------------------
+        // If the caller wired a TTS-phrase filler source, synthesise
+        // every phrase NOW, before `self.tts` moves into the worker
+        // task. One-shot boot cost (a couple of seconds on a warm
+        // model for 5 short phrases); zero per-fire cost afterwards,
+        // and the orchestrator never contends with the TTS worker for
+        // the provider. AudioFile / Custom / Adaptive-without-phrases
+        // are left to future work; today those sources don't fire.
+        let filler_bank = {
+            let sink_rate = sink.sample_rate();
+            if self.filler.is_enabled() {
+                if let Some(phrases) = self.filler.phrase_pool() {
+                    log::info!(
+                        "engine: pre-rendering {} filler phrase(s) at {} Hz",
+                        phrases.len(),
+                        sink_rate
+                    );
+                    let bank = crate::audio::voice_ux::prerender_phrases(
+                        &mut self.tts,
+                        &phrases,
+                        sink_rate,
+                    );
+                    if bank.is_empty() {
+                        log::warn!(
+                            "engine: filler enabled but prerender produced no audio \
+                             — orchestrator will not fire"
+                        );
+                    }
+                    Some(bank)
+                } else {
+                    log::warn!(
+                        "engine: filler source {:?} is not yet supported by the \
+                         orchestrator (AudioFile / Custom decode lands in a \
+                         follow-up); filler disabled for this session",
+                        self.filler.source
+                    );
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
         // --- TTS worker task -----------------------------------------
         // Synthesis runs on its own task so a slow backend (Piper can
         // take 50-200 ms per sentence) never back-pressures LLM token
@@ -681,6 +744,27 @@ where
             }
         });
 
+        // --- Filler orchestrator task -------------------------------
+        // Subscribes to the broadcast and runs a tiny state machine:
+        // SpeechEnded arms a grace timer; if the timer expires before
+        // TtsChunkReady or SpeechStarted cancels, we push one
+        // pre-rendered phrase through the sink at real-time frame
+        // pacing. See `filler_orchestrator.rs` for the full picture.
+        let filler_task = match filler_bank {
+            Some(bank) if !bank.is_empty() => {
+                let orch = crate::audio::voice_ux::FillerOrchestrator {
+                    bank,
+                    sink: Arc::clone(&sink),
+                    barge: barge.clone(),
+                    events: broadcast_tx.subscribe(),
+                    grace_window: self.filler.grace_window,
+                    max_play_duration: self.filler.max_play_duration,
+                };
+                Some(tokio::spawn(orch.run()))
+            }
+            _ => None,
+        };
+
         // MCP event forwarder: drain the dispatcher's McpEvent channel
         // onto the engine's broadcast surface. Cheap task — it wakes
         // only on dispatch start/complete/fail, which is at most a few
@@ -722,6 +806,7 @@ where
             conv_cmd_tx: Some(conv_tx),
             greeting: greeting_field,
             synth_tx: Some(synth_tx_for_core),
+            filler_task,
         }))
     }
 }
@@ -802,6 +887,14 @@ pub struct RunningEngineCore {
     /// (`SynthRequest`) so the field is opaque to callers outside
     /// this module.
     pub(crate) synth_tx: Option<mpsc::Sender<SynthRequest>>,
+    /// Filler-audio orchestrator task. `None` when filler is disabled
+    /// or the configured source is one the orchestrator doesn't yet
+    /// support (AudioFile / Custom). Aborted on shutdown like the TTS
+    /// worker — the task owns an `Arc<dyn AudioSink>` whose lifetime
+    /// is tied to the engine anyway, so leaking the handle on a clean
+    /// exit would be fine; we abort to keep the shutdown path
+    /// symmetric with the other workers.
+    pub filler_task: Option<JoinHandle<()>>,
 }
 
 /// Handle to a live engine.
@@ -928,6 +1021,9 @@ impl RunningEngine {
             .send(EngineEvent::EngineStopped { at: Instant::now() });
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        if let Some(t) = self.core.filler_task {
+            t.abort();
+        }
         #[cfg(feature = "mcp")]
         {
             if let Some(t) = self.core.mcp_forwarder_task {
@@ -950,6 +1046,9 @@ impl RunningEngine {
         self.core.pipeline_task.abort();
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        if let Some(t) = self.core.filler_task.take() {
+            t.abort();
+        }
         #[cfg(feature = "mcp")]
         if let Some(t) = self.core.mcp_forwarder_task.take() {
             t.abort();

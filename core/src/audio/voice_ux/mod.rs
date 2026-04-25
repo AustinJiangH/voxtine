@@ -20,7 +20,9 @@
 //! accept a function or trait object for full control.
 
 pub mod filler;
+pub mod filler_orchestrator;
 pub mod greeting;
 
 pub use filler::{FillerConfig, FillerSource};
+pub use filler_orchestrator::{prerender_phrases, FillerBank, FillerOrchestrator};
 pub use greeting::{GreetingConfig, GreetingSource};
