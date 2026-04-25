@@ -1,0 +1,372 @@
+@import "tailwindcss";
+
+/* ============================================================
+ * Dark-mode strategy: class-based.
+ * `useTheme` toggles `.dark` on <html>; the `dark:` variant maps
+ * to "any element under .dark".
+ * ============================================================ */
+@variant dark (&:where(.dark, .dark *));
+
+/* ============================================================
+ * Design tokens — Liquid Glass / macOS 26.
+ * Exposed as Tailwind theme tokens so utilities like
+ *   bg-surface-1, text-accent, rounded-cap
+ * work directly in JSX className.
+ *
+ * See `2026-04-24 Voixtin App Visual Design.md` for rationale.
+ * ============================================================ */
+@theme {
+  /* Surface tints — community values for macOS 26 Liquid Glass land
+   * in 0.14–0.22 for content panels and 0.55–0.70 for sidebars.
+   * We sit at the lower end of those bands so the blur visibly
+   * refracts the background. Combined with the OS-level vibrancy
+   * (window-vibrancy crate, see app/src-tauri/src/main.rs), the
+   * panel content reads through the actual desktop on supported
+   * platforms; on others it reads through the .window-bg gradient. */
+  --color-surface-0: rgba(255, 255, 255, 0.18);
+  --color-surface-1: rgba(255, 255, 255, 0.50);
+  --color-surface-2: rgba(255, 255, 255, 0.82);
+  --color-surface-solid: #fafafa;
+
+  --color-text-primary: rgba(0, 0, 0, 0.88);
+  --color-text-secondary: rgba(0, 0, 0, 0.58);
+  --color-text-tertiary: rgba(0, 0, 0, 0.36);
+  --color-text-disabled: rgba(0, 0, 0, 0.20);
+
+  --color-accent: #007aff;
+  --color-accent-hover: #0066d6;
+  --color-accent-soft: rgba(0, 122, 255, 0.12);
+  --color-danger: #ff3b30;
+  --color-warn: #ff9500;
+  --color-ok: #34c759;
+
+  --color-hairline: rgba(0, 0, 0, 0.08);
+  --color-highlight-top: rgba(255, 255, 255, 0.55);
+
+  --color-tlight-close: #ff5f57;
+  --color-tlight-min: #febc2e;
+  --color-tlight-max: #28c840;
+
+  /* Radii — anchored to the macOS 26 reverse-engineered set.
+   * Outer-window equivalents are 26 / 18 / 10 / 6pt by toolbar style;
+   * we use 18px for the floating sidebar + content cards, with
+   * smaller values for nested controls and bubbles. Apple snaps any
+   * radius ≥ ~1/3 height to a capsule, so cap is for buttons that
+   * should pill. */
+  --radius-xs: 6px;   /* tags, hairlines */
+  --radius-sm: 8px;   /* small controls (selects, model picker) */
+  --radius-md: 10px;  /* nav items, util buttons */
+  --radius-lg: 16px;  /* bubbles, mid panels */
+  --radius-xl: 18px;  /* sidebar + content cards (window-concentric) */
+  --radius-cap: 9999px;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.08);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.16);
+  --shadow-orb: 0 20px 60px rgba(0, 122, 255, 0.22);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui,
+    sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+/* Dark-mode token overrides — same names, different values. The
+ * @theme system + a runtime CSS-var override is the cleanest way to
+ * theme without per-component dark: classes everywhere. */
+.dark {
+  /* Dark-mode surfaces slightly higher floors than light because
+   * dark backgrounds make low-alpha text harder to anchor visually,
+   * but still well below opaque so the blur reads. */
+  --color-surface-0: rgba(28, 28, 30, 0.28);
+  --color-surface-1: rgba(28, 28, 30, 0.55);
+  --color-surface-2: rgba(28, 28, 30, 0.85);
+  --color-surface-solid: #1c1c1e;
+
+  --color-text-primary: rgba(255, 255, 255, 0.92);
+  --color-text-secondary: rgba(255, 255, 255, 0.62);
+  --color-text-tertiary: rgba(255, 255, 255, 0.40);
+  --color-text-disabled: rgba(255, 255, 255, 0.22);
+
+  --color-accent: #0a84ff;
+  --color-accent-hover: #4ba3ff;
+  --color-accent-soft: rgba(10, 132, 255, 0.18);
+  --color-danger: #ff453a;
+  --color-warn: #ff9f0a;
+  --color-ok: #30d158;
+
+  --color-hairline: rgba(255, 255, 255, 0.10);
+  --color-highlight-top: rgba(255, 255, 255, 0.18);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.36);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.50);
+  --shadow-orb: 0 20px 60px rgba(10, 132, 255, 0.30);
+}
+
+/* ============================================================
+ * Reset + base
+ * ============================================================ */
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--color-text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: transparent;
+  user-select: none;
+}
+
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+::selection {
+  background: var(--color-accent-soft);
+  color: inherit;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--color-hairline);
+  border-radius: var(--radius-cap);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-tertiary);
+  background-clip: content-box;
+}
+
+/* Window background gradient + rounded outer corners. macOS 26 uses
+ * 18pt for "Chrome"-style windows (titlebar + toolbar) per the
+ * private AppKit API exposed by LiquidRadius. Rounding here gives
+ * the same visual on platforms where the OS doesn't auto-round
+ * (Windows 10 without Mica, Linux compositors).
+ *
+ * On platforms with OS-level vibrancy (window-vibrancy crate),
+ * this gradient is the FALLBACK — actual blur of the desktop comes
+ * from the OS layer underneath. The gradient stays so content has
+ * something to read against if blur fails. */
+.window-bg {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 18px;
+  background:
+    radial-gradient(1200px 800px at 25% 15%, #b8d4ff 0%, transparent 55%),
+    radial-gradient(1100px 750px at 80% 90%, #ffc4dd 0%, transparent 50%),
+    radial-gradient(900px 600px at 95% 10%, #ffe5b8 0%, transparent 45%),
+    linear-gradient(180deg, #f0f0f5 0%, #dcdce4 100%);
+}
+.dark .window-bg {
+  background:
+    radial-gradient(1200px 800px at 25% 15%, #2d4670 0%, transparent 55%),
+    radial-gradient(1100px 750px at 80% 90%, #4a2640 0%, transparent 50%),
+    radial-gradient(900px 600px at 95% 10%, #3a3018 0%, transparent 45%),
+    linear-gradient(180deg, #18181b 0%, #0a0a0c 100%);
+}
+
+/* Clip the entire app to rounded corners so traffic lights and
+ * floating panels can't paint outside the window radius. */
+html,
+body,
+#root {
+  border-radius: 18px;
+}
+
+/* ============================================================
+ * Glass surface utilities. Three densities — chrome / content /
+ * modal. Used via @apply or bare class names. Keeping them as
+ * class-level utilities (not @theme) because backdrop-filter +
+ * inset-shadow + border can't be expressed cleanly with single
+ * Tailwind tokens.
+ * ============================================================ */
+@layer components {
+  /* Blur radius ~30px matches macOS 26 panels best per community
+   * recreations (lower reads "not blurred", higher goes opaque).
+   * Saturate(180%) revives color the blur drains. */
+  .glass {
+    background-color: var(--color-surface-0);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-1);
+  }
+  .glass-1 {
+    background-color: var(--color-surface-1);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-1);
+  }
+  .glass-2 {
+    background-color: var(--color-surface-2);
+    border: 1px solid var(--color-hairline);
+    backdrop-filter: blur(30px) saturate(180%);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    box-shadow:
+      inset 0 1px 0 var(--color-highlight-top),
+      var(--shadow-3);
+  }
+
+  /* Capsule traffic-light buttons — three colors share the layout. */
+  .tlight {
+    width: 12px;
+    height: 12px;
+    border-radius: var(--radius-cap);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: transparent;
+    border: 1px solid rgba(0, 0, 0, 0.06);
+    transition:
+      color var(--ease-out) 150ms,
+      transform var(--ease-out) 150ms;
+  }
+  .dark .tlight {
+    border-color: rgba(0, 0, 0, 0.3);
+  }
+  .tlight:hover,
+  .tlight-group:hover .tlight {
+    color: rgba(0, 0, 0, 0.55);
+  }
+  .tlight:active {
+    transform: scale(0.92);
+  }
+}
+
+/* ============================================================
+ * Mic button animations. CSS @keyframes — Tailwind v4 supports
+ * `animate-` utilities but defining ripples + spin in CSS is
+ * cleaner here than configuring three custom animation tokens.
+ * ============================================================ */
+@keyframes mic-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.6;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.1);
+    opacity: 0;
+  }
+}
+@keyframes mic-pulse {
+  0%, 100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.6;
+  }
+  50% {
+    transform: translate(-50%, -50%) scale(1.4);
+    opacity: 0.2;
+  }
+}
+@keyframes mic-spin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
+  to {
+    transform: translate(-50%, -50%) rotate(360deg);
+  }
+}
+
+.mic-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 96px;
+  height: 96px;
+  border-radius: var(--radius-cap);
+  border: 1.5px solid var(--color-accent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+}
+.mic-state-listening .mic-ring--outer {
+  opacity: 0.6;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+}
+.mic-state-listening .mic-ring--mid {
+  opacity: 0.5;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+  animation-delay: 0.4s;
+}
+.mic-state-listening .mic-ring--inner {
+  opacity: 0.4;
+  animation: mic-ripple 1.6s var(--ease-out) infinite;
+  animation-delay: 0.8s;
+}
+.mic-state-thinking .mic-ring--outer {
+  opacity: 0.7;
+  border-top-color: transparent;
+  border-right-color: transparent;
+  animation: mic-spin 2.5s linear infinite;
+}
+.mic-state-speaking .mic-ring--outer {
+  opacity: 0.7;
+  animation: mic-pulse 0.9s var(--ease-in-out) infinite;
+}
+.mic-state-speaking .mic-ring--mid {
+  opacity: 0.5;
+  animation: mic-pulse 0.9s var(--ease-in-out) infinite;
+  animation-delay: 0.2s;
+}
+.mic-state-loading .mic-ring--outer {
+  opacity: 0.6;
+  border-color: var(--color-text-tertiary);
+  border-top-color: transparent;
+  border-right-color: transparent;
+  animation: mic-spin 1.4s linear infinite;
+}
+
+/* ============================================================
+ * Accessibility honors
+ * ============================================================ */
+@media (prefers-reduced-transparency) {
+  .glass,
+  .glass-1,
+  .glass-2 {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background-color: var(--color-surface-solid);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

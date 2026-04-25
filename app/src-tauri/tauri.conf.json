@@ -4,7 +4,6 @@
   "identifier": "com.voixtin.app",
   "build": {
     "beforeDevCommand": "",
-    "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "",
     "frontendDist": "../dist"
   },
@@ -12,8 +11,14 @@
     "windows": [
       {
         "title": "Voixtin",
-        "width": 800,
-        "height": 600
+        "width": 1080,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 540,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true
       }
     ],
     "security": {
@@ -23,12 +28,6 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ]
+    "icon": ["icons/icon.ico"]
   }
 }

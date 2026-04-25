@@ -7,8 +7,41 @@ edition = "2021"
 tauri-build = "2.0.0-rc"
 
 [dependencies]
-voixtin-core = { path = "../../core" }
+# Embed the engine directly. Pull in the same backend set the
+# talking_demo uses so the app has a working out-of-the-box config:
+# Whisper-ONNX (CPU, sane Windows path), llama.cpp (best local LLM),
+# Kokoro + Piper TTS (Kokoro preferred when models are present),
+# MCP for tool calls, and serde for forwarding `EngineEvent` payloads
+# to the webview via Tauri's IPC.
+voixtin-core = { path = "../../core", features = [
+    "stt-whisper-onnx",
+    "llm-llama-cpp",
+    "tts-kokoro",
+    "tts-piper",
+    "mcp",
+    "serde",
+] }
 tauri = { version = "2.0.0-rc", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+anyhow.workspace = true
+log.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# TOML for settings persistence. Settings live in
+# `<config_dir>/voixtin/settings.toml`. Platform config_dir comes
+# from `dirs` so we land in the OS-conventional place
+# (%APPDATA%\voixtin on Windows, ~/.config/voixtin on Linux,
+# ~/Library/Application Support/voixtin on macOS).
+toml = "0.8"
+dirs = "5"
+
+# Native OS-level translucency. macOS: NSVisualEffectView via the
+# private "vibrancy" API. Windows 11+: Mica / Acrylic via the modern
+# composition layer. Without this, `transparent: true` in
+# tauri.conf.json gives a transparent webview but no actual blur of
+# what's behind the window — panels look flat. With it, the desktop
+# (or what's beneath the window) shows through, matching the macOS
+# 26 Liquid Glass feel.
+window-vibrancy = "0.6"
