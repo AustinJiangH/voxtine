@@ -126,6 +126,11 @@ where
     /// preserves the auto-start behaviour every existing test / example
     /// relies on.
     manual_start: bool,
+    /// Greeting to speak on every `start_conversation` call. Default
+    /// disabled. See `crate::audio::voice_ux::greeting` for the config
+    /// shape; a future settings UI enumerates the built-in variants
+    /// and surfaces a file picker for the audio-file path.
+    greeting: crate::audio::GreetingConfig,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -150,7 +155,20 @@ where
             system_prompt: None,
             history_limit: None,
             manual_start: false,
+            greeting: crate::audio::GreetingConfig::default(),
         }
+    }
+
+    /// Set a greeting to play at every `start_conversation` call.
+    /// Routes through the same TTS worker + sink as any other
+    /// assistant audio, so barge-in cancels it cleanly. See
+    /// [`crate::audio::GreetingConfig`] for the shape — text / text
+    /// variants / pre-recorded audio file / programmatic custom.
+    /// Default is [`crate::audio::GreetingSource::Disabled`] (silent
+    /// startup).
+    pub fn with_greeting(mut self, greeting: crate::audio::GreetingConfig) -> Self {
+        self.greeting = greeting;
+        self
     }
 
     /// Wire an MCP server registry. When present, the engine constructs
@@ -433,6 +451,10 @@ where
         // go onto the broadcast so the frontend can sync the orb's
         // "Speaking" animation with actual playback activity.
         let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
+        // Clone the sender so RunningEngineCore can hold one too —
+        // `start_conversation` needs to enqueue the greeting without
+        // going through the event_task's dispatch path.
+        let synth_tx_for_core = synth_tx.clone();
         let synth_sink = Arc::clone(&sink);
         let synth_barge = barge.clone();
         let synth_broadcast = broadcast_tx.clone();
@@ -679,6 +701,11 @@ where
 
         let pipeline_task: JoinHandle<Result<()>> = tokio::spawn(pipeline.run_loop(audio_rx));
 
+        let greeting_field = if self.greeting.is_enabled() {
+            Some(self.greeting)
+        } else {
+            None
+        };
         Ok(RunningEngine::from_core(RunningEngineCore {
             source,
             sink,
@@ -693,14 +720,21 @@ where
             #[cfg(feature = "mcp")]
             mcp_forwarder_task,
             conv_cmd_tx: Some(conv_tx),
+            greeting: greeting_field,
+            synth_tx: Some(synth_tx_for_core),
         }))
     }
 }
 
-/// Work item handed from the event consumer to the TTS worker.
-struct SynthRequest {
-    text: String,
-    turn_id: u64,
+/// Work item handed from the event consumer (or
+/// `RunningEngine::start_conversation` for greetings) to the TTS
+/// worker. `pub(crate)` because `RunningEngineCore::synth_tx` exposes
+/// an `Option<Sender<SynthRequest>>` that the `start_conversation`
+/// greeting path populates — external callers don't construct this
+/// type; they go through the engine's surface methods.
+pub(crate) struct SynthRequest {
+    pub(crate) text: String,
+    pub(crate) turn_id: u64,
 }
 
 /// Adapter: make `Box<dyn AudioSource>` itself satisfy `AudioSource` so
@@ -756,6 +790,18 @@ pub struct RunningEngineCore {
     /// was configured.
     #[cfg(feature = "mcp")]
     pub mcp_forwarder_task: Option<JoinHandle<()>>,
+    /// Greeting config + sender to the TTS worker. Populated on any
+    /// builder that wires TTS (Direct + Agent both do). On
+    /// `start_conversation`, if the greeting resolves to text, the
+    /// engine pushes a synthetic `SynthRequest` into `synth_tx`; the
+    /// same TTS worker that handles assistant sentences plays it back.
+    /// `None` when no greeting is configured.
+    pub greeting: Option<crate::audio::GreetingConfig>,
+    /// Sender to the TTS worker. Exposed here so
+    /// `start_conversation` can enqueue the greeting. Private type
+    /// (`SynthRequest`) so the field is opaque to callers outside
+    /// this module.
+    pub(crate) synth_tx: Option<mpsc::Sender<SynthRequest>>,
 }
 
 /// Handle to a live engine.
@@ -787,13 +833,71 @@ impl RunningEngine {
     /// while already active is a no-op. Returns an error only if the
     /// pipeline task has already terminated (you'd see that from a
     /// prior `shutdown()` or a crashed worker).
+    ///
+    /// If a greeting is configured on the builder, it's played
+    /// immediately after the Start command is accepted. Text
+    /// greetings route through the TTS worker (same path as
+    /// assistant sentences, so barge-in cancels them cleanly).
+    /// Audio-file greetings aren't supported in M1 — a `with_greeting`
+    /// config pointing at a file logs a warning and plays silently.
+    /// Tracked as a follow-up alongside the filler-audio orchestrator.
     pub async fn start_conversation(&self) -> Result<()> {
         if let Some(tx) = self.core.conv_cmd_tx.as_ref() {
             tx.send(ConversationCommand::Start)
                 .await
                 .map_err(|_| anyhow!("pipeline is no longer running"))?;
         }
+        self.play_greeting_if_configured().await;
         Ok(())
+    }
+
+    /// Best-effort greeting dispatch. Never errors — failing to play
+    /// the greeting isn't a reason to block conversation start.
+    /// Pushes onto the TTS worker using a fresh barge generation so
+    /// the greeting audio is cancellable by user-speech like any other
+    /// TTS — if the user barges mid-greeting, the sink flushes and
+    /// the worker drops later chunks.
+    async fn play_greeting_if_configured(&self) {
+        let greeting = match self.core.greeting.as_ref() {
+            Some(g) => g,
+            None => return,
+        };
+        let resolved = match greeting.resolve() {
+            Some(r) => r,
+            None => return,
+        };
+        let synth_tx = match self.core.synth_tx.as_ref() {
+            Some(tx) => tx,
+            None => return,
+        };
+        match resolved {
+            crate::audio::voice_ux::greeting::ResolvedGreeting::Text(text) => {
+                // Use the next generation so the TTS worker's
+                // `synth_barge.generation() != req.turn_id` check
+                // accepts the request. A `reset_for_new_generation`
+                // call here mirrors what the pipeline does at turn
+                // start — any in-flight TTS from a prior run gets
+                // naturally preempted, which is what we want.
+                let turn_id = self.core.barge.reset_for_new_generation();
+                let req = SynthRequest { text, turn_id };
+                if let Err(e) = synth_tx.send(req).await {
+                    tracing::warn!(
+                        "engine: greeting dispatch failed — synth worker closed: {e}"
+                    );
+                }
+            }
+            crate::audio::voice_ux::greeting::ResolvedGreeting::AudioFile(path) => {
+                // M1 doesn't decode WAVs into AudioFrames. Document
+                // the gap and skip — greeting is cosmetic, not worth
+                // failing start_conversation over.
+                tracing::warn!(
+                    "engine: greeting audio-file source {:?} is not yet supported \
+                     (M1 ships text-only greetings — audio-file decode lands with \
+                     the filler-audio orchestrator); skipping playback",
+                    path
+                );
+            }
+        }
     }
 
     /// End the current conversation. Triggers barge-in to abort any

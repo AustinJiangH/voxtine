@@ -283,6 +283,13 @@ where
             mcp_registry: None,
             #[cfg(feature = "mcp")]
             mcp_forwarder_task: None,
+            // Greeting isn't wired for Agent mode in M1. The brain
+            // TTS channel has a different shape (`(String, u64)`)
+            // than Direct mode's `SynthRequest`; unifying is a
+            // small follow-up once the filler-audio orchestrator
+            // lands in Agent mode too.
+            greeting: None,
+            synth_tx: None,
         }))
     }
 }

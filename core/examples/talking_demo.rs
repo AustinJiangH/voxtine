@@ -539,6 +539,33 @@ async fn main() -> Result<()> {
         builder
     };
 
+    // Greeting: short phrase played at every `start_conversation`.
+    // `VOIXTIN_DEMO_GREETING=<text>` for a single fixed phrase.
+    // Multi-phrase variants / audio-file uploads come from a proper
+    // settings UI later; the env var covers the dev demo flow.
+    // Default on when no env is set is "Hi, how can I help you today?"
+    // — the voice cue that the agent is ready to listen, and a
+    // natural target for barge-in testing.
+    let builder = {
+        use voixtin_core::audio::GreetingConfig;
+        let greeting = match env::var("VOIXTIN_DEMO_GREETING") {
+            Ok(text) if text.trim().is_empty() => {
+                eprintln!("  greeting: disabled (empty env)");
+                GreetingConfig::default()
+            }
+            Ok(text) => {
+                eprintln!("  greeting: {text:?}");
+                GreetingConfig::text(text)
+            }
+            Err(_) => {
+                let default = "Hi, how can I help you today?";
+                eprintln!("  greeting: {default:?} (default — set VOIXTIN_DEMO_GREETING to override or \"\" to disable)");
+                GreetingConfig::text(default)
+            }
+        };
+        builder.with_greeting(greeting)
+    };
+
     // MCP: if `VOIXTIN_MCP_FILESYSTEM_ROOT` is set, connect to
     // `@modelcontextprotocol/server-filesystem` via `npx` and expose
     // its tools to the LLM. The user can say "list the files in that
