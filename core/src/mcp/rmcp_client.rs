@@ -88,6 +88,20 @@ impl RmcpClient {
             }
             // Inherit stderr so server diagnostics land in the user's
             // terminal for debugging. Pipe it if that becomes noisy.
+
+            // On Windows, suppress the flash of a console window
+            // when the spawned subprocess is a CLI tool (npx.cmd,
+            // python.exe, etc.). Without this flag every MCP
+            // server pops a black cmd.exe window on top of the app
+            // — disruptive on a desktop GUI install. The flag is
+            // CREATE_NO_WINDOW = 0x08000000 (winapi
+            // PROCESS_CREATION_FLAGS).
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
         });
 
         let transport = TokioChildProcess::new(command)

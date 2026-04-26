@@ -323,10 +323,19 @@ async fn build_and_install<R: tauri::Runtime>(
         builder = builder.with_mcp_registry(registry);
     }
 
-    push!("Starting engine", 90);
+    // builder.run() is synchronous and blocks here for the
+    // duration of the LLM cache prime (10–30s on a cold cache for
+    // a 4B model) plus filler audio pre-render (~10s for the
+    // default 5-phrase bank on Kokoro). The user used to see this
+    // as "stuck at 90%". We split the message so the wait is
+    // attributable; the rust-side log line below corroborates
+    // progress in the terminal.
+    push!("Warming up engine (LLM prime + filler audio, 10-30s)", 90);
+    log::info!("engine: builder.run() — priming LLM + pre-rendering filler");
     let engine = builder
         .run(NoOpHandler)
         .map_err(|e| format!("run: {e:#}"))?;
+    log::info!("engine: builder.run() returned, engine is up");
 
     // Spawn the event forwarder before installing so the first
     // events the engine emits are captured.

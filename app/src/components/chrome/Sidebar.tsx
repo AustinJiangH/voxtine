@@ -11,7 +11,6 @@ import {
   MoonIcon,
   SettingsIcon,
   SunIcon,
-  WrenchIcon,
 } from "./icons";
 import { isMac, MacTrafficLights } from "./WindowControls";
 
@@ -102,26 +101,16 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Footer: engine status pill + utils. The pill is purely
-       * informational (loading progress, ready state). The model
-       * picker proper lives in Settings; we don't surface a
-       * shortcut here because tapping it just navigated to a
-       * placeholder. */}
+      {/* Footer: engine status indicator + utils. Passive label —
+       * no border / fill / pointer affordance, since it's not
+       * interactive. */}
       <div className="border-t border-[var(--color-hairline)] p-2 flex flex-col gap-2">
         {!collapsed && (
-          <div className="px-1 py-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-tertiary)] mb-1.5 px-1">
-              <WrenchIcon />
-              <span>Engine</span>
-            </div>
-            <div
-              className="flex items-center gap-2 w-full px-2.5 py-2 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px]"
-            >
-              <StatusDot status={conversation.status} />
-              <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1">
-                {summarizeStatus(conversation.status)}
-              </span>
-            </div>
+          <div className="px-3 py-2 flex items-center gap-2 text-[11px] text-[var(--color-text-secondary)]">
+            <StatusDot status={conversation.status} />
+            <span className="overflow-hidden text-ellipsis whitespace-nowrap">
+              {summarizeStatus(conversation.status)}
+            </span>
           </div>
         )}
 

@@ -432,10 +432,19 @@ where
                 stop: Vec::new(),
                 tools: prime_tools,
             };
+            log::info!(
+                "engine: priming LLM cache (10–30s on cold cache for a 4B model)"
+            );
+            let started = Instant::now();
             if let Err(e) = self.llm.prime(prime_request) {
                 log::warn!(
                     "engine: LLM prime failed ({e}); first turn will pay the \
                      cold-prefix cost — should still work"
+                );
+            } else {
+                log::info!(
+                    "engine: LLM prime done in {:.1}s",
+                    started.elapsed().as_secs_f32()
                 );
             }
         }
@@ -478,10 +487,16 @@ where
                         phrases.len(),
                         sink_rate
                     );
+                    let started = Instant::now();
                     let bank = crate::audio::voice_ux::prerender_phrases(
                         &mut self.tts,
                         &phrases,
                         sink_rate,
+                    );
+                    log::info!(
+                        "engine: filler prerender done in {:.1}s ({} phrase(s))",
+                        started.elapsed().as_secs_f32(),
+                        bank.phrases.len()
                     );
                     if bank.is_empty() {
                         log::warn!(
