@@ -504,25 +504,49 @@ where
             }
         };
 
-        // --- TTS worker task -----------------------------------------
-        // Synthesis runs on its own task so a slow backend (Piper can
-        // take 50-200 ms per sentence) never back-pressures LLM token
-        // handling or starves the pipeline loop. The worker checks the
-        // barge-in generation before and after each synthesis so stale
-        // sentences are dropped cleanly. Progress events
-        // (TtsSynthesisStarted / TtsChunkReady / TtsSentenceCompleted)
-        // go onto the broadcast so the frontend can sync the orb's
-        // "Speaking" animation with actual playback activity.
+        // --- TTS pipeline (synth + playback) -------------------------
+        //
+        // Two cooperating tasks instead of one. The split lets the
+        // synth task race ahead of the playback task — sentence N+1's
+        // audio is being prepared while sentence N is still playing
+        // through the sink. Net effect: the perceptible gap between
+        // sentences ("TTS feels slow") collapses to ~0 when synthesis
+        // is faster than playback, which is the common case (Kokoro
+        // int8 synthesises ~1.5–3s of audio per second of CPU, so a
+        // 5s sentence takes ~2s to synthesize while it plays for 5s).
+        //
+        // Why two tasks, not one with a bigger queue:
+        //   * Synth is CPU-bound (`spawn_blocking`); playback is
+        //     real-time (sink + barge checks every frame). Different
+        //     scheduling profiles want different homes.
+        //   * Bounded handoff channel (capacity 2: one ready, one
+        //     in-flight) gives natural back-pressure so synth doesn't
+        //     run away into RAM on long monologues.
+        //   * Barge cancellation stays simple: both tasks check
+        //     `barge.generation()` against the request's turn_id at
+        //     the same boundaries they did before.
+        //
+        // Why frames are buffered into a Vec rather than streamed via
+        // a per-sentence sub-channel: backends differ. Kokoro emits
+        // one big frame per sentence (no in-sentence streaming);
+        // Piper emits multiple. Buffering a Vec is uniform across
+        // both and the memory cost is tiny (~5s of 24kHz mono audio
+        // = ~480KB). If we ever ship a streaming backend with much
+        // larger sentences, revisit.
         let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
-        // Clone the sender so RunningEngineCore can hold one too —
-        // `start_conversation` needs to enqueue the greeting without
-        // going through the event_task's dispatch path.
         let synth_tx_for_core = synth_tx.clone();
-        let synth_sink = Arc::clone(&sink);
+
+        // Hand-off channel from synth → playback. Capacity 2 = the
+        // currently-playing sentence plus one lookahead.
+        let (playback_tx, mut playback_rx) =
+            mpsc::channel::<PlaybackRequest>(2);
+
+        // ---- Synth task: produces audio Vecs ----------------------
         let synth_barge = barge.clone();
         let synth_broadcast = broadcast_tx.clone();
+        let synth_sink_rate = sink.sample_rate();
         let mut tts = self.tts;
-        let tts_task = tokio::spawn(async move {
+        let synth_task = tokio::spawn(async move {
             while let Some(req) = synth_rx.recv().await {
                 // Drop work queued before a barge-in.
                 if synth_barge.generation() != req.turn_id {
@@ -535,42 +559,23 @@ where
                     at: Instant::now().into(),
                 });
 
-                let barge_for_emit = synth_barge.clone();
-                let sink_for_emit = Arc::clone(&synth_sink);
-                let broadcast_for_emit = synth_broadcast.clone();
+                let barge_for_synth = synth_barge.clone();
                 let turn_id = req.turn_id;
+                let req_text = req.text.clone();
 
-                // Hand the synthesis off to the blocking-thread pool.
-                // ORT/Kokoro is CPU-bound synchronous work that can run
-                // for 5-14 s on a long sentence; running it inline on
-                // an async worker pinned that worker, and on machines
-                // with few async workers it competed with the audio
-                // loop — observed as multi-second heartbeat gaps and
-                // dead barge-in mid-response. spawn_blocking moves it
-                // onto tokio's blocking pool (default 512 threads,
-                // grows on demand), which is exactly what voixful does
-                // with its dedicated `tts-worker` OS thread.
-                //
-                // We move `tts` in and recover it from the join so the
-                // next iteration can reuse the same engine (no model
-                // reload). Most TTS backends (Piper especially)
-                // synthesize at their own native rate (22050 Hz for
-                // many voices, 24000 for some). The playback sink is
-                // typically 48000 Hz (cpal default). The stateful
-                // resampler is built lazily on the first frame so
-                // filter delay carries across frames inside a single
-                // utterance (no clicks at chunk boundaries).
-                let sink_rate = sink_for_emit.sample_rate();
-                let req_text = req.text;
+                // CPU-bound synthesis on the blocking pool. We
+                // accumulate frames into a Vec so the playback task
+                // can drain at real-time independent of synth speed.
+                // Resampling happens here too — sink-rate Vec is what
+                // the playback task expects.
                 let join = tokio::task::spawn_blocking(move || {
-                    let mut chunks_emitted = 0usize;
+                    let mut frames: Vec<AudioFrame> = Vec::new();
                     let mut resampler: Option<(u32, Resampler)> = None;
                     let synth_result = tts.synthesize_stream(&req_text, &mut |frame| {
-                        if barge_for_emit.generation() != turn_id {
+                        if barge_for_synth.generation() != turn_id {
                             return false;
                         }
-
-                        let out_frame = if frame.sample_rate == sink_rate {
+                        let out_frame = if frame.sample_rate == synth_sink_rate {
                             frame
                         } else {
                             let src_rate = frame.sample_rate;
@@ -578,11 +583,11 @@ where
                                 .as_ref()
                                 .map_or(true, |(r, _)| *r != src_rate);
                             if need_rebuild {
-                                match Resampler::new(src_rate, sink_rate) {
+                                match Resampler::new(src_rate, synth_sink_rate) {
                                     Ok(r) => resampler = Some((src_rate, r)),
                                     Err(e) => {
                                         log::warn!(
-                                            "tts resampler init failed ({src_rate}→{sink_rate}): {e}"
+                                            "tts resampler init failed ({src_rate}→{synth_sink_rate}): {e}"
                                         );
                                         return false;
                                     }
@@ -593,22 +598,11 @@ where
                             if samples.is_empty() {
                                 return true;
                             }
-                            AudioFrame::new_mono(samples, sink_rate)
+                            AudioFrame::new_mono(samples, synth_sink_rate)
                         };
-
-                        let pushed_samples = out_frame.samples.len();
-                        let pushed_duration_ms = out_frame.duration().as_millis() as u32;
-                        if let Err(e) = sink_for_emit.push_frame(&out_frame) {
-                            log::warn!("tts frame rejected by sink: {e}");
-                            return false;
+                        if !out_frame.samples.is_empty() {
+                            frames.push(out_frame);
                         }
-                        chunks_emitted += 1;
-                        let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
-                            turn_id,
-                            samples: pushed_samples,
-                            duration_ms: pushed_duration_ms,
-                            at: Instant::now().into(),
-                        });
                         true
                     });
 
@@ -617,42 +611,98 @@ where
                     // at the tail — otherwise they're lost at EOS).
                     if let Some((_, mut rs)) = resampler {
                         let tail = rs.flush();
-                        if !tail.is_empty() && barge_for_emit.generation() == turn_id {
-                            let tail_frame = AudioFrame::new_mono(tail, sink_rate);
-                            let _ = sink_for_emit.push_frame(&tail_frame);
+                        if !tail.is_empty() {
+                            frames.push(AudioFrame::new_mono(tail, synth_sink_rate));
                         }
                     }
 
-                    (tts, synth_result, chunks_emitted)
+                    (tts, synth_result, frames)
                 })
                 .await;
 
                 match join {
-                    Ok((returned_tts, synth_result, chunks_emitted)) => {
+                    Ok((returned_tts, synth_result, frames)) => {
                         tts = returned_tts;
-                        match synth_result {
-                            Ok(()) if chunks_emitted > 0 => {
-                                let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
-                                    turn_id,
-                                    at: Instant::now().into(),
-                                });
-                            }
-                            Ok(()) => {
-                                // No chunks emitted — barge-in landed
-                                // before the first chunk. Nothing to
-                                // "complete".
-                            }
-                            Err(e) => log::warn!("tts synth failed: {e}"),
+                        if let Err(e) = synth_result {
+                            log::warn!("tts synth failed: {e}");
+                            continue;
+                        }
+                        if frames.is_empty() {
+                            // Either zero-output backend or a barge
+                            // landed mid-synth. Nothing to play.
+                            continue;
+                        }
+                        // Re-check barge — synth could have completed
+                        // a turn after a barge bumped the generation.
+                        // Don't enqueue stale audio.
+                        if synth_barge.generation() != req.turn_id {
+                            continue;
+                        }
+                        // playback_tx.send may block if the channel
+                        // is full (one sentence is currently playing,
+                        // another is queued). That's the back-pressure
+                        // we want — synth keeps one ahead, no further.
+                        if let Err(e) = playback_tx
+                            .send(PlaybackRequest {
+                                turn_id: req.turn_id,
+                                frames,
+                            })
+                            .await
+                        {
+                            log::info!(
+                                "playback channel closed; synth task exiting: {e}"
+                            );
+                            break;
                         }
                     }
                     Err(join_err) => {
-                        // spawn_blocking panicked or was cancelled. The
-                        // moved `tts` is gone — the worker can't
-                        // recover, so exit the loop. The next sentence
-                        // would just hit the same panic anyway.
+                        // spawn_blocking panicked or was cancelled.
+                        // The moved `tts` is gone — synth task can't
+                        // recover, exit the loop.
                         log::error!("tts spawn_blocking failed: {join_err}");
                         break;
                     }
+                }
+            }
+        });
+
+        // ---- Playback task: drains audio Vecs to the sink ---------
+        let playback_sink = Arc::clone(&sink);
+        let playback_barge = barge.clone();
+        let playback_broadcast = broadcast_tx.clone();
+        let tts_task = tokio::spawn(async move {
+            while let Some(req) = playback_rx.recv().await {
+                // Barge could have landed while this request was
+                // queued. Drop in that case.
+                if playback_barge.generation() != req.turn_id {
+                    continue;
+                }
+                let mut chunks_emitted = 0usize;
+                for frame in &req.frames {
+                    if playback_barge.generation() != req.turn_id {
+                        break;
+                    }
+                    let pushed_samples = frame.samples.len();
+                    let pushed_duration_ms = frame.duration().as_millis() as u32;
+                    if let Err(e) = playback_sink.push_frame(frame) {
+                        log::warn!("tts frame rejected by sink: {e}");
+                        break;
+                    }
+                    chunks_emitted += 1;
+                    let _ = playback_broadcast.send(EngineEvent::TtsChunkReady {
+                        turn_id: req.turn_id,
+                        samples: pushed_samples,
+                        duration_ms: pushed_duration_ms,
+                        at: Instant::now().into(),
+                    });
+                }
+                if chunks_emitted > 0
+                    && playback_barge.generation() == req.turn_id
+                {
+                    let _ = playback_broadcast.send(EngineEvent::TtsSentenceCompleted {
+                        turn_id: req.turn_id,
+                        at: Instant::now().into(),
+                    });
                 }
             }
         });
@@ -797,6 +847,7 @@ where
             pipeline_task,
             event_task,
             tts_task,
+            tts_synth_task: Some(synth_task),
             barge,
             event_broadcast: broadcast_tx,
             #[cfg(feature = "mcp")]
@@ -820,6 +871,15 @@ where
 pub(crate) struct SynthRequest {
     pub(crate) text: String,
     pub(crate) turn_id: u64,
+}
+
+/// Synth → playback handoff. Frames are already at sink rate
+/// (resampled inside the synth task) so the playback task just
+/// pushes them. Owned by value so the playback task can drain
+/// without aliasing.
+pub(crate) struct PlaybackRequest {
+    pub(crate) turn_id: u64,
+    pub(crate) frames: Vec<AudioFrame>,
 }
 
 /// Adapter: make `Box<dyn AudioSource>` itself satisfy `AudioSource` so
@@ -858,7 +918,20 @@ pub struct RunningEngineCore {
     pub keep_alive: Vec<Box<dyn Any>>,
     pub pipeline_task: JoinHandle<Result<()>>,
     pub event_task: JoinHandle<()>,
+    /// Playback task — drains audio Vecs from the synth task to the
+    /// sink. Aborting this also indirectly stops the synth task: the
+    /// playback channel's receiver drops, so the synth task's
+    /// `playback_tx.send(...)` errors and the synth task exits.
+    /// Kept as `tts_task` for source-compat with the previous
+    /// single-task design.
     pub tts_task: JoinHandle<()>,
+    /// Synth task — produces audio Vecs from the LLM sentence stream
+    /// into the playback channel. Spawned alongside `tts_task` since
+    /// the v0.6 pipelined design (see
+    /// `2026-04-24 TTS Performance and Acceleration.md` § Pipelining).
+    /// `None` for Agent-mode builders that don't go through the
+    /// pipelined path.
+    pub tts_synth_task: Option<JoinHandle<()>>,
     pub barge: BargeInController,
     pub event_broadcast: broadcast::Sender<EngineEvent>,
     /// Sender for conversation start/end commands. `None` on Agent-mode
@@ -1024,6 +1097,9 @@ impl RunningEngine {
             .send(EngineEvent::EngineStopped { at: Instant::now().into() });
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        if let Some(t) = self.core.tts_synth_task {
+            t.abort();
+        }
         if let Some(t) = self.core.filler_task {
             t.abort();
         }
@@ -1049,6 +1125,9 @@ impl RunningEngine {
         self.core.pipeline_task.abort();
         self.core.event_task.abort();
         self.core.tts_task.abort();
+        if let Some(t) = self.core.tts_synth_task.take() {
+            t.abort();
+        }
         if let Some(t) = self.core.filler_task.take() {
             t.abort();
         }

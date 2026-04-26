@@ -267,6 +267,10 @@ where
             pipeline_task,
             event_task,
             tts_task,
+            // Brain mode keeps the legacy single-task TTS path
+            // (sync synthesis directly to sink). Pipelined
+            // synth/playback split lives in Direct mode only for now.
+            tts_synth_task: None,
             barge,
             event_broadcast: broadcast_tx,
             // Agent mode doesn't wire the conversation control channel
