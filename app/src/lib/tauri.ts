@@ -83,6 +83,10 @@ export type McpServer = {
   name: string;
   command: string;
   args: string[];
+  /** Environment variables to set on the spawned subprocess. */
+  env: Record<string, string>;
+  /** Override working directory; null/undefined = inherit. */
+  working_dir: string | null;
   enabled: boolean;
 };
 

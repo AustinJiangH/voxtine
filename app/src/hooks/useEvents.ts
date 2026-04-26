@@ -112,7 +112,13 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
       // created the entry, so we'd find a match and skip.
       const text = stringOr(ev.sentence);
       if (!text || !text.trim()) return state;
-      const turnId = numberOr(ev.turn_id, 0);
+      // Skip if the event has no turn_id at all — without it we
+      // can't safely decide "is this a duplicate of an existing
+      // bubble?" and would risk false-positive synthetic entries.
+      // Today every engine emit-site sets turn_id; this is
+      // belt-and-braces.
+      if (typeof ev.turn_id !== "number") return state;
+      const turnId = ev.turn_id;
       const hasMatch = state.entries.some(
         (e) =>
           (e.role === "assistant_streaming" ||

@@ -439,19 +439,43 @@ fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPath
 /// Build an `McpServerRegistry` from settings + env-var fallback.
 /// Returns `None` if there's nothing configured (no enabled
 /// servers, no env-var server) — engine boots without MCP.
+///
+/// Constructs `McpTransportKind::Stdio` directly so we can pass
+/// through `env` + `working_dir` (the core builder methods only
+/// cover `args` today). If the core API ever grows
+/// `with_env(...)` / `with_working_dir(...)` builders, switch to
+/// those.
 async fn build_mcp_registry(
     mcp: &crate::settings::McpSettings,
 ) -> Option<std::sync::Arc<voixtin_core::mcp::McpServerRegistry>> {
-    use voixtin_core::settings::{McpServerSettings, McpSettings as CoreMcpSettings};
+    use std::path::PathBuf;
+    use voixtin_core::settings::{
+        McpServerSettings, McpSettings as CoreMcpSettings, McpTransportKind,
+    };
+
+    fn to_core(s: &crate::settings::McpServer) -> McpServerSettings {
+        McpServerSettings {
+            label: s.name.clone(),
+            transport: McpTransportKind::Stdio {
+                command: s.command.clone(),
+                args: s.args.clone(),
+                env: s.env.clone(),
+                working_dir: s
+                    .working_dir
+                    .as_ref()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from),
+            },
+            enabled_tools: Vec::new(),
+            timeout_secs: 30,
+        }
+    }
 
     let mut core_servers: Vec<McpServerSettings> = mcp
         .servers
         .iter()
         .filter(|s| s.enabled)
-        .map(|s| {
-            McpServerSettings::stdio(s.name.clone(), s.command.clone())
-                .with_args(s.args.clone())
-        })
+        .map(to_core)
         .collect();
 
     // Legacy env-var fallback: if no servers are configured in
@@ -460,13 +484,21 @@ async fn build_mcp_registry(
     if core_servers.is_empty() {
         if let Ok(root) = std::env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
             log::info!("engine: MCP from env: filesystem @ {root}");
-            core_servers.push(
-                McpServerSettings::stdio("filesystem", npx_command()).with_args([
-                    "-y".to_string(),
-                    "@modelcontextprotocol/server-filesystem".to_string(),
-                    root,
-                ]),
-            );
+            core_servers.push(McpServerSettings {
+                label: "filesystem".into(),
+                transport: McpTransportKind::Stdio {
+                    command: npx_command(),
+                    args: vec![
+                        "-y".to_string(),
+                        "@modelcontextprotocol/server-filesystem".to_string(),
+                        root,
+                    ],
+                    env: std::collections::HashMap::new(),
+                    working_dir: None,
+                },
+                enabled_tools: Vec::new(),
+                timeout_secs: 30,
+            });
         }
     }
 

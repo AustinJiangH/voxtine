@@ -22,7 +22,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// All user-editable settings.
+///
+/// `deny_unknown_fields` so a parse failure loudly signals "this
+/// file is from an old or unsupported schema" instead of silently
+/// dropping the keys we don't recognise. Combined with the
+/// migration fallback in [`load`], pre-nested-schema files
+/// (greeting/system_prompt/filler_enabled at the top level) are
+/// migrated rather than discarded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppSettings {
     #[serde(default)]
     pub engine: EngineSettings,
@@ -30,6 +38,19 @@ pub struct AppSettings {
     pub models: ModelSettings,
     #[serde(default)]
     pub mcp: McpSettings,
+}
+
+/// Pre-2026-04-25 flat schema. Read-only — used by the migration
+/// path in `load()`. Same defaults as the new schema so missing
+/// keys produce the same fallback values.
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyFlatSettings {
+    #[serde(default = "default_greeting")]
+    greeting: String,
+    #[serde(default = "default_system_prompt")]
+    system_prompt: String,
+    #[serde(default = "default_filler_enabled")]
+    filler_enabled: bool,
 }
 
 /// Engine-shaped knobs: what gets passed into `EngineBuilder`'s
@@ -70,7 +91,13 @@ pub struct McpSettings {
 /// One MCP server's launch + identity info. `command` + `args` is
 /// what gets handed to `tokio::process::Command`. `enabled = false`
 /// keeps the entry in the file but the engine skips it on boot.
+///
+/// `env` and `working_dir` mirror what the Claude Desktop config
+/// shape carries — many real-world MCP servers (github, postgres,
+/// gitlab) require API keys via environment variables, and a few
+/// expect to run from a specific directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServer {
     /// Display label — shown in UI, used as the namespace prefix
     /// for tool names from this server.
@@ -78,6 +105,15 @@ pub struct McpServer {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Environment variables to set when spawning the subprocess.
+    /// Empty by default. Common use: `GITHUB_TOKEN=...` for the
+    /// GitHub MCP server.
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    /// Override the subprocess working directory. `None` =
+    /// inherit from voixtin's CWD.
+    #[serde(default)]
+    pub working_dir: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -134,6 +170,13 @@ pub fn settings_path() -> Result<PathBuf> {
 
 /// Load settings from disk. Returns defaults on any error
 /// (file missing, corrupt, partial) so the app always boots.
+///
+/// Migration order:
+///   1. Try the current nested schema.
+///   2. Fall back to the legacy flat schema (pre-2026-04-25). On
+///      success, log + immediately persist the migrated form so
+///      subsequent loads take the fast path.
+///   3. Defaults if neither parses.
 pub fn load() -> AppSettings {
     let path = match settings_path() {
         Ok(p) => p,
@@ -149,16 +192,41 @@ pub fn load() -> AppSettings {
             return AppSettings::default();
         }
     };
-    match toml::from_str::<AppSettings>(&raw) {
-        Ok(s) => {
-            log::info!("settings: loaded from {path:?}");
-            s
-        }
-        Err(e) => {
-            log::warn!("settings: failed to parse {path:?}: {e}; using defaults");
-            AppSettings::default()
-        }
+
+    // Current schema.
+    if let Ok(s) = toml::from_str::<AppSettings>(&raw) {
+        log::info!("settings: loaded from {path:?}");
+        return s;
     }
+
+    // Legacy flat schema. We only attempt this if the new-schema
+    // parse failed — keeps the fast path fast.
+    if let Ok(legacy) = toml::from_str::<LegacyFlatSettings>(&raw) {
+        log::warn!(
+            "settings: migrating {path:?} from legacy flat schema to nested form"
+        );
+        let migrated = AppSettings {
+            engine: EngineSettings {
+                greeting: legacy.greeting,
+                system_prompt: legacy.system_prompt,
+                filler_enabled: legacy.filler_enabled,
+            },
+            models: ModelSettings::default(),
+            mcp: McpSettings::default(),
+        };
+        // Persist immediately so the next load takes the fast
+        // path. Best-effort — write failure isn't fatal.
+        if let Err(e) = save(&migrated) {
+            log::warn!("settings: legacy migration save failed: {e:#}");
+        }
+        return migrated;
+    }
+
+    log::warn!(
+        "settings: failed to parse {path:?} as either current or legacy \
+         schema; using defaults (your file is preserved on disk)"
+    );
+    AppSettings::default()
 }
 
 /// Persist settings to disk. Errors propagate so the UI can show a
