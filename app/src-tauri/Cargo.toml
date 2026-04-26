@@ -29,6 +29,13 @@ anyhow.workspace = true
 log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# File output for tracing logs. Critical on Windows release
+# builds: `windows_subsystem = "windows"` detaches the process
+# from any console, so stderr writes go nowhere visible. Without
+# file logging the user has no way to diagnose issues without
+# rebuilding in debug mode. The appender uses a non-blocking
+# background thread so logging never stalls the engine.
+tracing-appender = "0.2"
 # TOML for settings persistence. Settings live in
 # `<config_dir>/voixtin/settings.toml`. Platform config_dir comes
 # from `dirs` so we land in the OS-conventional place

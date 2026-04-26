@@ -8,15 +8,79 @@ mod events;
 mod settings;
 
 use crate::engine_state::EngineCommand;
+use std::path::PathBuf;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
+
+/// Path of the rolling log file. Lives next to settings.toml in
+/// the platform config dir so it's easy to find + send for
+/// debugging. Returns None if config_dir is unavailable (very
+/// rare; logging falls back to stderr-only in that case).
+fn log_dir() -> Option<PathBuf> {
+    let base = dirs::config_dir()?;
+    let dir = base.join("voixtin").join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let env_filter = || {
+        EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("info,voixtin_core=info"))
+    };
+
+    // File appender. Daily-rotated so a long-running install
+    // doesn't pile up gigabytes of logs. Uses non_blocking so
+    // log writes happen on a dedicated background thread.
+    let (file_writer, guard) = match log_dir() {
+        Some(dir) => {
+            let appender =
+                tracing_appender::rolling::daily(dir, "voixtin.log");
+            let (nb, guard) = tracing_appender::non_blocking(appender);
+            (Some(nb), Some(guard))
+        }
+        None => (None, None),
+    };
+
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(false);
+
+    let subscriber = tracing_subscriber::registry()
+        .with(env_filter())
+        .with(stderr_layer);
+
+    if let Some(file_writer) = file_writer {
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_writer(file_writer)
+            .with_ansi(false) // strip color codes from file
+            .with_target(false);
+        let _ = subscriber.with(file_layer).try_init();
+    } else {
+        let _ = subscriber.try_init();
+    }
+
+    if let Some(dir) = log_dir() {
+        // Print the log path so dev mode + the file both have it.
+        // Also useful for the eventual Settings UI surface that
+        // shows "Log file:" with a clickable open-folder button.
+        eprintln!("voixtin: logs at {dir:?}");
+        log::info!("voixtin: logs at {}", dir.display());
+    }
+
+    guard
+}
 
 fn main() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(
-                |_| tracing_subscriber::EnvFilter::new("info,voixtin_core=info"),
-            ),
-        )
-        .try_init();
+    // Set up logging to BOTH stderr (visible in debug `cargo run`)
+    // AND a rotating file in the platform config dir (the only
+    // visible log on Windows release builds where
+    // `windows_subsystem = "windows"` detaches the process from
+    // the parent console). Keep the appender's `WorkerGuard`
+    // alive for the process lifetime so writes don't get dropped
+    // on shutdown.
+    let _log_guard = init_logging();
 
     tauri::Builder::default()
         .setup(|app| {
