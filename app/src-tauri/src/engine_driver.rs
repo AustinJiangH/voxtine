@@ -155,7 +155,11 @@ async fn run_driver<R: tauri::Runtime>(
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
-            EngineCommand::Initialize { config, reply } => {
+            EngineCommand::Initialize {
+                config,
+                settings,
+                reply,
+            } => {
                 if engine.is_some() {
                     let _ = reply.send(Err(
                         "engine is already initialized — restart the app to reload"
@@ -169,6 +173,7 @@ async fn run_driver<R: tauri::Runtime>(
                     &status,
                     &events_tx,
                     config,
+                    settings,
                     &mut engine,
                 )
                 .await;
@@ -257,6 +262,7 @@ async fn build_and_install<R: tauri::Runtime>(
     _status: &Arc<RwLock<EngineStatus>>,
     events_tx: &broadcast::Sender<EngineEvent>,
     config: AppEngineConfig,
+    settings: crate::settings::AppSettings,
     slot: &mut Option<RunningEngine>,
 ) -> Result<(), String> {
     macro_rules! push {
@@ -274,16 +280,14 @@ async fn build_and_install<R: tauri::Runtime>(
     }
 
     push!("Resolving models", 5);
-    let paths = resolve_default_paths().map_err(|e| format!("{e:#}"))?;
+    // Settings-supplied model paths win over env-var fallbacks
+    // (which themselves win over the built-in defaults).
+    let paths = resolve_paths(&settings.models).map_err(|e| format!("{e:#}"))?;
 
     push!("Configuring backends", 15);
     let cfg = build_engine_config(&paths);
 
     push!("Loading models (5–15s on cold cache)", 30);
-    // `build_direct` is a sync call that constructs each backend.
-    // Each backend constructor loads the underlying model file —
-    // this is the slow part. We're on the engine thread so blocking
-    // here is fine.
     let mut builder = cfg
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
@@ -303,6 +307,20 @@ async fn build_and_install<R: tauri::Runtime>(
     }
     if config.filler_enabled.unwrap_or(true) {
         builder = builder.with_filler(FillerConfig::default_phrases());
+    }
+
+    // MCP registry from settings. Each enabled server entry maps
+    // to one stdio MCP client. The legacy `VOIXTIN_MCP_FILESYSTEM_ROOT`
+    // env var is honoured as a fallback if no servers are
+    // configured in settings — keeps the demo flow working out of
+    // the box on a fresh install.
+    push!("Connecting MCP servers", 75);
+    if let Some(registry) = build_mcp_registry(&settings.mcp).await {
+        log::info!(
+            "engine: MCP registry ready with {} tool(s)",
+            registry.tool_defs().len()
+        );
+        builder = builder.with_mcp_registry(registry);
     }
 
     push!("Starting engine", 90);
@@ -352,7 +370,14 @@ struct ResolvedPaths {
     kokoro_model: std::path::PathBuf,
 }
 
-fn resolve_default_paths() -> Result<ResolvedPaths> {
+/// Resolve per-backend paths. Precedence (high → low):
+///   1. Settings.toml `[models]` section (UI-set value)
+///   2. `VOIXTIN_*` env var
+///   3. Platform cache dir + built-in default filename
+///
+/// Empty strings in settings are treated as "unset" so the user can
+/// clear a value to fall back without deleting the line.
+fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPaths> {
     use std::env;
     use std::path::PathBuf;
     use voixtin_core::config::platform_cache_dir;
@@ -366,7 +391,16 @@ fn resolve_default_paths() -> Result<ResolvedPaths> {
             .with_context(|| format!("creating model dir {models_root:?}"))?;
     }
 
-    let pick = |env_var: &str, default: &str| -> PathBuf {
+    let pick = |setting: &str, env_var: &str, default: &str| -> PathBuf {
+        // Settings value: empty = unset.
+        if !setting.trim().is_empty() {
+            let pb = PathBuf::from(setting);
+            return if pb.is_absolute() {
+                pb
+            } else {
+                models_root.join(pb)
+            };
+        }
         match env::var_os(env_var) {
             Some(p) => {
                 let pb = PathBuf::from(p);
@@ -381,13 +415,86 @@ fn resolve_default_paths() -> Result<ResolvedPaths> {
     };
 
     Ok(ResolvedPaths {
-        whisper_dir: pick("VOIXTIN_WHISPER_DIR", "whisper-base.en"),
-        vad_file: pick("VOIXTIN_VAD_FILE", "silero-vad/silero_vad.onnx"),
-        llm_file: pick("VOIXTIN_LLM_MODEL", "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
-        piper_voice: pick("VOIXTIN_PIPER_VOICE", "piper/uk_UA-ukrainian_tts-medium/voice.onnx"),
-        kokoro_model: pick("VOIXTIN_KOKORO_MODEL", "kokoro/model_quantized.onnx"),
+        whisper_dir: pick(&models.stt, "VOIXTIN_WHISPER_DIR", "whisper-base.en"),
+        vad_file: pick(&models.vad, "VOIXTIN_VAD_FILE", "silero-vad/silero_vad.onnx"),
+        llm_file: pick(
+            &models.llm,
+            "VOIXTIN_LLM_MODEL",
+            "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        ),
+        piper_voice: pick(
+            &models.tts_piper,
+            "VOIXTIN_PIPER_VOICE",
+            "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
+        ),
+        kokoro_model: pick(
+            &models.tts_kokoro,
+            "VOIXTIN_KOKORO_MODEL",
+            "kokoro/model_quantized.onnx",
+        ),
         models_root,
     })
+}
+
+/// Build an `McpServerRegistry` from settings + env-var fallback.
+/// Returns `None` if there's nothing configured (no enabled
+/// servers, no env-var server) — engine boots without MCP.
+async fn build_mcp_registry(
+    mcp: &crate::settings::McpSettings,
+) -> Option<std::sync::Arc<voixtin_core::mcp::McpServerRegistry>> {
+    use voixtin_core::settings::{McpServerSettings, McpSettings as CoreMcpSettings};
+
+    let mut core_servers: Vec<McpServerSettings> = mcp
+        .servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            McpServerSettings::stdio(s.name.clone(), s.command.clone())
+                .with_args(s.args.clone())
+        })
+        .collect();
+
+    // Legacy env-var fallback: if no servers are configured in
+    // settings, honour `VOIXTIN_MCP_FILESYSTEM_ROOT` so the demo
+    // flow keeps working on a clean install.
+    if core_servers.is_empty() {
+        if let Ok(root) = std::env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
+            log::info!("engine: MCP from env: filesystem @ {root}");
+            core_servers.push(
+                McpServerSettings::stdio("filesystem", npx_command()).with_args([
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-filesystem".to_string(),
+                    root,
+                ]),
+            );
+        }
+    }
+
+    if core_servers.is_empty() {
+        return None;
+    }
+
+    let core_mcp = CoreMcpSettings {
+        servers: core_servers,
+    };
+    match core_mcp.build_registry().await {
+        Ok(Some(registry)) => Some(registry),
+        Ok(None) => None,
+        Err(e) => {
+            log::warn!(
+                "engine: MCP registry build failed ({e:#}); continuing without MCP"
+            );
+            None
+        }
+    }
+}
+
+fn npx_command() -> String {
+    if cfg!(target_os = "windows") {
+        "npx.cmd".into()
+    } else {
+        "npx".into()
+    }
 }
 
 fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {

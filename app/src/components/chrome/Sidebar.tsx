@@ -7,8 +7,6 @@ import type { EngineStatus } from "../../lib/tauri";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
-  ChevronUpDownIcon,
-  HistoryIcon,
   MicIcon,
   MoonIcon,
   SettingsIcon,
@@ -17,6 +15,11 @@ import {
 } from "./icons";
 import { isMac, MacTrafficLights } from "./WindowControls";
 
+// History tab is intentionally NOT in this list — the page exists
+// as a placeholder but doesn't do anything yet, so we hide the nav
+// item until `feat/tauri-history-page` ships actual transcript
+// persistence + listing. The `history` ViewKey is kept so the type
+// is forward-compatible.
 export type ViewKey = "talk" | "history" | "settings";
 
 interface Props {
@@ -30,7 +33,6 @@ interface Props {
 
 const NAV: Array<{ key: ViewKey; label: string; Icon: typeof MicIcon }> = [
   { key: "talk", label: "Talk", Icon: MicIcon },
-  { key: "history", label: "History", Icon: HistoryIcon },
   { key: "settings", label: "Settings", Icon: SettingsIcon },
 ];
 
@@ -55,7 +57,7 @@ export function Sidebar({
   // shows the brand + drag region.
   return (
     <aside
-      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[18px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
+      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[12px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
     >
       <header
         className={`flex items-center h-9 flex-shrink-0 border-b border-[var(--color-hairline)] ${
@@ -100,24 +102,26 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Footer: model picker shortcut + utils */}
+      {/* Footer: engine status pill + utils. The pill is purely
+       * informational (loading progress, ready state). The model
+       * picker proper lives in Settings; we don't surface a
+       * shortcut here because tapping it just navigated to a
+       * placeholder. */}
       <div className="border-t border-[var(--color-hairline)] p-2 flex flex-col gap-2">
         {!collapsed && (
           <div className="px-1 py-1.5">
             <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-text-tertiary)] mb-1.5 px-1">
               <WrenchIcon />
-              <span>Model</span>
+              <span>Engine</span>
             </div>
-            <button
-              onClick={() => onChangeView("settings")}
-              title="Configure models"
-              className="flex items-center justify-between w-full px-2.5 py-2 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px] transition-colors duration-150 hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)]"
+            <div
+              className="flex items-center gap-2 w-full px-2.5 py-2 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] text-[var(--color-text-primary)] text-[12px]"
             >
-              <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1 text-left">
+              <StatusDot status={conversation.status} />
+              <span className="overflow-hidden text-ellipsis whitespace-nowrap flex-1">
                 {summarizeStatus(conversation.status)}
               </span>
-              <ChevronUpDownIcon />
-            </button>
+            </div>
           </div>
         )}
 
@@ -176,10 +180,33 @@ function summarizeStatus(status: EngineStatus) {
     case "loading":
       return `Loading… ${status.pct}%`;
     case "ready":
-      return "Ready (default)";
+      return "Ready";
     case "active":
       return "In conversation";
     case "error":
       return "Error";
   }
+}
+
+function StatusDot({ status }: { status: EngineStatus }) {
+  const color = (() => {
+    switch (status.kind) {
+      case "ready":
+        return "var(--color-ok)";
+      case "active":
+        return "var(--color-accent)";
+      case "loading":
+        return "var(--color-warn)";
+      case "error":
+        return "var(--color-danger)";
+      default:
+        return "var(--color-text-tertiary)";
+    }
+  })();
+  return (
+    <span
+      className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+      style={{ backgroundColor: color }}
+    />
+  );
 }

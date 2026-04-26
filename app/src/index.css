@@ -177,7 +177,7 @@ button:disabled {
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  border-radius: 18px;
+  border-radius: 12px;
   background:
     radial-gradient(1200px 800px at 25% 15%, #b8d4ff 0%, transparent 55%),
     radial-gradient(1100px 750px at 80% 90%, #ffc4dd 0%, transparent 50%),
@@ -197,7 +197,7 @@ button:disabled {
 html,
 body,
 #root {
-  border-radius: 18px;
+  border-radius: 12px;
 }
 
 /* ============================================================

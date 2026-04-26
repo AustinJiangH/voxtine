@@ -77,7 +77,7 @@ export function WinControls() {
         <MaximizeIcon width={12} height={12} />
       </button>
       <button
-        className={`${baseBtn} ${closeHover} rounded-tr-[18px]`}
+        className={`${baseBtn} ${closeHover} rounded-tr-[12px]`}
         onClick={() => win.close()}
         title="Close"
       >

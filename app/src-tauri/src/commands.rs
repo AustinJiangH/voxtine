@@ -1,15 +1,20 @@
 //! Tauri command handlers.
 //!
-//! All real work lives on the dedicated engine thread (see
+//! All real engine work lives on the dedicated engine thread (see
 //! [`crate::engine_driver`]); commands here just package the request
-//! into an `EngineCommand`, await the reply via `oneshot`, and return
-//! the result to the webview.
+//! into an `EngineCommand`, await the reply via `oneshot`, and
+//! return the result to the webview.
+//!
+//! Settings + model-list commands are sync — they touch disk only.
 
 use crate::engine_state::{EngineCommand, EngineStatus, SharedController};
-use crate::settings::{self, AppSettings};
+use crate::settings::{self, AppSettings, CachedModel};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
+/// Engine-shaped initialise config the JS may pass in. Optional
+/// fields override the persisted settings; anything `None` falls
+/// through to the disk values.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEngineConfig {
@@ -20,7 +25,6 @@ pub struct AppEngineConfig {
     #[serde(default)]
     pub filler_enabled: Option<bool>,
 }
-
 
 #[tauri::command]
 pub async fn engine_status(
@@ -34,19 +38,26 @@ pub async fn engine_initialize(
     controller: tauri::State<'_, SharedController>,
     config: AppEngineConfig,
 ) -> Result<(), String> {
-    // Merge with persisted settings: explicit fields in `config`
-    // win, anything unset falls back to disk values. Lets the
-    // frontend pass `{}` and have everything come from the user's
-    // saved preferences.
-    let s = settings::load();
+    // Merge with persisted settings. Explicit fields win, anything
+    // unset falls back to disk values. Lets the frontend pass `{}`
+    // and have everything come from the user's saved preferences.
+    let settings = settings::load();
     let merged = AppEngineConfig {
-        system_prompt: config.system_prompt.or(Some(s.system_prompt)),
-        greeting: config.greeting.or(Some(s.greeting)),
-        filler_enabled: config.filler_enabled.or(Some(s.filler_enabled)),
+        system_prompt: config
+            .system_prompt
+            .or(Some(settings.engine.system_prompt.clone())),
+        greeting: config.greeting.or(Some(settings.engine.greeting.clone())),
+        filler_enabled: config
+            .filler_enabled
+            .or(Some(settings.engine.filler_enabled)),
     };
     let (reply, rx) = oneshot::channel();
     controller.send(EngineCommand::Initialize {
         config: merged,
+        // Engine driver also reads the full settings (models + mcp)
+        // when constructing the engine — pass the snapshot through
+        // so it can use the same view of disk state.
+        settings,
         reply,
     })?;
     rx.await
@@ -72,12 +83,6 @@ pub async fn end_conversation(
 }
 
 // ---- Settings commands -----------------------------------------
-//
-// `get_settings` reads the persisted file. `update_settings` writes
-// to disk. The engine doesn't pick up changes until the next
-// `engine_initialize` (or app restart) — settings persistence is
-// independent of engine lifecycle on purpose, since reloading the
-// LLM mid-session would be jarring.
 
 #[tauri::command]
 pub fn get_settings() -> AppSettings {
@@ -87,4 +92,9 @@ pub fn get_settings() -> AppSettings {
 #[tauri::command]
 pub fn update_settings(settings: AppSettings) -> Result<(), String> {
     settings::save(&settings).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn list_cached_models() -> Vec<CachedModel> {
+    settings::list_cached_models()
 }

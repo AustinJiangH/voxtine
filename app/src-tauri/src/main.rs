@@ -75,6 +75,7 @@ fn main() {
             commands::end_conversation,
             commands::get_settings,
             commands::update_settings,
+            commands::list_cached_models,
         ])
         .on_window_event(|window, event| {
             use tauri::Manager;

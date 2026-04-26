@@ -76,7 +76,7 @@ function Shell() {
         {/* Main panel matches the sidebar's floating-glass treatment
          * so the two read as siblings, not as "panel + bare canvas".
          * Page components render directly inside this panel. */}
-        <main className="glass-1 flex-1 min-w-0 flex flex-col overflow-hidden rounded-[18px] relative">
+        <main className="glass-1 flex-1 min-w-0 flex flex-col overflow-hidden rounded-[12px] relative">
           {view === "talk" && <TalkPage />}
           {view === "history" && <HistoryPage />}
           {view === "settings" && <SettingsPage />}

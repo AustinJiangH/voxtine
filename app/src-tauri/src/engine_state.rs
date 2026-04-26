@@ -40,6 +40,9 @@ pub enum EngineStatus {
 pub enum EngineCommand {
     Initialize {
         config: crate::commands::AppEngineConfig,
+        /// Snapshot of persisted settings — the engine driver
+        /// reads model paths + MCP server configs from this.
+        settings: crate::settings::AppSettings,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Start {

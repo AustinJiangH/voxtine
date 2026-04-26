@@ -1,12 +1,26 @@
-// Settings page. Reads + writes the persisted settings file via the
-// Tauri commands `get_settings` / `update_settings`.
+// Settings page. Reads + writes the persisted settings file via
+// the Tauri commands `get_settings` / `update_settings`. Saved
+// values take effect on the next `engine_initialize` (i.e. app
+// restart). The header surfaces this explicitly.
 //
-// Saved values take effect on the next `engine_initialize` (i.e.
-// app restart). We surface that explicitly via a "Restart engine to
-// apply" notice once the user has unsaved changes.
+// Sections:
+//   * Engine — greeting, system prompt, filler audio
+//   * Models — per-backend model paths (LLM / STT / TTS / VAD).
+//              Picker lists files found in the platform cache dir;
+//              "Default" entry falls back to env-var / built-in.
+//   * MCP servers — list of stdio MCP server entries (add / remove
+//                   / enable / edit command + args).
 
 import { useEffect, useState } from "react";
-import { AppSettings, getSettings, updateSettings } from "../../lib/tauri";
+import {
+  AppSettings,
+  CachedModel,
+  ModelKind,
+  ModelSettings,
+  getSettings,
+  listCachedModels,
+  updateSettings,
+} from "../../lib/tauri";
 
 type LoadState =
   | { kind: "loading" }
@@ -18,8 +32,8 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [cachedModels, setCachedModels] = useState<CachedModel[]>([]);
 
-  // Initial load.
   useEffect(() => {
     let alive = true;
     getSettings()
@@ -31,6 +45,12 @@ export function SettingsPage() {
         if (!alive) return;
         setState({ kind: "error", message: String(e) });
       });
+    listCachedModels()
+      .then((ms) => alive && setCachedModels(ms))
+      .catch(() => {
+        /* missing model dir is non-fatal — picker just shows
+         * "Default" only. */
+      });
     return () => {
       alive = false;
     };
@@ -38,30 +58,27 @@ export function SettingsPage() {
 
   if (state.kind === "loading") {
     return (
-      <ScrollSheet>
+      <Sheet>
         <h2 className="m-0 mb-1 text-[22px] font-semibold">Settings</h2>
         <p className="m-0 text-[var(--color-text-secondary)] text-sm">
           Loading…
         </p>
-      </ScrollSheet>
+      </Sheet>
     );
   }
 
   if (state.kind === "error") {
     return (
-      <ScrollSheet>
+      <Sheet>
         <h2 className="m-0 mb-1 text-[22px] font-semibold">Settings</h2>
         <p className="m-0 text-[var(--color-danger)] text-sm">
           Failed to load settings: {state.message}
         </p>
-      </ScrollSheet>
+      </Sheet>
     );
   }
 
-  const dirty =
-    state.draft.greeting !== state.saved.greeting ||
-    state.draft.system_prompt !== state.saved.system_prompt ||
-    state.draft.filler_enabled !== state.saved.filler_enabled;
+  const dirty = JSON.stringify(state.draft) !== JSON.stringify(state.saved);
 
   const update = (patch: Partial<AppSettings>) => {
     setState((prev) =>
@@ -70,6 +87,12 @@ export function SettingsPage() {
         : prev,
     );
   };
+  const updateEngine = (patch: Partial<AppSettings["engine"]>) =>
+    update({ engine: { ...state.draft.engine, ...patch } });
+  const updateModels = (patch: Partial<AppSettings["models"]>) =>
+    update({ models: { ...state.draft.models, ...patch } });
+  const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
+    update({ mcp: { ...state.draft.mcp, ...patch } });
 
   const save = async () => {
     if (!dirty || saving) return;
@@ -93,7 +116,7 @@ export function SettingsPage() {
   };
 
   return (
-    <ScrollSheet>
+    <Sheet>
       <header className="flex items-baseline justify-between mb-5">
         <div>
           <h2 className="m-0 mb-0.5 text-[22px] font-semibold">Settings</h2>
@@ -101,7 +124,7 @@ export function SettingsPage() {
             Changes apply on the next app launch.
           </p>
         </div>
-        {savedAt && !dirty && (
+        {savedAt && !dirty && !saveError && (
           <span className="text-[11px] text-[var(--color-ok)] font-medium">
             Saved
           </span>
@@ -113,8 +136,8 @@ export function SettingsPage() {
         hint="Spoken when a conversation starts. Leave empty to disable."
       >
         <TextInput
-          value={state.draft.greeting}
-          onChange={(v) => update({ greeting: v })}
+          value={state.draft.engine.greeting}
+          onChange={(v) => updateEngine({ greeting: v })}
           placeholder="Hi, how can I help you today?"
         />
       </Section>
@@ -124,45 +147,44 @@ export function SettingsPage() {
         hint="Sent to the LLM at the start of every turn. Sets the persona."
       >
         <TextArea
-          value={state.draft.system_prompt}
-          onChange={(v) => update({ system_prompt: v })}
+          value={state.draft.engine.system_prompt}
+          onChange={(v) => updateEngine({ system_prompt: v })}
           rows={5}
         />
       </Section>
 
       <Section
         label="Filler audio"
-        hint="Plays a short 'thinking' sound during slow turns so the agent doesn't feel stuck."
+        hint="Plays a short 'thinking' sound during slow turns."
       >
         <Toggle
-          checked={state.draft.filler_enabled}
-          onChange={(v) => update({ filler_enabled: v })}
-          label={state.draft.filler_enabled ? "Enabled" : "Disabled"}
+          checked={state.draft.engine.filler_enabled}
+          onChange={(v) => updateEngine({ filler_enabled: v })}
+          label={state.draft.engine.filler_enabled ? "Enabled" : "Disabled"}
         />
       </Section>
 
       <Section
         label="Models"
-        hint="Model picker UI ships in a follow-up. For now, configure paths via VOIXTIN_* env vars before launching the app — see README."
+        hint="Empty = use the env var or built-in default. Picker lists files found in the platform cache dir (typically ~/.cache/voixtin/models)."
       >
-        <div className="text-[12px] text-[var(--color-text-tertiary)] font-mono">
-          coming soon
-        </div>
+        <ModelPickers
+          models={state.draft.models}
+          cached={cachedModels}
+          onChange={(patch) => updateModels(patch)}
+        />
       </Section>
 
       <Section
         label="MCP servers"
-        hint="External tool servers. Configuration UI ships in a follow-up; for now, set VOIXTIN_MCP_FILESYSTEM_ROOT to wire the filesystem server."
+        hint="External tool servers launched via stdio. Engine connects on next launch."
       >
-        <div className="text-[12px] text-[var(--color-text-tertiary)] font-mono">
-          coming soon
-        </div>
+        <McpServersEditor
+          servers={state.draft.mcp.servers}
+          onChange={(servers) => updateMcp({ servers })}
+        />
       </Section>
 
-      {/* Action bar pinned to the bottom of the sheet. Visible
-       * when there are unsaved changes OR when the most recent
-       * save failed (so the error stays on screen until next
-       * action). */}
       {(dirty || saveError) && (
         <div className="sticky bottom-[-12px] -mx-9 mt-6 px-9 py-3 flex items-center justify-end gap-2 bg-[var(--color-surface-1)] border-t border-[var(--color-hairline)] backdrop-blur-[20px]">
           {saveError && (
@@ -186,11 +208,13 @@ export function SettingsPage() {
           </button>
         </div>
       )}
-    </ScrollSheet>
+    </Sheet>
   );
 }
 
-function ScrollSheet({ children }: { children: React.ReactNode }) {
+// ---- Layout primitives -----------------------------------------
+
+function Sheet({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex-1 flex justify-center overflow-y-auto p-10">
       <div className="w-full max-w-[640px] flex flex-col gap-1 pb-10">
@@ -225,6 +249,211 @@ function Section({
     </section>
   );
 }
+
+// ---- Model pickers ---------------------------------------------
+
+function ModelPickers({
+  models,
+  cached,
+  onChange,
+}: {
+  models: ModelSettings;
+  cached: CachedModel[];
+  onChange: (patch: Partial<ModelSettings>) => void;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      <ModelPicker
+        label="LLM"
+        kind="llm"
+        value={models.llm}
+        cached={cached}
+        onChange={(v) => onChange({ llm: v })}
+      />
+      <ModelPicker
+        label="STT (Whisper)"
+        kind="stt_whisper"
+        value={models.stt}
+        cached={cached}
+        onChange={(v) => onChange({ stt: v })}
+      />
+      <ModelPicker
+        label="TTS (Kokoro)"
+        kind="tts_kokoro"
+        value={models.tts_kokoro}
+        cached={cached}
+        onChange={(v) => onChange({ tts_kokoro: v })}
+      />
+      <ModelPicker
+        label="TTS (Piper)"
+        kind="tts_piper"
+        value={models.tts_piper}
+        cached={cached}
+        onChange={(v) => onChange({ tts_piper: v })}
+      />
+      <ModelPicker
+        label="VAD (Silero)"
+        kind="vad"
+        value={models.vad}
+        cached={cached}
+        onChange={(v) => onChange({ vad: v })}
+      />
+    </div>
+  );
+}
+
+function ModelPicker({
+  label,
+  kind,
+  value,
+  cached,
+  onChange,
+}: {
+  label: string;
+  kind: ModelKind;
+  value: string;
+  cached: CachedModel[];
+  onChange: (v: string) => void;
+}) {
+  const options = cached.filter((m) => m.kind === kind);
+  return (
+    <div className="grid grid-cols-[120px_1fr] gap-3 items-center">
+      <span className="text-[12px] text-[var(--color-text-secondary)]">
+        {label}
+      </span>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] transition-[border-color,box-shadow] duration-150"
+      >
+        <option value="">Default</option>
+        {options.map((m) => (
+          <option key={m.path} value={m.path}>
+            {m.path} ({formatBytes(m.size_bytes)})
+          </option>
+        ))}
+        {/* Allow keeping a custom value that isn't in the cached
+         * list (e.g. user typed a path manually in the TOML or the
+         * model was deleted from the cache after selection). */}
+        {value &&
+          !options.some((m) => m.path === value) && (
+            <option value={value}>{value} (custom)</option>
+          )}
+      </select>
+    </div>
+  );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+// ---- MCP servers editor ----------------------------------------
+
+function McpServersEditor({
+  servers,
+  onChange,
+}: {
+  servers: AppSettings["mcp"]["servers"];
+  onChange: (servers: AppSettings["mcp"]["servers"]) => void;
+}) {
+  const addServer = () => {
+    onChange([
+      ...servers,
+      {
+        name: `server-${servers.length + 1}`,
+        command: "npx",
+        args: [],
+        enabled: true,
+      },
+    ]);
+  };
+  const updateAt = (
+    i: number,
+    patch: Partial<AppSettings["mcp"]["servers"][number]>,
+  ) => {
+    onChange(servers.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
+  };
+  const removeAt = (i: number) => {
+    onChange(servers.filter((_, idx) => idx !== i));
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      {servers.length === 0 && (
+        <div className="text-[12px] text-[var(--color-text-tertiary)] italic">
+          No MCP servers configured.
+        </div>
+      )}
+      {servers.map((s, i) => (
+        <div
+          key={i}
+          className="p-3 rounded-[10px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] flex flex-col gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={s.name}
+              onChange={(e) => updateAt(i, { name: e.target.value })}
+              placeholder="server name"
+              className="flex-1 px-2 py-1 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] font-medium"
+            />
+            <Toggle
+              checked={s.enabled}
+              onChange={(v) => updateAt(i, { enabled: v })}
+            />
+            <button
+              onClick={() => removeAt(i)}
+              title="Remove server"
+              className="px-2 py-1 rounded-[6px] text-[12px] text-[var(--color-text-tertiary)] hover:text-[var(--color-danger)] hover:bg-[rgba(255,59,48,0.1)]"
+            >
+              Remove
+            </button>
+          </div>
+          <div className="grid grid-cols-[80px_1fr] gap-2 items-center">
+            <span className="text-[11px] text-[var(--color-text-tertiary)] uppercase tracking-wide">
+              Command
+            </span>
+            <input
+              type="text"
+              value={s.command}
+              onChange={(e) => updateAt(i, { command: e.target.value })}
+              placeholder="npx"
+              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono"
+            />
+            <span className="text-[11px] text-[var(--color-text-tertiary)] uppercase tracking-wide">
+              Args
+            </span>
+            <input
+              type="text"
+              value={s.args.join(" ")}
+              onChange={(e) =>
+                updateAt(i, {
+                  args: e.target.value
+                    .split(/\s+/)
+                    .filter((a) => a.length > 0),
+                })
+              }
+              placeholder="-y @modelcontextprotocol/server-filesystem /some/path"
+              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono"
+            />
+          </div>
+        </div>
+      ))}
+      <button
+        onClick={addServer}
+        className="self-start px-3 py-1.5 rounded-[8px] text-[12px] font-medium border border-[var(--color-hairline)] hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)]"
+      >
+        + Add server
+      </button>
+    </div>
+  );
+}
+
+// ---- Form primitives -------------------------------------------
 
 function TextInput({
   value,
@@ -277,6 +506,7 @@ function Toggle({
   return (
     <button
       onClick={() => onChange(!checked)}
+      type="button"
       className="flex items-center gap-3"
     >
       <span

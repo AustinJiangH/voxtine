@@ -65,10 +65,49 @@ export async function listenEngineEvents(
 // engine reads these on each `initialize` call (so changes take
 // effect on next initialize / app restart, not mid-session).
 
-export type AppSettings = {
+export type EngineSettings = {
   greeting: string;
   system_prompt: string;
   filler_enabled: boolean;
+};
+
+export type ModelSettings = {
+  llm: string;
+  stt: string;
+  tts_kokoro: string;
+  tts_piper: string;
+  vad: string;
+};
+
+export type McpServer = {
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+};
+
+export type McpSettings = {
+  servers: McpServer[];
+};
+
+export type AppSettings = {
+  engine: EngineSettings;
+  models: ModelSettings;
+  mcp: McpSettings;
+};
+
+export type ModelKind =
+  | "llm"
+  | "stt_whisper"
+  | "tts_kokoro"
+  | "tts_piper"
+  | "vad"
+  | "other";
+
+export type CachedModel = {
+  path: string;
+  kind: ModelKind;
+  size_bytes: number;
 };
 
 export async function getSettings(): Promise<AppSettings> {
@@ -77,4 +116,8 @@ export async function getSettings(): Promise<AppSettings> {
 
 export async function updateSettings(settings: AppSettings): Promise<void> {
   return invoke("update_settings", { settings });
+}
+
+export async function listCachedModels(): Promise<CachedModel[]> {
+  return invoke("list_cached_models");
 }

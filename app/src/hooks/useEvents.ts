@@ -96,6 +96,45 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
       // comes through the orb state, not a log entry. No-op.
       return state;
 
+    case "tts_synthesis_started": {
+      // Greeting (or any other engine-spoken audio that bypasses
+      // the LLM) is sent through the TTS worker without an
+      // `LlmSentence` event preceding it. The bot bubble would
+      // otherwise never appear in the log even though the user
+      // hears the audio.
+      //
+      // Detection: if no recent assistant entry exists for this
+      // turn_id, this audio came from the engine itself (greeting
+      // today; could be other paths later). Add a synthetic
+      // assistant entry so the log reflects what the user heard.
+      //
+      // Normal LLM turns: the `llm_sentence` reducer above already
+      // created the entry, so we'd find a match and skip.
+      const text = stringOr(ev.sentence);
+      if (!text || !text.trim()) return state;
+      const turnId = numberOr(ev.turn_id, 0);
+      const hasMatch = state.entries.some(
+        (e) =>
+          (e.role === "assistant_streaming" ||
+            e.role === "assistant_sentence") &&
+          sameTurn(e.meta, turnId),
+      );
+      if (hasMatch) return state;
+      return {
+        ...state,
+        entries: [
+          ...state.entries,
+          {
+            id: id(),
+            role: "assistant_sentence",
+            text,
+            at: numberOr(ev.at),
+            meta: { turn_id: turnId, source: "engine" },
+          },
+        ],
+      };
+    }
+
     case "llm_token": {
       // Streaming text grows the latest assistant_streaming entry.
       // Only when the entry's turn_id matches — otherwise this token
