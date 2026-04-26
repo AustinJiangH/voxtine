@@ -100,6 +100,27 @@ impl RmcpClient {
                 cmd.stderr(std::process::Stdio::null());
             }
 
+            // Kill the spawned process when the `Child` handle is
+            // dropped. Important for the connect-timeout path:
+            // when our caller drops the connect future after, say,
+            // 30 s of no-response, this ensures the immediate
+            // subprocess (e.g. `npx.cmd`) is terminated rather
+            // than leaking forever.
+            //
+            // **Known limitation on Windows**: descendants of the
+            // killed process are NOT killed automatically. If
+            // `npx.cmd` has already spawned `node.exe`, the latter
+            // becomes an orphan. A proper fix wraps the spawn in a
+            // `JobObject` (via `process_wrap`) so the whole tree
+            // dies as a unit; rmcp 1.5's `TokioChildProcess::new`
+            // doesn't expose that hook today. Tracked in the
+            // roadmap as `feat/mcp-job-object` — for the dev
+            // preview, the partial mitigation is acceptable
+            // because the only orphan path is "MCP server hangs
+            // during handshake" (rare) and orphans clear on
+            // logout.
+            cmd.kill_on_drop(true);
+
             // On Windows, suppress the flash of a console window
             // when the spawned subprocess is a CLI tool (npx.cmd,
             // python.exe, etc.). Without this flag every MCP

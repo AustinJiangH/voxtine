@@ -527,11 +527,23 @@ async fn build_mcp_registry(
     }
 
     let mut builder = McpServerRegistry::builder();
-    let timeout = Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS);
+    let per_server = Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS);
+    // Global cap so N hung servers can't multiply the worst-case
+    // boot time. With 5 hung servers at 30s each we'd otherwise
+    // wait 150s; cap the whole loop at 60s.
+    let global_budget = Duration::from_secs(60);
+    let started = std::time::Instant::now();
     for cfg in &configs {
+        if started.elapsed() >= global_budget {
+            log::warn!(
+                "engine: MCP global connect budget exceeded; skipping \
+                 remaining server(s)"
+            );
+            break;
+        }
         log::info!("engine: connecting MCP server '{}'…", cfg.label);
         let connect = voixtin_core::mcp::rmcp_client::RmcpClient::connect(cfg);
-        match tokio::time::timeout(timeout, connect).await {
+        match tokio::time::timeout(per_server, connect).await {
             Ok(Ok(client)) => {
                 log::info!(
                     "engine: MCP server '{}' connected ({} tool(s))",
@@ -549,7 +561,7 @@ async fn build_mcp_registry(
             Err(_) => {
                 log::warn!(
                     "engine: MCP server '{}' connect timed out after {}s; \
-                     skipping (the engine will boot without it)",
+                     skipping (engine will boot without it)",
                     cfg.label,
                     MCP_CONNECT_TIMEOUT_SECS
                 );
