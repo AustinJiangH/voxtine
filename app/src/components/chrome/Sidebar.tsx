@@ -103,10 +103,18 @@ export function Sidebar({
 
       {/* Footer: engine status indicator + utils. Passive label —
        * no border / fill / pointer affordance, since it's not
-       * interactive. */}
+       * interactive. ARIA: dot encodes critical state (red =
+       * error) by colour, but we also surface the textual status
+       * inline so screen readers + colour-blind users get the
+       * same signal. `role="status"` = polite live region. */}
       <div className="border-t border-[var(--color-hairline)] p-2 flex flex-col gap-2">
         {!collapsed && (
-          <div className="px-3 py-2 flex items-center gap-2 text-[11px] text-[var(--color-text-secondary)]">
+          <div
+            className="px-3 py-2 flex items-center gap-2 text-[11px] text-[var(--color-text-secondary)]"
+            role="status"
+            aria-label={`Engine status: ${summarizeStatus(conversation.status)}`}
+            title={`Engine status: ${summarizeStatus(conversation.status)}`}
+          >
             <StatusDot status={conversation.status} />
             <span className="overflow-hidden text-ellipsis whitespace-nowrap">
               {summarizeStatus(conversation.status)}

@@ -330,7 +330,7 @@ async fn build_and_install<R: tauri::Runtime>(
     // as "stuck at 90%". We split the message so the wait is
     // attributable; the rust-side log line below corroborates
     // progress in the terminal.
-    push!("Warming up engine (LLM prime + filler audio, 10-30s)", 90);
+    push!("Warming up engine (LLM prime + filler audio, 10–45s)", 90);
     log::info!("engine: builder.run() — priming LLM + pre-rendering filler");
     let engine = builder
         .run(NoOpHandler)

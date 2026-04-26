@@ -86,8 +86,19 @@ impl RmcpClient {
             if let Some(dir) = &stdio.working_dir {
                 cmd.current_dir(dir);
             }
-            // Inherit stderr so server diagnostics land in the user's
-            // terminal for debugging. Pipe it if that becomes noisy.
+            // Stderr handling — the rmcp default is `Stdio::inherit()`
+            // which works for CLI / debug runs (terminal present)
+            // but is broken on a Windows release GUI build because
+            // the host process has no console attached. Inherited
+            // writes to fd 2 fail silently; some servers crash on
+            // such errors. Send to /dev/null on the broken
+            // configuration to avoid the issue. Other targets keep
+            // inherit so devs see server diagnostics in their
+            // terminal.
+            #[cfg(all(target_os = "windows", not(debug_assertions)))]
+            {
+                cmd.stderr(std::process::Stdio::null());
+            }
 
             // On Windows, suppress the flash of a console window
             // when the spawned subprocess is a CLI tool (npx.cmd,
