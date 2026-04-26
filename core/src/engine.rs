@@ -521,48 +521,58 @@ where
 
         // --- TTS pipeline (synth + playback) -------------------------
         //
-        // Two cooperating tasks instead of one. The split lets the
-        // synth task race ahead of the playback task — sentence N+1's
-        // audio is being prepared while sentence N is still playing
-        // through the sink. Net effect: the perceptible gap between
-        // sentences ("TTS feels slow") collapses to ~0 when synthesis
-        // is faster than playback, which is the common case (Kokoro
-        // int8 synthesises ~1.5–3s of audio per second of CPU, so a
-        // 5s sentence takes ~2s to synthesize while it plays for 5s).
+        // Two cooperating tasks. Synth produces frames; playback
+        // drains them to the sink.
         //
-        // Why two tasks, not one with a bigger queue:
-        //   * Synth is CPU-bound (`spawn_blocking`); playback is
-        //     real-time (sink + barge checks every frame). Different
-        //     scheduling profiles want different homes.
-        //   * Bounded handoff channel (capacity 2: one ready, one
-        //     in-flight) gives natural back-pressure so synth doesn't
-        //     run away into RAM on long monologues.
-        //   * Barge cancellation stays simple: both tasks check
-        //     `barge.generation()` against the request's turn_id at
-        //     the same boundaries they did before.
+        // **Frames stream end-to-end**, not batched. Backends like
+        // Kokoro and Piper emit multiple frames per LLM sentence
+        // (Kokoro splits the input on sentence terminators, Piper
+        // chunks within phoneme batches) — buffering them into a
+        // `Vec<AudioFrame>` and waiting for synthesis to FINISH
+        // before pushing any to the sink delays first-audio by the
+        // entire synthesis time of the first sentence. With Kokoro
+        // taking ~3-4s for a multi-clause greeting, the user sees
+        // multi-second silence after clicking start.
         //
-        // Why frames are buffered into a Vec rather than streamed via
-        // a per-sentence sub-channel: backends differ. Kokoro emits
-        // one big frame per sentence (no in-sentence streaming);
-        // Piper emits multiple. Buffering a Vec is uniform across
-        // both and the memory cost is tiny (~5s of 24kHz mono audio
-        // = ~480KB). If we ever ship a streaming backend with much
-        // larger sentences, revisit.
+        // The fix: a per-sentence frame channel. Synth's callback
+        // pushes each resampled frame to `frame_tx` immediately;
+        // playback's `frame_rx.recv()` returns each frame as it
+        // arrives. First audio reaches the sink as soon as the
+        // first chunk is produced — typically <1s after synth
+        // begins.
+        //
+        // Inter-sentence pipelining still works: synth task awaits
+        // spawn_blocking which only completes when the synth
+        // callback returns, but playback runs concurrently
+        // draining frames. Synth can hand off the frame_rx for
+        // sentence N+1 (capacity 2) before playback has finished
+        // sentence N.
+        //
+        // Cancellation:
+        //   * synth callback checks `barge.generation()` per frame;
+        //     returns false to stop synthesis cleanly.
+        //   * blocking_send returns Err when the playback task
+        //     drops its receiver (also a stop signal).
+        //   * playback's frame loop checks generation per frame
+        //     and exits early if the sentence's turn is stale.
         let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
         let synth_tx_for_core = synth_tx.clone();
 
-        // Hand-off channel from synth → playback. Capacity 2 = the
-        // currently-playing sentence plus one lookahead.
+        // Hand-off channel from synth → playback. Each request
+        // carries the receiver end of the per-sentence frame
+        // stream. Capacity 2 = currently-playing + one queued.
         let (playback_tx, mut playback_rx) =
             mpsc::channel::<PlaybackRequest>(2);
 
-        // ---- Synth task: produces audio Vecs ----------------------
+        // ---- Synth task: produces frames per sentence ------------
         let synth_barge = barge.clone();
         let synth_broadcast = broadcast_tx.clone();
         let synth_sink_rate = sink.sample_rate();
         let mut tts = self.tts;
         let synth_task = tokio::spawn(async move {
-            log::info!("tts: synth task online (sink rate {synth_sink_rate} Hz)");
+            log::info!(
+                "tts: synth task online (sink rate {synth_sink_rate} Hz)"
+            );
             while let Some(req) = synth_rx.recv().await {
                 log::debug!(
                     "tts/synth: received request turn_id={} text={:?}",
@@ -585,17 +595,39 @@ where
                     at: Instant::now().into(),
                 });
 
+                // Per-sentence frame channel. Capacity sized to
+                // hold a typical sentence's worth of chunks
+                // without back-pressuring synth (Kokoro: ~3
+                // chunks/sentence; Piper: ~10). 64 covers both
+                // without runaway memory.
+                let (frame_tx, frame_rx) =
+                    mpsc::channel::<AudioFrame>(64);
+
+                // Hand the receiver to playback BEFORE starting
+                // synthesis so playback is already awaiting frames
+                // by the time the first chunk arrives.
+                log::info!(
+                    "tts/synth: starting turn_id={} (streaming)",
+                    req.turn_id
+                );
+                if let Err(e) = playback_tx
+                    .send(PlaybackRequest {
+                        turn_id: req.turn_id,
+                        frame_rx,
+                    })
+                    .await
+                {
+                    log::info!(
+                        "playback channel closed; synth task exiting: {e}"
+                    );
+                    break;
+                }
+
                 let barge_for_synth = synth_barge.clone();
                 let turn_id = req.turn_id;
                 let req_text = req.text.clone();
 
-                // CPU-bound synthesis on the blocking pool. We
-                // accumulate frames into a Vec so the playback task
-                // can drain at real-time independent of synth speed.
-                // Resampling happens here too — sink-rate Vec is what
-                // the playback task expects.
                 let join = tokio::task::spawn_blocking(move || {
-                    let mut frames: Vec<AudioFrame> = Vec::new();
                     let mut resampler: Option<(u32, Resampler)> = None;
                     let synth_result = tts.synthesize_stream(&req_text, &mut |frame| {
                         if barge_for_synth.generation() != turn_id {
@@ -626,75 +658,50 @@ where
                             }
                             AudioFrame::new_mono(samples, synth_sink_rate)
                         };
-                        if !out_frame.samples.is_empty() {
-                            frames.push(out_frame);
+                        if out_frame.samples.is_empty() {
+                            return true;
+                        }
+                        // Stream the frame to playback. blocking_send
+                        // back-pressures if the channel is full
+                        // (rare with 64-capacity), and returns Err
+                        // if playback dropped its receiver — that's
+                        // a stop signal (engine shutdown / barge
+                        // flushing).
+                        if frame_tx.blocking_send(out_frame).is_err() {
+                            return false;
                         }
                         true
                     });
 
-                    // Flush any remaining samples stuck in the
-                    // resampler's filter delay (typically ~33 samples
-                    // at the tail — otherwise they're lost at EOS).
+                    // Flush any remaining samples in the resampler's
+                    // filter-delay tail (typically ~33 samples).
                     if let Some((_, mut rs)) = resampler {
                         let tail = rs.flush();
                         if !tail.is_empty() {
-                            frames.push(AudioFrame::new_mono(tail, synth_sink_rate));
+                            let _ = frame_tx.blocking_send(
+                                AudioFrame::new_mono(tail, synth_sink_rate),
+                            );
                         }
                     }
 
-                    (tts, synth_result, frames)
+                    // Drop frame_tx → playback's frame_rx.recv()
+                    // returns None → playback loops to next request.
+                    drop(frame_tx);
+
+                    (tts, synth_result)
                 })
                 .await;
 
                 match join {
-                    Ok((returned_tts, synth_result, frames)) => {
+                    Ok((returned_tts, synth_result)) => {
                         tts = returned_tts;
                         if let Err(e) = synth_result {
                             log::warn!("tts synth failed: {e}");
-                            continue;
-                        }
-                        if frames.is_empty() {
-                            // Either zero-output backend or a barge
-                            // landed mid-synth. Nothing to play.
-                            continue;
-                        }
-                        // Re-check barge — synth could have completed
-                        // a turn after a barge bumped the generation.
-                        // Don't enqueue stale audio.
-                        if synth_barge.generation() != req.turn_id {
-                            continue;
-                        }
-                        // playback_tx.send may block if the channel
-                        // is full (one sentence is currently playing,
-                        // another is queued). That's the back-pressure
-                        // we want — synth keeps one ahead, no further.
-                        let frame_count = frames.len();
-                        let total_samples: usize =
-                            frames.iter().map(|f| f.samples.len()).sum();
-                        log::info!(
-                            "tts/synth: handing off turn_id={} ({} frame(s), \
-                             {} samples)",
-                            req.turn_id,
-                            frame_count,
-                            total_samples
-                        );
-                        if let Err(e) = playback_tx
-                            .send(PlaybackRequest {
-                                turn_id: req.turn_id,
-                                frames,
-                            })
-                            .await
-                        {
-                            log::info!(
-                                "playback channel closed; synth task exiting: {e}"
-                            );
-                            break;
                         }
                     }
                     Err(join_err) => {
-                        // spawn_blocking panicked or was cancelled.
-                        // The moved `tts` is gone — synth task can't
-                        // recover, exit the loop.
+                        // spawn_blocking panicked. tts is gone —
+                        // synth task can't recover.
                         log::error!("tts spawn_blocking failed: {join_err}");
                         break;
                     }
@@ -702,7 +709,7 @@ where
             }
         });
 
-        // ---- Playback task: drains audio Vecs to the sink ---------
+        // ---- Playback task: drains streamed frames to the sink ----
         let playback_sink = Arc::clone(&sink);
         let playback_barge = barge.clone();
         let playback_broadcast = broadcast_tx.clone();
@@ -712,9 +719,10 @@ where
                 playback_sink.sample_rate(),
                 playback_sink.channels()
             );
-            while let Some(req) = playback_rx.recv().await {
+            while let Some(mut req) = playback_rx.recv().await {
                 // Barge could have landed while this request was
-                // queued. Drop in that case.
+                // queued. Drop in that case — frame_rx drops too,
+                // signalling synth to stop producing.
                 if playback_barge.generation() != req.turn_id {
                     log::debug!(
                         "tts/playback: dropping stale request turn_id={} \
@@ -724,19 +732,15 @@ where
                     );
                     continue;
                 }
-                log::info!(
-                    "tts/playback: pushing turn_id={} ({} frame(s))",
-                    req.turn_id,
-                    req.frames.len()
-                );
+                log::info!("tts/playback: starting turn_id={}", req.turn_id);
                 let mut chunks_emitted = 0usize;
-                for frame in &req.frames {
+                while let Some(frame) = req.frame_rx.recv().await {
                     if playback_barge.generation() != req.turn_id {
                         break;
                     }
                     let pushed_samples = frame.samples.len();
                     let pushed_duration_ms = frame.duration().as_millis() as u32;
-                    if let Err(e) = playback_sink.push_frame(frame) {
+                    if let Err(e) = playback_sink.push_frame(&frame) {
                         log::warn!("tts frame rejected by sink: {e}");
                         break;
                     }
@@ -925,13 +929,15 @@ pub(crate) struct SynthRequest {
     pub(crate) turn_id: u64,
 }
 
-/// Synth → playback handoff. Frames are already at sink rate
-/// (resampled inside the synth task) so the playback task just
-/// pushes them. Owned by value so the playback task can drain
-/// without aliasing.
+/// Synth → playback handoff. Carries the receiver end of a
+/// per-sentence frame stream — the synth task pushes each
+/// resampled (sink-rate) frame to its companion `frame_tx` as
+/// it's produced, and playback drains via `frame_rx.recv()`.
+/// When synth completes (or aborts), it drops `frame_tx` and
+/// playback's recv returns None, signalling end-of-sentence.
 pub(crate) struct PlaybackRequest {
     pub(crate) turn_id: u64,
-    pub(crate) frames: Vec<AudioFrame>,
+    pub(crate) frame_rx: mpsc::Receiver<AudioFrame>,
 }
 
 /// Adapter: make `Box<dyn AudioSource>` itself satisfy `AudioSource` so
