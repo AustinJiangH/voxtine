@@ -445,27 +445,38 @@ fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPath
     })
 }
 
+/// Per-server timeout for the rmcp handshake. `npx` cold-installs
+/// a missing package on first run which can take >10s on a slow
+/// network; 30s is a safe upper bound for "the server isn't
+/// actually going to come up." A bad server that exceeds this
+/// gets logged + skipped rather than blocking the whole engine
+/// startup.
+const MCP_CONNECT_TIMEOUT_SECS: u64 = 30;
+
 /// Build an `McpServerRegistry` from settings + env-var fallback.
-/// Returns `None` if there's nothing configured (no enabled
-/// servers, no env-var server) — engine boots without MCP.
+/// Returns `None` if there's nothing configured OR if every
+/// configured server failed to connect within the timeout.
 ///
-/// Constructs `McpTransportKind::Stdio` directly so we can pass
-/// through `env` + `working_dir` (the core builder methods only
-/// cover `args` today). If the core API ever grows
-/// `with_env(...)` / `with_working_dir(...)` builders, switch to
-/// those.
+/// We connect each server INDIVIDUALLY (not via core's
+/// `McpSettings::build_registry` which is sequential + has no
+/// per-server timeout) so a single hung server can't block the
+/// rest. Failed servers are logged and skipped; the engine boots
+/// with whatever connected.
 async fn build_mcp_registry(
     mcp: &crate::settings::McpSettings,
 ) -> Option<std::sync::Arc<voixtin_core::mcp::McpServerRegistry>> {
     use std::path::PathBuf;
-    use voixtin_core::settings::{
-        McpServerSettings, McpSettings as CoreMcpSettings, McpTransportKind,
+    use std::sync::Arc;
+    use std::time::Duration;
+    use voixtin_core::mcp::{
+        McpClient, McpServerConfig, McpServerRegistry, McpStdioTransport,
+        McpTransportConfig,
     };
 
-    fn to_core(s: &crate::settings::McpServer) -> McpServerSettings {
-        McpServerSettings {
+    fn to_core_config(s: &crate::settings::McpServer) -> McpServerConfig {
+        McpServerConfig {
             label: s.name.clone(),
-            transport: McpTransportKind::Stdio {
+            transport: McpTransportConfig::Stdio(McpStdioTransport {
                 command: s.command.clone(),
                 args: s.args.clone(),
                 env: s.env.clone(),
@@ -474,28 +485,28 @@ async fn build_mcp_registry(
                     .as_ref()
                     .filter(|p| !p.trim().is_empty())
                     .map(PathBuf::from),
-            },
+            }),
             enabled_tools: Vec::new(),
-            timeout_secs: 30,
+            default_tool_timeout: std::time::Duration::from_secs(30),
         }
     }
 
-    let mut core_servers: Vec<McpServerSettings> = mcp
+    let mut configs: Vec<McpServerConfig> = mcp
         .servers
         .iter()
         .filter(|s| s.enabled)
-        .map(to_core)
+        .map(to_core_config)
         .collect();
 
     // Legacy env-var fallback: if no servers are configured in
     // settings, honour `VOIXTIN_MCP_FILESYSTEM_ROOT` so the demo
     // flow keeps working on a clean install.
-    if core_servers.is_empty() {
+    if configs.is_empty() {
         if let Ok(root) = std::env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
             log::info!("engine: MCP from env: filesystem @ {root}");
-            core_servers.push(McpServerSettings {
+            configs.push(McpServerConfig {
                 label: "filesystem".into(),
-                transport: McpTransportKind::Stdio {
+                transport: McpTransportConfig::Stdio(McpStdioTransport {
                     command: npx_command(),
                     args: vec![
                         "-y".to_string(),
@@ -504,30 +515,56 @@ async fn build_mcp_registry(
                     ],
                     env: std::collections::HashMap::new(),
                     working_dir: None,
-                },
+                }),
                 enabled_tools: Vec::new(),
-                timeout_secs: 30,
+                default_tool_timeout: std::time::Duration::from_secs(30),
             });
         }
     }
 
-    if core_servers.is_empty() {
+    if configs.is_empty() {
         return None;
     }
 
-    let core_mcp = CoreMcpSettings {
-        servers: core_servers,
-    };
-    match core_mcp.build_registry().await {
-        Ok(Some(registry)) => Some(registry),
-        Ok(None) => None,
-        Err(e) => {
-            log::warn!(
-                "engine: MCP registry build failed ({e:#}); continuing without MCP"
-            );
-            None
+    let mut builder = McpServerRegistry::builder();
+    let timeout = Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS);
+    for cfg in &configs {
+        log::info!("engine: connecting MCP server '{}'…", cfg.label);
+        let connect = voixtin_core::mcp::rmcp_client::RmcpClient::connect(cfg);
+        match tokio::time::timeout(timeout, connect).await {
+            Ok(Ok(client)) => {
+                log::info!(
+                    "engine: MCP server '{}' connected ({} tool(s))",
+                    cfg.label,
+                    client.tools().len()
+                );
+                builder = builder.add_client(client as Arc<dyn McpClient>);
+            }
+            Ok(Err(e)) => {
+                log::warn!(
+                    "engine: MCP server '{}' failed to connect: {e:#}; skipping",
+                    cfg.label
+                );
+            }
+            Err(_) => {
+                log::warn!(
+                    "engine: MCP server '{}' connect timed out after {}s; \
+                     skipping (the engine will boot without it)",
+                    cfg.label,
+                    MCP_CONNECT_TIMEOUT_SECS
+                );
+            }
         }
     }
+
+    let registry = builder.build();
+    if registry.tool_defs().is_empty() {
+        log::warn!(
+            "engine: no MCP servers connected — booting without MCP"
+        );
+        return None;
+    }
+    Some(Arc::new(registry))
 }
 
 fn npx_command() -> String {
