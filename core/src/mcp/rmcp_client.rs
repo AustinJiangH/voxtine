@@ -106,10 +106,12 @@ impl RmcpClient {
             // server pops a black cmd.exe window on top of the app
             // — disruptive on a desktop GUI install. The flag is
             // CREATE_NO_WINDOW = 0x08000000 (winapi
-            // PROCESS_CREATION_FLAGS).
+            // PROCESS_CREATION_FLAGS). `creation_flags` is an
+            // inherent method on `tokio::process::Command` on
+            // Windows targets — no `CommandExt` trait import
+            // required.
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
