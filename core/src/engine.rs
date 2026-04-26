@@ -562,9 +562,20 @@ where
         let synth_sink_rate = sink.sample_rate();
         let mut tts = self.tts;
         let synth_task = tokio::spawn(async move {
+            log::info!("tts: synth task online (sink rate {synth_sink_rate} Hz)");
             while let Some(req) = synth_rx.recv().await {
+                log::debug!(
+                    "tts/synth: received request turn_id={} text={:?}",
+                    req.turn_id,
+                    req.text.chars().take(40).collect::<String>()
+                );
                 // Drop work queued before a barge-in.
                 if synth_barge.generation() != req.turn_id {
+                    log::debug!(
+                        "tts/synth: dropping stale request turn_id={} (current gen={})",
+                        req.turn_id,
+                        synth_barge.generation()
+                    );
                     continue;
                 }
 
@@ -657,6 +668,16 @@ where
                         // is full (one sentence is currently playing,
                         // another is queued). That's the back-pressure
                         // we want — synth keeps one ahead, no further.
+                        let frame_count = frames.len();
+                        let total_samples: usize =
+                            frames.iter().map(|f| f.samples.len()).sum();
+                        log::info!(
+                            "tts/synth: handing off turn_id={} ({} frame(s), \
+                             {} samples)",
+                            req.turn_id,
+                            frame_count,
+                            total_samples
+                        );
                         if let Err(e) = playback_tx
                             .send(PlaybackRequest {
                                 turn_id: req.turn_id,
@@ -686,12 +707,28 @@ where
         let playback_barge = barge.clone();
         let playback_broadcast = broadcast_tx.clone();
         let tts_task = tokio::spawn(async move {
+            log::info!(
+                "tts: playback task online (sink {} Hz, {} ch)",
+                playback_sink.sample_rate(),
+                playback_sink.channels()
+            );
             while let Some(req) = playback_rx.recv().await {
                 // Barge could have landed while this request was
                 // queued. Drop in that case.
                 if playback_barge.generation() != req.turn_id {
+                    log::debug!(
+                        "tts/playback: dropping stale request turn_id={} \
+                         (current gen={})",
+                        req.turn_id,
+                        playback_barge.generation()
+                    );
                     continue;
                 }
+                log::info!(
+                    "tts/playback: pushing turn_id={} ({} frame(s))",
+                    req.turn_id,
+                    req.frames.len()
+                );
                 let mut chunks_emitted = 0usize;
                 for frame in &req.frames {
                     if playback_barge.generation() != req.turn_id {
