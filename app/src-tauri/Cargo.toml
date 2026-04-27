@@ -52,3 +52,22 @@ dirs = "5"
 # (or what's beneath the window) shows through, matching the macOS
 # 26 Liquid Glass feel.
 window-vibrancy = "0.6"
+
+[features]
+# Default off. Building with `--features gpu` flips voixtin-core's
+# `gpu-directml` (Windows) and `gpu-coreml` (macOS) features so the
+# ORT-backed Whisper / Kokoro / Piper sessions register the matching
+# GPU execution provider. CoreML works out of the box on macOS;
+# DirectML on Windows additionally requires:
+#
+#   1. A DirectML-capable ORT runtime, e.g. Microsoft's
+#      `Microsoft.ML.OnnxRuntime.DirectML` NuGet, with
+#      `ORT_STRATEGY=system` + `ORT_LIB_LOCATION=…` pointing at the
+#      extracted `runtimes/win-x64/native/` subtree at build time.
+#   2. Shipping `DirectML.dll` + `onnxruntime.dll` next to the final
+#      binary at deploy time.
+#
+# See `core/src/inference/ort_ep.rs` for the rationale and fallback
+# behaviour. Without this feature the engine still runs — just on CPU.
+default = []
+gpu = ["voixtin-core/gpu-directml", "voixtin-core/gpu-coreml"]

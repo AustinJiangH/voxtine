@@ -619,6 +619,7 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
             voice: None,
             speed: 1.0,
             british_english: false,
+            max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
         }
     } else {
         TtsChoice::Piper {

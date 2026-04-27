@@ -55,6 +55,15 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 #   f32, not pickles, despite the repo's metadata suggesting otherwise).
 tts-piper = ["dep:serde_json"]
 tts-kokoro = ["dep:misaki-rs"]
+# Apple-MLX-backed Kokoro for the macOS native path. Stub today —
+# the variant exists in `TtsBackend` / `TtsChoice` so consumers can
+# reference it from configuration ahead of the real implementation
+# landing, but `KokoroMlxTts::new` returns a "not implemented"
+# error. See `core/src/inference/tts/kokoro_mlx.rs` for the
+# contributor entry-point (mlx-rs port vs Swift bridge tradeoff).
+# Gated additionally on `target_os = "macos"` at the use site so a
+# Windows / Linux build that flips the flag still compiles.
+tts-kokoro-mlx = []
 
 # GPU execution providers for the ORT-backed models (Whisper STT,
 # Kokoro/Piper TTS). Default off — the build stays self-contained and

@@ -38,12 +38,20 @@ impl Default for TtsSettings {
         Self {
             backend: TtsBackendKind::default(),
             voice: "af_heart".to_string(),
-            max_phrase_chars: 120,
+            // Mirror the Kokoro backend's own default so settings-
+            // driven configs land where the direct API does. See
+            // [`crate::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS`].
+            max_phrase_chars: 80,
         }
     }
 }
 
 pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<TtsChoice> {
+    // No `KokoroMlx` arm in `TtsBackendKind` today: the MLX backend
+    // is a stub (`KokoroMlxTts::new` always errors), so wiring it
+    // through settings would let users save a config that breaks
+    // engine startup. Wire the variant when the real implementation
+    // lands. See `core/src/inference/tts/kokoro_mlx.rs`.
     match s.backend {
         TtsBackendKind::Sine => Ok(TtsChoice::Sine { sample_rate: 48_000 }),
         TtsBackendKind::Kokoro => {
@@ -55,6 +63,7 @@ pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<T
                     voice: Some(s.voice.clone()),
                     speed: 1.0,
                     british_english: false,
+                    max_phrase_chars: s.max_phrase_chars,
                 })
             }
             #[cfg(not(feature = "tts-kokoro"))]

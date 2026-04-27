@@ -94,7 +94,27 @@ pub struct KokoroConfig {
     pub speed: f32,
     /// British English (`true`) vs American English (`false`).
     pub british_english: bool,
+    /// Force-split intra-clause inputs longer than this (chars) at
+    /// the nearest word boundary. The only architectural lever for
+    /// reducing first-audio latency on Kokoro: the model is non-
+    /// autoregressive (StyleTTS2 + iSTFTNet), so the ONNX graph
+    /// runs to completion before any frame yields — shorter inputs
+    /// = faster first frame. Tuning notes:
+    ///   * 60 is the lower cliff: prosody starts to break across
+    ///     cuts (Kokoro generates pitch contour from the whole
+    ///     input).
+    ///   * 80 is the conservative default — typical conversational
+    ///     clauses post-Phase-F's clause flush are well under 80,
+    ///     so this only force-splits long unpunctuated phrases.
+    ///   * 120 was the legacy default; left it as the floor that
+    ///     "doesn't really help" for callers porting old configs.
+    pub max_phrase_chars: usize,
 }
+
+/// Default for `KokoroConfig::max_phrase_chars`. Mirrored in
+/// `TtsSettings::default` so settings-driven and direct-API setups
+/// land on the same number.
+pub const DEFAULT_MAX_PHRASE_CHARS: usize = 80;
 
 impl Default for KokoroConfig {
     fn default() -> Self {
@@ -104,6 +124,7 @@ impl Default for KokoroConfig {
             voice: None,
             speed: 1.0,
             british_english: false,
+            max_phrase_chars: DEFAULT_MAX_PHRASE_CHARS,
         }
     }
 }
@@ -483,7 +504,7 @@ impl TtsProvider for KokoroTts {
     ) -> Result<()> {
         // Mirror PiperTts: split on sentence terminators so multi-
         // sentence replies emit their first audio chunk sooner.
-        let chunks = split_sentences(text);
+        let chunks = split_sentences(text, self.config.max_phrase_chars);
         for chunk in chunks {
             if chunk.is_empty() {
                 continue;
@@ -527,10 +548,15 @@ fn preview(text: &str) -> String {
 /// Phrase-level split so long LLM replies start audio after the first
 /// natural pause instead of blocking on a whole-sentence forward
 /// pass. Splits on `.!?;:,` + CJK equivalents, and force-splits any
-/// chunk over `MAX_CHUNK_CHARS` at a space. See tts_piper.rs for the
-/// same shape (both backends share this dependency-free helper).
-fn split_sentences(text: &str) -> Vec<&str> {
-    const MAX_CHUNK_CHARS: usize = 120;
+/// chunk over `max_chars` at a space. See tts_piper.rs for the same
+/// shape (both backends share this dependency-free helper).
+///
+/// `max_chars` is the headline knob for intra-clause streaming.
+/// Kokoro is non-autoregressive (StyleTTS2 + iSTFTNet) — the ONNX
+/// graph is one synchronous forward pass, so the only way to make
+/// first-audio land sooner is to feed the model shorter inputs. See
+/// `KokoroConfig::max_phrase_chars` for tuning notes.
+fn split_sentences(text: &str, max_chars: usize) -> Vec<&str> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -575,10 +601,10 @@ fn split_sentences(text: &str) -> Vec<&str> {
     let mut result: Vec<&str> = Vec::with_capacity(out.len());
     for chunk in out {
         let mut remaining = chunk;
-        while remaining.chars().count() > MAX_CHUNK_CHARS {
+        while remaining.chars().count() > max_chars {
             let byte_cap = remaining
                 .char_indices()
-                .nth(MAX_CHUNK_CHARS)
+                .nth(max_chars)
                 .map_or(remaining.len(), |(i, _)| i);
             let slice = &remaining[..byte_cap];
             let split_at = slice.rfind(char::is_whitespace).unwrap_or(byte_cap);
@@ -738,21 +764,81 @@ mod tests {
         assert_eq!(v_clamp.len(), STYLE_DIM);
     }
 
+    /// Use the shipped default for tests that don't care about the
+    /// threshold value, so the test bodies stay readable.
+    const T: usize = DEFAULT_MAX_PHRASE_CHARS;
+
     #[test]
     fn split_sentences_behaves_like_piper() {
         // Mirror the Piper backend's contract so both feel the same
         // from the orchestrator's perspective.
-        let out = split_sentences("Hi. How are you? Fine!");
+        let out = split_sentences("Hi. How are you? Fine!", T);
         assert_eq!(out, vec!["Hi.", "How are you?", "Fine!"]);
-        assert!(split_sentences("   ").is_empty());
-        let single = split_sentences("no terminator");
+        assert!(split_sentences("   ", T).is_empty());
+        let single = split_sentences("no terminator", T);
         assert_eq!(single, vec!["no terminator"]);
+    }
+
+    #[test]
+    fn split_sentences_force_splits_long_unpunctuated_phrase() {
+        // A 200+ char clause with no internal punctuation MUST split
+        // into ≥3 sub-chunks at the default threshold. Validates the
+        // Phase H intra-clause streaming behaviour.
+        let long = "let me think about that question for just a moment please before i give you the answer because i want to make sure i get the right answer for you on the very first try without any mistakes";
+        assert!(
+            long.chars().count() >= 150,
+            "test setup: input too short ({} chars)",
+            long.chars().count(),
+        );
+        let chunks = split_sentences(long, T);
+        assert!(
+            chunks.len() >= 3,
+            "long unpunctuated phrase should force-split into ≥3 sub-chunks; got {} chunks: {chunks:?}",
+            chunks.len(),
+        );
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= T,
+                "every sub-chunk must respect max_chars={T}; got {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_sentences_does_not_split_short_unpunctuated_phrase() {
+        // The negative case: input shorter than the threshold passes
+        // through as one chunk. Catches the regression where a future
+        // change adds an unconditional split that breaks short input.
+        let short = "this is a short phrase under the threshold";
+        assert!(short.chars().count() < T, "test setup: input too long");
+        let chunks = split_sentences(short, T);
+        assert_eq!(
+            chunks,
+            vec![short],
+            "input below threshold should pass through unmodified",
+        );
+    }
+
+    #[test]
+    fn split_sentences_threshold_is_honored_per_call() {
+        // Threshold is a parameter, not a constant. Confirm the same
+        // input produces different splits for different thresholds.
+        let input = "abcdefghij ".repeat(10).trim().to_string();
+        let chunks_60 = split_sentences(&input, 60);
+        let chunks_120 = split_sentences(&input, 120);
+        assert!(
+            chunks_60.len() > chunks_120.len(),
+            "tighter threshold should produce more chunks; 60 → {}, 120 → {}",
+            chunks_60.len(),
+            chunks_120.len(),
+        );
     }
 
     #[test]
     fn split_sentences_splits_on_clause_commas() {
         let out = split_sentences(
             "It can be emotional and intellectual, with the ability to evoke feelings.",
+            T,
         );
         assert_eq!(
             out,

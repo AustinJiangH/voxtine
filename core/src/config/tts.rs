@@ -7,6 +7,8 @@ use anyhow::Result;
 
 #[cfg(feature = "tts-kokoro")]
 use crate::inference::tts::kokoro::{KokoroConfig, KokoroTts};
+#[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+use crate::inference::tts::kokoro_mlx::{KokoroMlxConfig, KokoroMlxTts};
 #[cfg(feature = "tts-piper")]
 use crate::inference::tts::piper::{PiperConfig, PiperTts};
 
@@ -24,6 +26,13 @@ pub enum TtsBackend {
     /// 510×256 f32 style tensor, and a misaki G2P engine.
     #[cfg(feature = "tts-kokoro")]
     Kokoro(Box<KokoroTts>),
+    /// Kokoro on Apple MLX. macOS-only — the MLX runtime targets the
+    /// Neural Engine + Metal GPU and has no Windows / Linux build.
+    /// Stub today; see [`crate::inference::tts::kokoro_mlx`] for the
+    /// contributor entry-point. Boxed for the same reason as the
+    /// ONNX variant.
+    #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+    KokoroMlx(Box<KokoroMlxTts>),
 }
 
 impl TtsProvider for TtsBackend {
@@ -34,6 +43,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.sample_rate(),
             #[cfg(feature = "tts-kokoro")]
             TtsBackend::Kokoro(t) => t.sample_rate(),
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsBackend::KokoroMlx(t) => t.sample_rate(),
         }
     }
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
@@ -43,6 +54,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.synthesize(text),
             #[cfg(feature = "tts-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize(text),
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsBackend::KokoroMlx(t) => t.synthesize(text),
         }
     }
     fn synthesize_stream(
@@ -56,6 +69,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "tts-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsBackend::KokoroMlx(t) => t.synthesize_stream(text, emit),
         }
     }
     fn capabilities(&self) -> crate::inference::tts::TtsCapabilities {
@@ -65,6 +80,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.capabilities(),
             #[cfg(feature = "tts-kokoro")]
             TtsBackend::Kokoro(t) => t.capabilities(),
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsBackend::KokoroMlx(t) => t.capabilities(),
         }
     }
 }
@@ -98,6 +115,23 @@ pub enum TtsChoice {
     /// dialect.
     #[cfg(feature = "tts-kokoro")]
     Kokoro {
+        model: String,
+        voices_dir: Option<String>,
+        voice: Option<String>,
+        speed: f32,
+        british_english: bool,
+        /// Force-split intra-clause inputs longer than this (chars).
+        /// See `KokoroConfig::max_phrase_chars` for tuning notes.
+        max_phrase_chars: usize,
+    },
+    /// Apple-MLX-backed Kokoro. Same fields as `Kokoro` (model and
+    /// voice files share the on-disk layout); the runtime is the
+    /// only difference. macOS-only — selecting this on any other OS
+    /// is a build-time error because the variant doesn't exist
+    /// there. Stub implementation today; see
+    /// [`crate::inference::tts::kokoro_mlx`].
+    #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+    KokoroMlx {
         model: String,
         voices_dir: Option<String>,
         voice: Option<String>,
@@ -140,6 +174,7 @@ impl TtsChoice {
                 voice,
                 speed,
                 british_english,
+                max_phrase_chars,
             } => {
                 let model_path = resolver.resolve(model)?;
                 let voices_resolved = match voices_dir {
@@ -152,9 +187,33 @@ impl TtsChoice {
                     voice: voice.clone(),
                     speed: *speed,
                     british_english: *british_english,
+                    max_phrase_chars: *max_phrase_chars,
                 };
                 let engine = KokoroTts::new(cfg)?;
                 Ok(TtsBackend::Kokoro(Box::new(engine)))
+            }
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsChoice::KokoroMlx {
+                model,
+                voices_dir,
+                voice,
+                speed,
+                british_english,
+            } => {
+                let model_path = resolver.resolve(model)?;
+                let voices_resolved = match voices_dir {
+                    Some(d) => Some(resolver.resolve(d)?),
+                    None => None,
+                };
+                let cfg = KokoroMlxConfig {
+                    model_path,
+                    voices_dir: voices_resolved,
+                    voice: voice.clone(),
+                    speed: *speed,
+                    british_english: *british_english,
+                };
+                let engine = KokoroMlxTts::new(cfg)?;
+                Ok(TtsBackend::KokoroMlx(Box::new(engine)))
             }
         }
     }
