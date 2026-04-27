@@ -498,6 +498,22 @@ impl TtsProvider for KokoroTts {
         }
         Ok(())
     }
+
+    fn capabilities(&self) -> crate::inference::tts::TtsCapabilities {
+        // Kokoro int8 ONNX on CPU runs at roughly 0.3–0.5× realtime
+        // depending on the device — slower than realtime, so the
+        // filler-orchestrator should fire faster for it. Streams
+        // multiple frames per sentence (split internally on
+        // terminators). Mid-synth abort works because the
+        // synthesize_stream loop checks `emit()`'s return.
+        crate::inference::tts::TtsCapabilities {
+            native_sample_rate: KOKORO_SAMPLE_RATE,
+            native_channels: 1,
+            streaming: true,
+            realtime_factor: 0.4,
+            supports_mid_synth_abort: true,
+        }
+    }
 }
 
 fn preview(text: &str) -> String {

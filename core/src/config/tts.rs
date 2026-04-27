@@ -58,6 +58,15 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
         }
     }
+    fn capabilities(&self) -> crate::inference::tts::TtsCapabilities {
+        match self {
+            TtsBackend::Sine(t) => t.capabilities(),
+            #[cfg(feature = "tts-piper")]
+            TtsBackend::Piper(t) => t.capabilities(),
+            #[cfg(feature = "tts-kokoro")]
+            TtsBackend::Kokoro(t) => t.capabilities(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -35,6 +35,72 @@ impl Default for TtsConfig {
     }
 }
 
+/// Backend-declared capabilities the engine reads once at construction
+/// to self-tune the TTS pipeline. See
+/// `2026-04-26 TTS Pipeline Architecture.md` § "TtsProvider gains a
+/// capabilities surface" for rationale.
+///
+/// All fields are best-effort declarations; backends should report
+/// conservative values. `realtime_factor` in particular is a heuristic
+/// — actual throughput depends on hardware + model variant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TtsCapabilities {
+    /// Sample rate (Hz) of the audio frames the backend produces.
+    /// Authoritative — the pipeline resamples to sink rate based on
+    /// this when sink rate differs.
+    pub native_sample_rate: u32,
+
+    /// Number of channels the backend produces (almost always 1 for
+    /// current backends; future spatial-audio backends could be 2).
+    pub native_channels: u16,
+
+    /// Whether `synthesize_stream` produces multiple frames per call
+    /// (true) or one frame at the end (false).
+    ///
+    /// `true` enables the engine's per-sentence streaming channel for
+    /// minimum first-audio latency. `false` lets the engine skip
+    /// channel-allocation overhead and use a one-shot path.
+    ///
+    /// Examples: Kokoro/Piper/XTTS/Cartesia → true.
+    /// SineToneTts (no native streaming) → false.
+    pub streaming: bool,
+
+    /// Approximate seconds of audio produced per second of CPU on a
+    /// typical mid-range device.
+    ///   `> 1.0` = real-time or faster (Cartesia streamed, Kokoro fp16
+    ///            on Apple Silicon GPU).
+    ///   `1.0`   = real-time exactly.
+    ///   `< 1.0` = slower than real-time (Kokoro int8 on a slower CPU).
+    /// Used by the filler-audio orchestrator to fire earlier on slow
+    /// backends and by the UI to surface a "backend is slow" hint.
+    /// Conservative estimate is fine; nothing depends on accuracy.
+    pub realtime_factor: f32,
+
+    /// Whether `synthesize_stream`'s callback returning `false`
+    /// actually aborts synthesis cleanly within a few hundred ms.
+    /// Most backends honor it; some (mock / future cloud streamers)
+    /// might not. When `false`, barge-in still flushes the sink and
+    /// bumps the generation counter — we just pay the rest of the
+    /// CPU and discard the result.
+    pub supports_mid_synth_abort: bool,
+}
+
+impl TtsCapabilities {
+    /// Conservative default: assume the backend streams (true), runs
+    /// at real-time (1.0), and honors mid-synth abort (true). Matches
+    /// what most modern local TTS backends provide. Pull-through
+    /// constructor for backends that have nothing special to declare.
+    pub fn streaming_realtime(sample_rate: u32) -> Self {
+        Self {
+            native_sample_rate: sample_rate,
+            native_channels: 1,
+            streaming: true,
+            realtime_factor: 1.0,
+            supports_mid_synth_abort: true,
+        }
+    }
+}
+
 pub trait TtsProvider: Send {
     /// Sample rate (Hz) of the audio frames returned by `synthesize`.
     fn sample_rate(&self) -> u32;
@@ -62,6 +128,14 @@ pub trait TtsProvider: Send {
         let frame = self.synthesize(text)?;
         emit(frame);
         Ok(())
+    }
+
+    /// Backend-declared capabilities. Default implementation derives a
+    /// conservative profile from `sample_rate()` (streaming, real-time,
+    /// abort-supported). Backends should override to declare their
+    /// real shape — the engine uses this to self-tune the pipeline.
+    fn capabilities(&self) -> TtsCapabilities {
+        TtsCapabilities::streaming_realtime(self.sample_rate())
     }
 }
 
@@ -130,6 +204,20 @@ impl TtsProvider for SineToneTts {
         }
         Ok(AudioFrame::new_mono(out, self.sample_rate))
     }
+
+    fn capabilities(&self) -> TtsCapabilities {
+        // Single-frame backend (no native streaming via callback).
+        // Effectively instant on any modern CPU — RTF is ~100×.
+        // Doesn't support mid-synth abort because there's no
+        // mid-synth: synthesize() returns the whole frame at once.
+        TtsCapabilities {
+            native_sample_rate: self.sample_rate,
+            native_channels: 1,
+            streaming: false,
+            realtime_factor: 100.0,
+            supports_mid_synth_abort: false,
+        }
+    }
 }
 
 /// Test helper: TTS that emits multiple small frames per sentence so
@@ -178,6 +266,18 @@ impl TtsProvider for ChunkedSineTts {
             }
         }
         Ok(())
+    }
+
+    fn capabilities(&self) -> TtsCapabilities {
+        // Test backend with native streaming (multiple chunks per
+        // call). Effectively instant. Honors emit-returning-false.
+        TtsCapabilities {
+            native_sample_rate: self.sample_rate,
+            native_channels: 1,
+            streaming: true,
+            realtime_factor: 100.0,
+            supports_mid_synth_abort: true,
+        }
     }
 }
 
@@ -245,5 +345,59 @@ mod tests {
         })
         .unwrap();
         assert_eq!(frames, 3, "should stop after third frame (returned false)");
+    }
+
+    // ---- Capabilities -----------------------------------------
+
+    #[test]
+    fn sine_tone_caps_declare_one_shot() {
+        let tts = SineToneTts::new(16_000);
+        let caps = tts.capabilities();
+        assert_eq!(caps.native_sample_rate, 16_000);
+        assert_eq!(caps.native_channels, 1);
+        assert!(!caps.streaming, "SineToneTts is one-shot");
+        assert!(caps.realtime_factor > 1.0, "synth is faster than realtime");
+        assert!(!caps.supports_mid_synth_abort);
+    }
+
+    #[test]
+    fn chunked_sine_caps_declare_streaming() {
+        let tts = ChunkedSineTts::new(24_000, 5, 50);
+        let caps = tts.capabilities();
+        assert_eq!(caps.native_sample_rate, 24_000);
+        assert!(caps.streaming, "ChunkedSineTts emits multiple frames");
+        assert!(caps.supports_mid_synth_abort);
+    }
+
+    /// Smoke test: any backend that doesn't override `capabilities`
+    /// gets the conservative default — derived from `sample_rate`,
+    /// streaming + realtime + abort-supported.
+    #[test]
+    fn default_capabilities_derived_from_sample_rate() {
+        struct DefaultCapsTts(u32);
+        impl TtsProvider for DefaultCapsTts {
+            fn sample_rate(&self) -> u32 {
+                self.0
+            }
+            fn synthesize(&mut self, _: &str) -> Result<AudioFrame> {
+                Ok(AudioFrame::new_mono(vec![0.0; 100], self.0))
+            }
+            // No capabilities() override — uses trait default.
+        }
+        let caps = DefaultCapsTts(48_000).capabilities();
+        assert_eq!(caps.native_sample_rate, 48_000);
+        assert!(caps.streaming);
+        assert_eq!(caps.realtime_factor, 1.0);
+        assert!(caps.supports_mid_synth_abort);
+    }
+
+    #[test]
+    fn streaming_realtime_constructor_sets_sane_defaults() {
+        let caps = TtsCapabilities::streaming_realtime(22_050);
+        assert_eq!(caps.native_sample_rate, 22_050);
+        assert_eq!(caps.native_channels, 1);
+        assert!(caps.streaming);
+        assert_eq!(caps.realtime_factor, 1.0);
+        assert!(caps.supports_mid_synth_abort);
     }
 }
