@@ -121,7 +121,13 @@ pub struct McpServer {
     /// inherit from voixtin's CWD.
     #[serde(default)]
     pub working_dir: Option<String>,
-    #[serde(default = "default_true")]
+    /// Defaults to **false** — MCP server connection adds 1–5 s of
+    /// engine boot per server (npx download, JSON-RPC handshake,
+    /// initial tool listing). Users opt in per server in the
+    /// settings UI; toggling fires `engine_reinitialize`. Existing
+    /// configs that omit the field will land at false on parse,
+    /// matching the new "off until I ask for it" UX.
+    #[serde(default)]
     pub enabled: bool,
 }
 

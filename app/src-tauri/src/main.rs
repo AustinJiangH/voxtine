@@ -141,6 +141,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::engine_status,
             commands::engine_initialize,
+            commands::engine_reinitialize,
             commands::start_conversation,
             commands::end_conversation,
             commands::get_settings,

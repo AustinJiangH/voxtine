@@ -162,10 +162,40 @@ async fn run_driver<R: tauri::Runtime>(
             } => {
                 if engine.is_some() {
                     let _ = reply.send(Err(
-                        "engine is already initialized — restart the app to reload"
+                        "engine is already initialized — use engine_reinitialize to swap settings"
                             .into(),
                     ));
                     continue;
+                }
+                let result = build_and_install(
+                    &app,
+                    &controller,
+                    &status,
+                    &events_tx,
+                    config,
+                    settings,
+                    &mut engine,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            EngineCommand::Reinitialize {
+                config,
+                settings,
+                reply,
+            } => {
+                // Tear down the existing engine first. If it fails
+                // we still try to build the new one — the worst
+                // case is the old engine leaks a few JoinHandles
+                // (CPAL stream auto-closes via Drop on the
+                // keep_alive list) and the new engine takes over
+                // the device. Better than refusing to reinitialize
+                // because shutdown was flaky.
+                if let Some(prev) = engine.take() {
+                    log::info!("engine: reinitialize — tearing down running engine");
+                    if let Err(err) = prev.shutdown() {
+                        log::warn!("engine: prior shutdown failed during reinitialize: {err:#}");
+                    }
                 }
                 let result = build_and_install(
                     &app,

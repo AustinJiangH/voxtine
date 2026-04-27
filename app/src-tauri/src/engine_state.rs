@@ -45,6 +45,23 @@ pub enum EngineCommand {
         settings: crate::settings::AppSettings,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Tear down the running engine (if any) and rebuild with the
+    /// supplied config + settings. Used by the settings UI when the
+    /// user toggles a knob that affects engine construction (MCP
+    /// server enable, model swap, system prompt change, …). The
+    /// reply fires after the new engine is up; the UI should treat
+    /// it like Initialize for status purposes.
+    ///
+    /// Differs from sending Shutdown + Initialize because:
+    ///   * Single command — no risk of a Start landing between the
+    ///     two and racing against a half-torn engine.
+    ///   * The engine driver guarantees status transitions Loading
+    ///     → Ready (or → Error) so the UI's spinner is right.
+    Reinitialize {
+        config: crate::commands::AppEngineConfig,
+        settings: crate::settings::AppSettings,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Start {
         reply: oneshot::Sender<Result<(), String>>,
     },

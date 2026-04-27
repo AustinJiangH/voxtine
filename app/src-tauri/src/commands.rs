@@ -40,6 +40,29 @@ pub async fn engine_initialize(
     controller: tauri::State<'_, SharedController>,
     config: AppEngineConfig,
 ) -> Result<(), String> {
+    initialize_inner(controller, config, /*reinit=*/ false).await
+}
+
+/// Tear down the running engine (if any) and rebuild with the
+/// supplied config + the latest persisted settings. Call this from
+/// the settings UI after the user toggles a knob that changes
+/// engine construction (MCP server enable, model swap, system
+/// prompt change, …). The engine emits Loading → Ready (or Error)
+/// status transitions just like Initialize, so the UI can reuse
+/// its existing spinner.
+#[tauri::command]
+pub async fn engine_reinitialize(
+    controller: tauri::State<'_, SharedController>,
+    config: AppEngineConfig,
+) -> Result<(), String> {
+    initialize_inner(controller, config, /*reinit=*/ true).await
+}
+
+async fn initialize_inner(
+    controller: tauri::State<'_, SharedController>,
+    config: AppEngineConfig,
+    reinit: bool,
+) -> Result<(), String> {
     // Merge with persisted settings. Explicit fields win, anything
     // unset falls back to disk values. Lets the frontend pass `{}`
     // and have everything come from the user's saved preferences.
@@ -57,14 +80,20 @@ pub async fn engine_initialize(
             .or(Some(settings.engine.thinking_sound_enabled)),
     };
     let (reply, rx) = oneshot::channel();
-    controller.send(EngineCommand::Initialize {
-        config: merged,
-        // Engine driver also reads the full settings (models + mcp)
-        // when constructing the engine — pass the snapshot through
-        // so it can use the same view of disk state.
-        settings,
-        reply,
-    })?;
+    let cmd = if reinit {
+        EngineCommand::Reinitialize {
+            config: merged,
+            settings,
+            reply,
+        }
+    } else {
+        EngineCommand::Initialize {
+            config: merged,
+            settings,
+            reply,
+        }
+    };
+    controller.send(cmd)?;
     rx.await
         .map_err(|_| "engine driver dropped reply".to_string())?
 }
