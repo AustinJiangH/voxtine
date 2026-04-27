@@ -24,6 +24,8 @@ pub struct AppEngineConfig {
     pub greeting: Option<String>,
     #[serde(default)]
     pub filler_enabled: Option<bool>,
+    #[serde(default)]
+    pub thinking_sound_enabled: Option<bool>,
 }
 
 #[tauri::command]
@@ -50,6 +52,9 @@ pub async fn engine_initialize(
         filler_enabled: config
             .filler_enabled
             .or(Some(settings.engine.filler_enabled)),
+        thinking_sound_enabled: config
+            .thinking_sound_enabled
+            .or(Some(settings.engine.thinking_sound_enabled)),
     };
     let (reply, rx) = oneshot::channel();
     controller.send(EngineCommand::Initialize {

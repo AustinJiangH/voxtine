@@ -291,6 +291,16 @@ where
         self
     }
 
+    /// Sample rate of the configured sink, if any. Useful for
+    /// callers (e.g. the Tauri app's engine driver) that need to
+    /// pre-render audio at the sink's native rate before
+    /// `with_thinking_sound(...)` or `with_filler(...)` — `None`
+    /// when no sink is wired yet (call `cpal_defaults()` /
+    /// `with_sink(...)` first).
+    pub fn sink_rate(&self) -> Option<u32> {
+        self.sink.as_ref().map(|s| s.sample_rate())
+    }
+
     /// Attach an arbitrary value to the engine's lifetime. Useful when
     /// the actual sink/source is a handle whose parent owns an
     /// OS-resource that must stay alive (e.g. `CpalPlaybackSink` owns
@@ -824,6 +834,7 @@ where
                     );
                     continue;
                 }
+                let playback_started_at = Instant::now();
                 log::info!("tts/playback: starting turn_id={}", req.turn_id);
                 let mut chunks_emitted = 0usize;
                 while let Some(frame) = req.frame_rx.recv().await {
@@ -835,6 +846,19 @@ where
                     if let Err(e) = playback_sink.push_frame(&frame) {
                         log::warn!("tts frame rejected by sink: {e}");
                         break;
+                    }
+                    if chunks_emitted == 0 {
+                        // First-frame breadcrumb. Lets log analysis pin
+                        // down user-perceived TTFA (the "did the bot
+                        // hear me" budget) without inferring it from
+                        // gaps between sequential synth starts.
+                        log::info!(
+                            "tts/playback: first frame turn_id={} hand-off={}ms samples={} dur={}ms",
+                            req.turn_id,
+                            playback_started_at.elapsed().as_millis(),
+                            pushed_samples,
+                            pushed_duration_ms,
+                        );
                     }
                     chunks_emitted += 1;
                     let _ = playback_broadcast.send(EngineEvent::TtsChunkReady {

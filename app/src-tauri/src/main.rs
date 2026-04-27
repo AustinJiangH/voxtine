@@ -26,8 +26,14 @@ fn log_dir() -> Option<PathBuf> {
 
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let env_filter = || {
+        // ORT's own INFO logs include a per-node "Force fallback to
+        // CPU execution for node …" line during graph optimization
+        // (one per CPU-pinned op — hundreds of lines on a typical
+        // model boot). Useful when debugging EP partitioning;
+        // pure noise otherwise. Drop ORT to WARN by default; the
+        // user can override via `RUST_LOG=ort=info,…`.
         EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("info,voixtin_core=info"))
+            .unwrap_or_else(|_| EnvFilter::new("info,voixtin_core=info,ort=warn"))
     };
 
     // File appender. Daily-rotated so a long-running install

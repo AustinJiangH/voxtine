@@ -95,6 +95,24 @@ impl ThinkingSoundConfig {
         }
     }
 
+    /// Shorthand: a built-in soft "breath" loop generated at the
+    /// requested sink rate. Two-second buffer of low-amplitude
+    /// brown-noise-ish ambient — safe to use as a default in apps
+    /// that don't ship their own audio. Gain defaults to 0.06 (well
+    /// below the assistant voice).
+    ///
+    /// Cheap one-shot: ~96 KB per build at 24 kHz. Build once at
+    /// engine boot and reuse the resulting `ThinkingSoundConfig`
+    /// across reconfigurations.
+    pub fn soft_breath(sink_rate: u32) -> Self {
+        let frames = generate_soft_breath_frames(sink_rate);
+        Self {
+            source: ThinkingSoundSource::Frames(frames),
+            gain: 0.06,
+            grace_window: Duration::from_millis(300),
+        }
+    }
+
     /// Returns true if this config could plausibly produce audio. A
     /// non-empty `Frames` or `AudioFile` source counts; `Disabled`
     /// or `Frames` with zero frames does not. The engine uses this
@@ -206,6 +224,76 @@ impl ThinkingSoundBuffer {
     }
 }
 
+/// Synthesise a 2 s "soft breath" loop at `sink_rate`. The signal is
+/// a low-pass-filtered random walk (brown-noise approximation) at
+/// peak amplitude ~0.5 — gain in `ThinkingSoundConfig` further
+/// attenuates at apply time. Chunked into 100 ms frames so the
+/// orchestrator's cancel latency stays bounded by frame size.
+fn generate_soft_breath_frames(sink_rate: u32) -> Arc<[AudioFrame]> {
+    use std::time::SystemTime;
+
+    let total_samples = (sink_rate as usize) * 2;
+    let frame_samples = (sink_rate as usize) / 10; // 100 ms per frame
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0xCAFEBABE)
+        | 1; // ensure non-zero seed for the LCG
+
+    // 32-bit LCG (Numerical Recipes constants). Deterministic given
+    // a seed; we don't need cryptographic quality, just unbiased
+    // jitter for the noise floor.
+    let mut state: u32 = seed;
+    let mut next_unit = || -> f32 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // Map to [-1.0, 1.0).
+        (state as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+
+    // Random walk + leaky integrator → brown-ish noise with most
+    // energy in the low-mid band. Bound the walk so it can't drift
+    // out of the [-0.5, 0.5] target envelope.
+    let mut samples = Vec::with_capacity(total_samples);
+    let mut value: f32 = 0.0;
+    for _ in 0..total_samples {
+        value = (value * 0.97) + next_unit() * 0.03;
+        samples.push(value.clamp(-0.5, 0.5));
+    }
+
+    // Overlap-add to make the loop seam click-free. Two end-of-loop
+    // ramps to zero would only zero the *amplitude* at the seam —
+    // they don't eliminate the first-derivative discontinuity that
+    // the ear hears as a faint periodic tick at 0.5 Hz. Instead:
+    // generate `total_samples + tail` samples, then mix the last
+    // `tail` samples back into the first `tail` positions with a
+    // linear cross-fade. The resulting buffer's last sample matches
+    // its first sample's neighbourhood, so the loop seam is
+    // continuous in both value and slope.
+    let tail = (sink_rate as usize) / 20; // 50 ms cross-fade
+    let extra = tail.min(samples.len() / 4);
+    let mut tail_samples = Vec::with_capacity(extra);
+    for _ in 0..extra {
+        value = (value * 0.97) + next_unit() * 0.03;
+        tail_samples.push(value.clamp(-0.5, 0.5));
+    }
+    for i in 0..extra {
+        let t = i as f32 / extra as f32;
+        // At i=0: full tail, no head. At i=extra-1: full head, no tail.
+        // Crosses through equal-power-ish at the midpoint.
+        samples[i] = samples[i] * t + tail_samples[i] * (1.0 - t);
+    }
+
+    // Chunk into frame-sized AudioFrames.
+    let mut frames: Vec<AudioFrame> = Vec::with_capacity(total_samples / frame_samples + 1);
+    for chunk in samples.chunks(frame_samples) {
+        if chunk.is_empty() {
+            continue;
+        }
+        frames.push(AudioFrame::new_mono(chunk.to_vec(), sink_rate));
+    }
+    Arc::<[AudioFrame]>::from(frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +365,24 @@ mod tests {
         let cfg = ThinkingSoundConfig::default();
         let outcome = ThinkingSoundBuffer::build(&cfg, 24_000);
         assert!(matches!(outcome, ThinkingSoundBuildOutcome::Disabled));
+    }
+
+    #[test]
+    fn soft_breath_produces_buildable_buffer() {
+        // The shipped default for apps that don't supply their own
+        // audio. Must build at the requested sink rate, produce at
+        // least ~1 s of audio (we ask for 2 s), and stay within the
+        // ±1.0 sample range so playback can't clip.
+        let cfg = ThinkingSoundConfig::soft_breath(24_000);
+        assert!(cfg.is_enabled());
+        let buf = unwrap_buffer(ThinkingSoundBuffer::build(&cfg, 24_000));
+        let total: usize = buf.frames.iter().map(|f| f.samples.len()).sum();
+        assert!(total >= 24_000, "want ≥1 s, got {total} samples");
+        for f in buf.frames.iter() {
+            for s in f.samples.iter() {
+                assert!(s.is_finite() && s.abs() <= 1.0, "out-of-range sample: {s}");
+            }
+        }
     }
 
     #[test]

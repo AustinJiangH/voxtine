@@ -150,6 +150,21 @@ pub async fn run<S: SttProvider + Send + 'static>(
                 // continues. Without this a panic in Whisper would
                 // silently kill the worker and the pipeline would block
                 // forever on the next select branch.
+                // Time the call only when we'll log it. Final
+                // transcribes go to INFO (operator-facing — these
+                // are the ~1.7 s waits the user perceives as
+                // latency); partials to DEBUG (they fire ~5×/sec
+                // during speech and would drown the log).
+                let infer_start = if is_final || log::log_enabled!(log::Level::Debug) {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                if is_final {
+                    log::info!(
+                        "stt: transcribe start (is_final=true, req={request_id})"
+                    );
+                }
                 let join = tokio::task::spawn_blocking(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         stt.transcribe(is_final)
@@ -157,6 +172,19 @@ pub async fn run<S: SttProvider + Send + 'static>(
                     (stt, result)
                 })
                 .await;
+                if let Some(start) = infer_start {
+                    if is_final {
+                        log::info!(
+                            "stt: transcribe done  (is_final=true, req={request_id}) ms={}",
+                            start.elapsed().as_millis(),
+                        );
+                    } else {
+                        log::debug!(
+                            "stt: transcribe done  (is_final=false, req={request_id}) ms={}",
+                            start.elapsed().as_millis(),
+                        );
+                    }
+                }
 
                 match join {
                     Ok((returned_stt, panic_or_result)) => {

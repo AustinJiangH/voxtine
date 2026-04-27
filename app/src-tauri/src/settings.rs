@@ -63,6 +63,13 @@ pub struct EngineSettings {
     pub system_prompt: String,
     #[serde(default = "default_filler_enabled")]
     pub filler_enabled: bool,
+    /// Loop a soft thinking sound while the engine is mid-turn (STT
+    /// transcribing, LLM thinking, TTS synthesising) so the user
+    /// hears continuous activity instead of dead silence. Defaults
+    /// to true. Mutually exclusive with `filler_enabled` — if both
+    /// are set, the thinking sound wins (it covers a longer window).
+    #[serde(default = "default_true")]
+    pub thinking_sound_enabled: bool,
 }
 
 /// Per-backend model paths. Empty string = "use the built-in
@@ -142,6 +149,7 @@ impl Default for EngineSettings {
             greeting: default_greeting(),
             system_prompt: default_system_prompt(),
             filler_enabled: default_filler_enabled(),
+            thinking_sound_enabled: true,
         }
     }
 }
@@ -210,6 +218,7 @@ pub fn load() -> AppSettings {
                 greeting: legacy.greeting,
                 system_prompt: legacy.system_prompt,
                 filler_enabled: legacy.filler_enabled,
+                thinking_sound_enabled: true,
             },
             models: ModelSettings::default(),
             mcp: McpSettings::default(),

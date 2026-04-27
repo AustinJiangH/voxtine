@@ -67,7 +67,18 @@ window-vibrancy = "0.6"
 #   2. Shipping `DirectML.dll` + `onnxruntime.dll` next to the final
 #      binary at deploy time.
 #
-# See `core/src/inference/ort_ep.rs` for the rationale and fallback
-# behaviour. Without this feature the engine still runs — just on CPU.
+# OFF BY DEFAULT — see [[2026-04-26 GPU Crash Investigation]].
+# Empirically the DirectML EP segfaults during ORT session
+# initialisation (STATUS_ACCESS_VIOLATION) on at least one stock
+# Windows 11 box, after graph optimization completes and the EP
+# starts allocating GPU resources. ORT's own per-node "Force
+# fallback to CPU" partition logs ran to completion, but the
+# session commit crashed before any inference. Until we have a
+# reproducer + fix, the only safe default is CPU.
+#
+# Users who want acceleration build with `--features gpu`. CoreML
+# on macOS hasn't been reported as crashing — the same flag flips
+# both EPs because the pair share the umbrella, but the crash
+# evidence is Windows-only.
 default = []
 gpu = ["voixtin-core/gpu-directml", "voixtin-core/gpu-coreml"]

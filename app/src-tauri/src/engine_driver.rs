@@ -305,7 +305,31 @@ async fn build_and_install<R: tauri::Runtime>(
     {
         builder = builder.with_greeting(GreetingConfig::text(text));
     }
-    if config.filler_enabled.unwrap_or(true) {
+    // Thinking sound takes precedence over filler when both are
+    // enabled. The two surfaces are mutually exclusive at the engine
+    // level (the sink concatenates rather than mixes) and thinking
+    // sound covers a longer, more variable wait — better for the
+    // STT + LLM-prefill window we're trying to mask. Filler stays
+    // available as the fallback when users explicitly turn the
+    // thinking sound off.
+    let thinking_on = config.thinking_sound_enabled.unwrap_or(true);
+    let filler_on = config.filler_enabled.unwrap_or(true);
+    if thinking_on {
+        // Build the thinking-sound buffer at the sink's actual rate
+        // so we don't have to hardcode 48 kHz here and then break
+        // later when a CPAL config option changes the sink. The
+        // builder errors on rate mismatch (Phase G review fix), so
+        // this is the only safe way to wire it.
+        let sink_rate = builder.sink_rate().ok_or_else(|| {
+            "engine: thinking sound requested but sink isn't wired yet".to_string()
+        })?;
+        builder = builder.with_thinking_sound(
+            voixtin_core::audio::voice_ux::ThinkingSoundConfig::soft_breath(sink_rate),
+        );
+        if filler_on {
+            log::info!("engine: filler skipped — thinking sound takes precedence");
+        }
+    } else if filler_on {
         builder = builder.with_filler(FillerConfig::default_phrases());
     }
 

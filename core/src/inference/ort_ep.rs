@@ -54,11 +54,33 @@ use ort::session::builder::SessionBuilder;
 pub fn apply_execution_providers(builder: SessionBuilder) -> Result<SessionBuilder> {
     let eps = build_default_eps();
     if eps.is_empty() {
+        log::debug!("ort_ep: no GPU EPs compiled in — using CPU");
         return Ok(builder);
     }
+    // EPs registered ≠ EPs in use. ORT silently falls back to CPU
+    // at runtime if a registered EP fails to initialise (typically:
+    // DirectML.dll / runtime not on the search path). The log below
+    // tells you what we *asked for*; whether ORT actually hit the
+    // GPU shows up in `ort`'s own tracing output at debug level.
+    log::info!("ort_ep: registering {} GPU EP(s): {}", eps.len(), ep_names());
     builder
         .with_execution_providers(eps)
         .map_err(|e| anyhow!("failed to register ORT execution providers: {e}"))
+}
+
+#[cfg(any(feature = "gpu-directml", feature = "gpu-coreml"))]
+fn ep_names() -> String {
+    let mut names: Vec<&'static str> = Vec::new();
+    #[cfg(feature = "gpu-directml")]
+    names.push("DirectML");
+    #[cfg(all(feature = "gpu-coreml", target_os = "macos"))]
+    names.push("CoreML");
+    names.join(", ")
+}
+
+#[cfg(not(any(feature = "gpu-directml", feature = "gpu-coreml")))]
+fn ep_names() -> String {
+    String::new()
 }
 
 #[cfg(any(feature = "gpu-directml", feature = "gpu-coreml"))]
