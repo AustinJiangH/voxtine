@@ -519,6 +519,64 @@ where
             }
         };
 
+        // --- Greeting prerender ----------------------------------
+        // Synthesise the configured text greeting NOW, before
+        // `self.tts` moves into the synth task. Cached as
+        // `Arc<[AudioFrame]>` per phrase, looked up by text on
+        // every `start_conversation` and replayed via the
+        // `SynthRequest::Prerendered` variant — first audio
+        // reaches the sink with zero synthesis latency (vs ~3-4s
+        // with on-demand Kokoro). Mirrors voixful's pattern of
+        // warming the greeting at session init
+        // (`voixful/session.py:105`).
+        //
+        // Text + TextVariants prerender (both are static at boot).
+        // AudioFile greetings need a WAV decoder we haven't
+        // shipped yet; Custom (closure) greetings can change per
+        // call so they can't be cached — both fall back to the
+        // live `Synthesize` path.
+        let greeting_audio: Vec<(String, std::sync::Arc<[AudioFrame]>)> = {
+            let sink_rate = sink.sample_rate();
+            let texts: Vec<String> = match &self.greeting.source {
+                crate::audio::voice_ux::greeting::GreetingSource::Text(t)
+                    if !t.trim().is_empty() =>
+                {
+                    vec![t.clone()]
+                }
+                crate::audio::voice_ux::greeting::GreetingSource::TextVariants(v) => v
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if texts.is_empty() {
+                Vec::new()
+            } else {
+                log::info!(
+                    "engine: pre-rendering {} greeting phrase(s) at {} Hz",
+                    texts.len(),
+                    sink_rate
+                );
+                let started = Instant::now();
+                let bank = crate::audio::voice_ux::prerender_phrases(
+                    &mut self.tts,
+                    &texts,
+                    sink_rate,
+                );
+                log::info!(
+                    "engine: greeting prerender done in {:.1}s ({} phrase(s))",
+                    started.elapsed().as_secs_f32(),
+                    bank.phrases.len(),
+                );
+                texts
+                    .into_iter()
+                    .filter(|t| !t.trim().is_empty())
+                    .zip(bank.phrases.into_iter())
+                    .collect()
+            }
+        };
+
         // --- TTS pipeline (synth + playback) -------------------------
         //
         // Two cooperating tasks. Synth produces frames; playback
@@ -574,26 +632,16 @@ where
                 "tts: synth task online (sink rate {synth_sink_rate} Hz)"
             );
             while let Some(req) = synth_rx.recv().await {
-                log::debug!(
-                    "tts/synth: received request turn_id={} text={:?}",
-                    req.turn_id,
-                    req.text.chars().take(40).collect::<String>()
-                );
+                let turn_id = req.turn_id();
                 // Drop work queued before a barge-in.
-                if synth_barge.generation() != req.turn_id {
+                if synth_barge.generation() != turn_id {
                     log::debug!(
                         "tts/synth: dropping stale request turn_id={} (current gen={})",
-                        req.turn_id,
+                        turn_id,
                         synth_barge.generation()
                     );
                     continue;
                 }
-
-                let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
-                    turn_id: req.turn_id,
-                    sentence: req.text.clone(),
-                    at: Instant::now().into(),
-                });
 
                 // Per-sentence frame channel. Capacity sized to
                 // hold a typical sentence's worth of chunks
@@ -603,16 +651,11 @@ where
                 let (frame_tx, frame_rx) =
                     mpsc::channel::<AudioFrame>(64);
 
-                // Hand the receiver to playback BEFORE starting
-                // synthesis so playback is already awaiting frames
-                // by the time the first chunk arrives.
-                log::info!(
-                    "tts/synth: starting turn_id={} (streaming)",
-                    req.turn_id
-                );
+                // Hand the receiver to playback BEFORE producing
+                // any frames so playback is already awaiting.
                 if let Err(e) = playback_tx
                     .send(PlaybackRequest {
-                        turn_id: req.turn_id,
+                        turn_id,
                         frame_rx,
                     })
                     .await
@@ -623,87 +666,114 @@ where
                     break;
                 }
 
-                let barge_for_synth = synth_barge.clone();
-                let turn_id = req.turn_id;
-                let req_text = req.text.clone();
-
-                let join = tokio::task::spawn_blocking(move || {
-                    let mut resampler: Option<(u32, Resampler)> = None;
-                    let synth_result = tts.synthesize_stream(&req_text, &mut |frame| {
-                        if barge_for_synth.generation() != turn_id {
-                            return false;
+                match req {
+                    SynthRequest::Prerendered { frames, label, .. } => {
+                        // Short-circuit: audio was synthesized at
+                        // engine boot (e.g. greeting). Skip the TTS
+                        // backend entirely and stream the cached
+                        // frames straight through. First audio
+                        // reaches the sink with zero synthesis
+                        // latency.
+                        log::info!(
+                            "tts/synth: prerendered turn_id={} ({} frame(s))",
+                            turn_id,
+                            frames.len()
+                        );
+                        let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
+                            turn_id,
+                            sentence: label,
+                            at: Instant::now().into(),
+                        });
+                        for frame in frames.iter() {
+                            if synth_barge.generation() != turn_id {
+                                break;
+                            }
+                            if frame_tx.send(frame.clone()).await.is_err() {
+                                break;
+                            }
                         }
-                        let out_frame = if frame.sample_rate == synth_sink_rate {
-                            frame
-                        } else {
-                            let src_rate = frame.sample_rate;
-                            let need_rebuild = resampler
-                                .as_ref()
-                                .map_or(true, |(r, _)| *r != src_rate);
-                            if need_rebuild {
-                                match Resampler::new(src_rate, synth_sink_rate) {
-                                    Ok(r) => resampler = Some((src_rate, r)),
-                                    Err(e) => {
-                                        log::warn!(
-                                            "tts resampler init failed ({src_rate}→{synth_sink_rate}): {e}"
-                                        );
-                                        return false;
+                        // tx drops here → playback recv returns None.
+                    }
+                    SynthRequest::Synthesize { text, .. } => {
+                        log::info!(
+                            "tts/synth: starting turn_id={} (streaming, {} chars)",
+                            turn_id,
+                            text.len()
+                        );
+                        let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
+                            turn_id,
+                            sentence: text.clone(),
+                            at: Instant::now().into(),
+                        });
+
+                        let barge_for_synth = synth_barge.clone();
+
+                        let join = tokio::task::spawn_blocking(move || {
+                            let mut resampler: Option<(u32, Resampler)> = None;
+                            let synth_result = tts.synthesize_stream(&text, &mut |frame| {
+                                if barge_for_synth.generation() != turn_id {
+                                    return false;
+                                }
+                                let out_frame = if frame.sample_rate == synth_sink_rate {
+                                    frame
+                                } else {
+                                    let src_rate = frame.sample_rate;
+                                    let need_rebuild = resampler
+                                        .as_ref()
+                                        .map_or(true, |(r, _)| *r != src_rate);
+                                    if need_rebuild {
+                                        match Resampler::new(src_rate, synth_sink_rate) {
+                                            Ok(r) => resampler = Some((src_rate, r)),
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "tts resampler init failed ({src_rate}→{synth_sink_rate}): {e}"
+                                                );
+                                                return false;
+                                            }
+                                        }
                                     }
+                                    let (_, rs) = resampler.as_mut().unwrap();
+                                    let samples = rs.process(&frame.samples);
+                                    if samples.is_empty() {
+                                        return true;
+                                    }
+                                    AudioFrame::new_mono(samples, synth_sink_rate)
+                                };
+                                if out_frame.samples.is_empty() {
+                                    return true;
+                                }
+                                if frame_tx.blocking_send(out_frame).is_err() {
+                                    return false;
+                                }
+                                true
+                            });
+
+                            if let Some((_, mut rs)) = resampler {
+                                let tail = rs.flush();
+                                if !tail.is_empty() {
+                                    let _ = frame_tx.blocking_send(
+                                        AudioFrame::new_mono(tail, synth_sink_rate),
+                                    );
                                 }
                             }
-                            let (_, rs) = resampler.as_mut().unwrap();
-                            let samples = rs.process(&frame.samples);
-                            if samples.is_empty() {
-                                return true;
+
+                            drop(frame_tx);
+                            (tts, synth_result)
+                        })
+                        .await;
+
+                        match join {
+                            Ok((returned_tts, synth_result)) => {
+                                tts = returned_tts;
+                                if let Err(e) = synth_result {
+                                    log::warn!("tts synth failed: {e}");
+                                }
                             }
-                            AudioFrame::new_mono(samples, synth_sink_rate)
-                        };
-                        if out_frame.samples.is_empty() {
-                            return true;
+                            Err(join_err) => {
+                                log::error!("tts spawn_blocking failed: {join_err}");
+                                break;
+                            }
                         }
-                        // Stream the frame to playback. blocking_send
-                        // back-pressures if the channel is full
-                        // (rare with 64-capacity), and returns Err
-                        // if playback dropped its receiver — that's
-                        // a stop signal (engine shutdown / barge
-                        // flushing).
-                        if frame_tx.blocking_send(out_frame).is_err() {
-                            return false;
-                        }
-                        true
-                    });
-
-                    // Flush any remaining samples in the resampler's
-                    // filter-delay tail (typically ~33 samples).
-                    if let Some((_, mut rs)) = resampler {
-                        let tail = rs.flush();
-                        if !tail.is_empty() {
-                            let _ = frame_tx.blocking_send(
-                                AudioFrame::new_mono(tail, synth_sink_rate),
-                            );
-                        }
-                    }
-
-                    // Drop frame_tx → playback's frame_rx.recv()
-                    // returns None → playback loops to next request.
-                    drop(frame_tx);
-
-                    (tts, synth_result)
-                })
-                .await;
-
-                match join {
-                    Ok((returned_tts, synth_result)) => {
-                        tts = returned_tts;
-                        if let Err(e) = synth_result {
-                            log::warn!("tts synth failed: {e}");
-                        }
-                    }
-                    Err(join_err) => {
-                        // spawn_blocking panicked. tts is gone —
-                        // synth task can't recover.
-                        log::error!("tts spawn_blocking failed: {join_err}");
-                        break;
                     }
                 }
             }
@@ -798,7 +868,7 @@ where
                 } = ev
                 {
                     use tokio::sync::mpsc::error::TrySendError;
-                    match synth_tx.try_send(SynthRequest {
+                    match synth_tx.try_send(SynthRequest::Synthesize {
                         text: text.clone(),
                         turn_id,
                     }) {
@@ -806,8 +876,8 @@ where
                         Err(TrySendError::Full(req)) => {
                             log::warn!(
                                 "synth_rx full; dropping LlmSentence for turn {} ({} chars)",
-                                req.turn_id,
-                                req.text.len()
+                                req.turn_id(),
+                                text.len()
                             );
                         }
                         Err(TrySendError::Closed(_)) => break,
@@ -912,6 +982,7 @@ where
             mcp_forwarder_task,
             conv_cmd_tx: Some(conv_tx),
             greeting: greeting_field,
+            greeting_audio,
             synth_tx: Some(synth_tx_for_core),
             filler_task,
         }))
@@ -919,14 +990,39 @@ where
 }
 
 /// Work item handed from the event consumer (or
-/// `RunningEngine::start_conversation` for greetings) to the TTS
-/// worker. `pub(crate)` because `RunningEngineCore::synth_tx` exposes
-/// an `Option<Sender<SynthRequest>>` that the `start_conversation`
-/// greeting path populates — external callers don't construct this
-/// type; they go through the engine's surface methods.
-pub(crate) struct SynthRequest {
-    pub(crate) text: String,
-    pub(crate) turn_id: u64,
+/// `RunningEngine::start_conversation`) to the TTS worker.
+///
+/// Two variants:
+/// * **`Synthesize`** — normal LLM-driven path. The synth task runs
+///   the TTS backend on `text` and streams resampled frames to
+///   playback.
+/// * **`Prerendered`** — short-circuit for audio that was synthesized
+///   ahead of time (the greeting, today). The synth task skips the
+///   TTS backend entirely and pushes the pre-baked frames straight
+///   to the playback channel — first audio reaches the sink with
+///   zero synthesis latency. Mirrors voixful's "cache the greeting
+///   at session init" pattern.
+pub(crate) enum SynthRequest {
+    Synthesize {
+        text: String,
+        turn_id: u64,
+    },
+    Prerendered {
+        frames: std::sync::Arc<[AudioFrame]>,
+        turn_id: u64,
+        /// Display label for the broadcast event so the UI knows
+        /// what was spoken (matches the `text` field shape of the
+        /// `Synthesize` variant in TtsSynthesisStarted).
+        label: String,
+    },
+}
+
+impl SynthRequest {
+    pub(crate) fn turn_id(&self) -> u64 {
+        match self {
+            Self::Synthesize { turn_id, .. } | Self::Prerendered { turn_id, .. } => *turn_id,
+        }
+    }
 }
 
 /// Synth → playback handoff. Carries the receiver end of a
@@ -1013,6 +1109,13 @@ pub struct RunningEngineCore {
     /// same TTS worker that handles assistant sentences plays it back.
     /// `None` when no greeting is configured.
     pub greeting: Option<crate::audio::GreetingConfig>,
+    /// Greeting phrases pre-rendered at engine boot, keyed by the
+    /// exact text resolved by `GreetingConfig::resolve()`. Lookups
+    /// hit the cache for `Text` and `TextVariants` sources;
+    /// `AudioFile` and `Custom` fall through to live synthesis.
+    /// Empty when the greeting is disabled or its source isn't
+    /// pre-renderable.
+    pub(crate) greeting_audio: Vec<(String, std::sync::Arc<[AudioFrame]>)>,
     /// Sender to the TTS worker. Exposed here so
     /// `start_conversation` can enqueue the greeting. Private type
     /// (`SynthRequest`) so the field is opaque to callers outside
@@ -1097,16 +1200,33 @@ impl RunningEngine {
         match resolved {
             crate::audio::voice_ux::greeting::ResolvedGreeting::Text(text) => {
                 // Snapshot the current generation so the TTS worker's
-                // `synth_barge.generation() != req.turn_id` entry
-                // check accepts the request. We deliberately do NOT
-                // call `reset_for_new_generation()`: that clears the
+                // `synth_barge.generation() != turn_id` entry check
+                // accepts the request. We deliberately do NOT call
+                // `reset_for_new_generation()`: that clears the
                 // `aborted` flag, and the next real user turn will
                 // reset the generation itself (pipeline line 769). If
                 // a subsequent barge lands before that first turn,
                 // its generation bump cancels this greeting via the
                 // TTS worker's per-frame generation check.
                 let turn_id = self.core.barge.generation();
-                let req = SynthRequest { text, turn_id };
+                // Cache hit (Text / TextVariants prerendered at boot)
+                // → stream the cached frames straight to playback,
+                // skipping TTS. Cache miss (AudioFile / Custom, or a
+                // text the cache doesn't know) → fall back to live
+                // synthesis on the same worker.
+                let req = match self
+                    .core
+                    .greeting_audio
+                    .iter()
+                    .find(|(t, _)| t == &text)
+                {
+                    Some((_, frames)) => SynthRequest::Prerendered {
+                        frames: frames.clone(),
+                        turn_id,
+                        label: text,
+                    },
+                    None => SynthRequest::Synthesize { text, turn_id },
+                };
                 if let Err(e) = synth_tx.send(req).await {
                     tracing::warn!(
                         "engine: greeting dispatch failed — synth worker closed: {e}"

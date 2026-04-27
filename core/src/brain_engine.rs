@@ -293,6 +293,7 @@ where
             // small follow-up once the filler-audio orchestrator
             // lands in Agent mode too.
             greeting: None,
+            greeting_audio: Vec::new(),
             synth_tx: None,
             // Filler ships Direct-mode-only in this pass; Agent-mode
             // parity lands alongside the greeting unification above.
