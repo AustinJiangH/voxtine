@@ -334,20 +334,78 @@ pub struct SentenceAccumulator {
     buf: String,
 }
 
+/// Hard sentence terminators. A flush at one of these is unconditional
+/// once the buffer past the boundary clears `MIN_LEN_TERMINAL`.
+const FLUSH_TERMINAL: &[char] = &['.', '!', '?', '\n'];
+/// Soft clause boundaries. Flush only if we haven't flushed at a
+/// hard terminator already AND the buffer past the boundary clears
+/// `MIN_LEN_SOFT`. Lets phrases like "Sure," ship to TTS without
+/// waiting for the trailing period.
+///
+/// Colon (`:`) is intentionally excluded — it's almost always part
+/// of a time / ratio / namespace ("10:30", "key: value", "std::io")
+/// rather than a sentence break. Same call as voixful
+/// (`voixful/src/voixful/text.py:6`).
+const FLUSH_SOFT: &[char] = &[',', ';'];
+/// Minimum buffer length (chars) required before a hard terminator
+/// triggers a flush. Filters single-letter false-positives like "I."
+/// without losing real sentences.
+const MIN_LEN_TERMINAL: usize = 5;
+/// Minimum buffer length (chars) required before a soft boundary
+/// triggers a flush. Prevents noise like ", " from cutting micro-
+/// fragments. Mirrors `voixful/text.py:9-10`.
+const MIN_LEN_SOFT: usize = 3;
+
 impl SentenceAccumulator {
     pub fn new() -> Self {
         Self { buf: String::new() }
     }
 
+    /// Push a token. Returns a sentence-or-clause to ship to TTS
+    /// when one boundary materialises in the buffer.
+    ///
+    /// Boundary policy mirrors voixful (`voixful/src/voixful/text.py`
+    /// + `llm/mlx.py:288-296`): flush at `,`, `;`, `:`, `.`, `!`,
+    /// `?`, `\n` once the run-up clears a small minimum. Conversational
+    /// LLM output is full of clause boundaries, and waiting for the
+    /// trailing period before any TTS work begins is the single
+    /// largest contributor to per-response latency on the live path.
+    /// See [[2026-04-26 Per-Response Streaming Latency]].
     pub fn push(&mut self, token: &str) -> Option<String> {
         self.buf.push_str(token);
-        if let Some(idx) = self.buf.rfind(['.', '!', '?']) {
-            let cut = idx + 1;
-            let sentence: String = self.buf.drain(..cut).collect();
-            let trimmed = sentence.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
+        let cut = Self::find_flush_point(&self.buf)?;
+        let sentence: String = self.buf.drain(..cut).collect();
+        let trimmed = sentence.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Locate the byte index *after* the boundary character to drain
+    /// up to (exclusive). Prefer the latest hard terminator if any
+    /// clears `MIN_LEN_TERMINAL`; otherwise the latest soft boundary
+    /// if it clears `MIN_LEN_SOFT`. Length is measured in chars (not
+    /// bytes) so multi-byte UTF-8 doesn't get short-changed.
+    fn find_flush_point(buf: &str) -> Option<usize> {
+        let viable = |idx: usize, min: usize| -> Option<usize> {
+            // idx is the byte offset of the boundary char; cut is
+            // the byte offset just past it.
+            let cut = idx + buf[idx..].chars().next()?.len_utf8();
+            if buf[..cut].chars().count() >= min {
+                Some(cut)
+            } else {
+                None
             }
+        };
+        if let Some(idx) = buf.rfind(FLUSH_TERMINAL) {
+            if let Some(cut) = viable(idx, MIN_LEN_TERMINAL) {
+                return Some(cut);
+            }
+        }
+        if let Some(idx) = buf.rfind(FLUSH_SOFT) {
+            return viable(idx, MIN_LEN_SOFT);
         }
         None
     }
@@ -486,6 +544,100 @@ mod tests {
         assert_eq!(acc.push("!").as_deref(), Some("Hello world!"));
         assert!(acc.push(" Next").is_none());
         assert_eq!(acc.flush().as_deref(), Some("Next"));
+    }
+
+    #[test]
+    fn sentence_accumulator_flushes_at_comma_clause() {
+        // The headline Phase F behaviour: a soft boundary ships the
+        // leading clause to TTS without waiting for the period.
+        let mut acc = SentenceAccumulator::new();
+        assert_eq!(
+            acc.push("Sure,").as_deref(),
+            Some("Sure,"),
+            "comma after a 5-char clause should flush",
+        );
+        assert!(acc.push(" let me check").is_none());
+        assert_eq!(
+            acc.push(" that for you.").as_deref(),
+            Some("let me check that for you."),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_respects_soft_min_length() {
+        // Below MIN_LEN_SOFT the comma is held — prevents micro-
+        // fragments like ", " from cutting on noise.
+        let mut acc = SentenceAccumulator::new();
+        assert!(acc.push(",").is_none());
+        assert!(acc.push("a").is_none());
+        // "ab," is 3 chars including the comma → flush.
+        assert_eq!(acc.push("b,").as_deref(), Some(",ab,"));
+    }
+
+    #[test]
+    fn sentence_accumulator_respects_terminal_min_length() {
+        // A bare "." with nothing meaningful in front shouldn't
+        // ship a 1-char "sentence". MIN_LEN_TERMINAL is 5.
+        let mut acc = SentenceAccumulator::new();
+        assert!(acc.push("Hi").is_none());
+        assert!(acc.push(".").is_none(), "Hi. is below MIN_LEN_TERMINAL");
+        assert_eq!(
+            acc.push(" there.").as_deref(),
+            Some("Hi. there."),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_prefers_terminal_over_soft() {
+        // When both kinds of boundary are present, the latest hard
+        // terminator wins so multi-clause sentences aren't split mid-
+        // phrase when the period has already arrived.
+        let mut acc = SentenceAccumulator::new();
+        assert_eq!(
+            acc.push("First clause, second clause.").as_deref(),
+            Some("First clause, second clause."),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_flushes_on_newline() {
+        let mut acc = SentenceAccumulator::new();
+        assert_eq!(
+            acc.push("Line one\n").as_deref(),
+            Some("Line one"),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_does_not_split_on_colon() {
+        // Voixful intentionally excludes `:` from soft enders so
+        // "10:30", "key: value", "std::io" don't fragment. Confirm.
+        let mut acc = SentenceAccumulator::new();
+        assert!(acc.push("Meeting at 10:30").is_none());
+        assert!(acc.push(" sharp").is_none());
+        assert_eq!(
+            acc.push(".").as_deref(),
+            Some("Meeting at 10:30 sharp."),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_empty_token_push() {
+        let mut acc = SentenceAccumulator::new();
+        assert!(acc.push("").is_none());
+        assert!(acc.push("Hi").is_none());
+        assert!(acc.push("").is_none());
+        assert_eq!(acc.push(" there.").as_deref(), Some("Hi there."));
+    }
+
+    #[test]
+    fn sentence_accumulator_handles_multibyte_utf8() {
+        // MIN_LEN_* counts chars, not bytes, so a clause with multi-
+        // byte glyphs still flushes at the right point.
+        let mut acc = SentenceAccumulator::new();
+        // "Привет," is 7 chars (Cyrillic + comma) — well above
+        // MIN_LEN_SOFT.
+        assert_eq!(acc.push("Привет,").as_deref(), Some("Привет,"));
     }
 
     #[tokio::test]
