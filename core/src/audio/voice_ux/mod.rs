@@ -22,7 +22,13 @@
 pub mod filler;
 pub mod filler_orchestrator;
 pub mod greeting;
+pub mod thinking_sound;
+pub mod thinking_sound_orchestrator;
 
 pub use filler::{FillerConfig, FillerSource};
 pub use filler_orchestrator::{prerender_phrases, FillerBank, FillerOrchestrator};
 pub use greeting::{GreetingConfig, GreetingSource};
+pub use thinking_sound::{
+    ThinkingSoundBuffer, ThinkingSoundBuildOutcome, ThinkingSoundConfig, ThinkingSoundSource,
+};
+pub use thinking_sound_orchestrator::ThinkingSoundOrchestrator;

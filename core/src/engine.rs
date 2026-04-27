@@ -138,6 +138,12 @@ where
     /// finishes in a couple of seconds). The filler orchestrator runs
     /// as a sidecar task that subscribes to the engine's event stream.
     filler: crate::audio::FillerConfig,
+    /// Thinking-sound config. Default disabled. When enabled, a
+    /// looping low-volume sound plays during the gap between user
+    /// speech end and first real TTS frame, masking arbitrarily
+    /// long synthesis waits. See
+    /// [[2026-04-26 Per-Response Streaming Latency]].
+    thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -164,7 +170,23 @@ where
             manual_start: false,
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
+            thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
         }
+    }
+
+    /// Enable a looping thinking sound that plays during the gap
+    /// between `SpeechEnded` and the first real TTS frame. Distinct
+    /// from [`Self::with_filler`] — the filler plays one short phrase
+    /// then stops, the thinking sound loops continuously until first
+    /// audio actually lands. Use this to mask multi-second synthesis
+    /// waits on slow-CPU paths. Default
+    /// [`crate::audio::voice_ux::ThinkingSoundSource::Disabled`].
+    pub fn with_thinking_sound(
+        mut self,
+        thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
+    ) -> Self {
+        self.thinking_sound = thinking_sound;
+        self
     }
 
     /// Enable filler audio: a short "thinking" sound played during
@@ -941,6 +963,54 @@ where
             _ => None,
         };
 
+        // --- Thinking-sound orchestrator ---------------------------
+        // Sibling to filler: loops a soft ambient sound until the
+        // first real TTS frame lands. Builds the playback buffer
+        // up-front (gain pre-applied) so the orchestrator's hot loop
+        // is just sink pushes. See `thinking_sound_orchestrator.rs`.
+        //
+        // Mutual exclusivity with filler: both subscribe to
+        // `SpeechEnded` and both push to the same sink, but the sink
+        // doesn't mix — it concatenates. Enabling both produces
+        // audible interleaving rather than layered sound. Bail at
+        // build time so this fails loud, not in the wild.
+        if self.thinking_sound.is_enabled() && self.filler.is_enabled() {
+            anyhow::bail!(
+                "engine: filler and thinking-sound are mutually exclusive — \
+                 both push to the same sink, which would interleave their \
+                 frames audibly. Pick one and disable the other."
+            );
+        }
+        let thinking_sound_task = if self.thinking_sound.is_enabled() {
+            use crate::audio::voice_ux::ThinkingSoundBuildOutcome::*;
+            let sink_rate = sink.sample_rate();
+            match crate::audio::voice_ux::ThinkingSoundBuffer::build(
+                &self.thinking_sound,
+                sink_rate,
+            ) {
+                Buffer(buffer) => {
+                    log::info!(
+                        "engine: thinking sound enabled ({} frame(s) at {} Hz, gain={:.2})",
+                        buffer.frames.len(),
+                        sink_rate,
+                        self.thinking_sound.gain.clamp(0.0, 1.0),
+                    );
+                    let orch = crate::audio::voice_ux::ThinkingSoundOrchestrator {
+                        buffer,
+                        sink: Arc::clone(&sink),
+                        barge: barge.clone(),
+                        events: broadcast_tx.subscribe(),
+                        grace_window: self.thinking_sound.grace_window,
+                    };
+                    Some(tokio::spawn(orch.run()))
+                }
+                Disabled | Unsupported => None,
+                Error(e) => return Err(e.context("thinking-sound build failed")),
+            }
+        } else {
+            None
+        };
+
         // MCP event forwarder: drain the dispatcher's McpEvent channel
         // onto the engine's broadcast surface. Cheap task — it wakes
         // only on dispatch start/complete/fail, which is at most a few
@@ -985,6 +1055,7 @@ where
             greeting_audio,
             synth_tx: Some(synth_tx_for_core),
             filler_task,
+            thinking_sound_task,
         }))
     }
 }
@@ -1129,6 +1200,11 @@ pub struct RunningEngineCore {
     /// exit would be fine; we abort to keep the shutdown path
     /// symmetric with the other workers.
     pub filler_task: Option<JoinHandle<()>>,
+    /// Thinking-sound orchestrator task. `None` when the thinking
+    /// sound is disabled or the source isn't pre-renderable yet
+    /// (AudioFile decode lands with the same audio-file work as the
+    /// greeting / filler audio-file variants).
+    pub thinking_sound_task: Option<JoinHandle<()>>,
 }
 
 /// Handle to a live engine.
@@ -1281,6 +1357,9 @@ impl RunningEngine {
         if let Some(t) = self.core.filler_task {
             t.abort();
         }
+        if let Some(t) = self.core.thinking_sound_task {
+            t.abort();
+        }
         #[cfg(feature = "mcp")]
         {
             if let Some(t) = self.core.mcp_forwarder_task {
@@ -1307,6 +1386,9 @@ impl RunningEngine {
             t.abort();
         }
         if let Some(t) = self.core.filler_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.core.thinking_sound_task.take() {
             t.abort();
         }
         #[cfg(feature = "mcp")]

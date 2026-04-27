@@ -298,6 +298,8 @@ where
             // Filler ships Direct-mode-only in this pass; Agent-mode
             // parity lands alongside the greeting unification above.
             filler_task: None,
+            // Same Direct-mode-only story as the filler / greeting.
+            thinking_sound_task: None,
         }))
     }
 }
