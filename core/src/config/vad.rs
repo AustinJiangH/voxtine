@@ -54,9 +54,8 @@ pub enum VadChoice {
 impl VadChoice {
     /// VAD always asks for one pinned core. Silero is 2.3 MB run
     /// every 32 ms; GPU dispatch overhead loses to CPU at that
-    /// cadence (already documented in `core/src/inference/ort_ep.rs`
-    /// — Silero deliberately doesn't go through `apply_execution_
-    /// providers`). Energy VAD is even cheaper.
+    /// cadence, so even on accelerated builds Silero stays on CPU.
+    /// Energy VAD is even cheaper.
     pub fn default_preference(
         &self,
         _host: &crate::runtime::HostInventory,

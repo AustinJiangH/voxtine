@@ -8,7 +8,6 @@
 //! at startup so kernels dispatched on it stay on a fixed CPU.
 //! Dropping the pool joins all threads.
 
-use crate::runtime::ort_shared::OrtSharedEnv;
 use crate::runtime::preference::QosClass;
 use crate::runtime::target::ComputeTargetId;
 use anyhow::{anyhow, Result};
@@ -26,15 +25,9 @@ pub struct Allocation {
     /// backends that want to branch on target shape.
     pub target: ComputeTargetId,
     /// CPU pool, when the allocation includes pinnable cores.
-    /// `None` for pure-GPU allocations (CUDA / Metal / DirectML).
+    /// `None` for pure-GPU allocations (CUDA / MLX) — those backends
+    /// manage their own dispatch.
     pub cpu_pool: Option<Arc<PinnedThreadPool>>,
-    /// Shared ORT environment — provided when the allocation is
-    /// for an ORT-based workload. Built lazily by the allocator the
-    /// first time a CPU-bound ORT workload lands; all subsequent
-    /// ORT sessions reuse the same intra-op pool, eliminating the
-    /// inter-session BFCArena lock contention documented at
-    /// microsoft/onnxruntime#21916.
-    pub ort_env: Option<Arc<OrtSharedEnv>>,
     /// QoS hint propagated from the workload's preference. Backends
     /// that care (macOS Core ML) read this; others ignore.
     pub qos: QosClass,
@@ -49,7 +42,6 @@ impl std::fmt::Debug for Allocation {
         f.debug_struct("Allocation")
             .field("target", &self.target)
             .field("cpu_pool_threads", &self.cpu_pool.as_ref().map(|p| p.len()))
-            .field("ort_env", &self.ort_env.is_some())
             .field("qos", &self.qos)
             .finish()
     }
@@ -59,14 +51,12 @@ impl Allocation {
     pub(crate) fn new(
         target: ComputeTargetId,
         cpu_pool: Option<Arc<PinnedThreadPool>>,
-        ort_env: Option<Arc<OrtSharedEnv>>,
         qos: QosClass,
         release: AllocationGuard,
     ) -> Self {
         Self {
             target,
             cpu_pool,
-            ort_env,
             qos,
             _release: Arc::new(release),
         }

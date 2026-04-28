@@ -47,11 +47,10 @@ impl Default for TtsSettings {
 }
 
 pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<TtsChoice> {
-    // No `KokoroMlx` arm in `TtsBackendKind` today: the MLX backend
-    // is a stub (`KokoroMlxTts::new` always errors), so wiring it
-    // through settings would let users save a config that breaks
-    // engine startup. Wire the variant when the real implementation
-    // lands. See `core/src/inference/tts/kokoro_mlx.rs`.
+    // Future MLX-backed Kokoro will land as its own
+    // `TtsBackendKind` arm once the bridge is wired under
+    // `inference/tts/mlx/`. Until then settings exposes the
+    // ONNX backends only.
     match s.backend {
         TtsBackendKind::Sine => Ok(TtsChoice::Sine { sample_rate: 48_000 }),
         TtsBackendKind::Kokoro => {

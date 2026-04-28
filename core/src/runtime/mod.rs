@@ -25,16 +25,12 @@
 
 pub mod allocation;
 pub mod allocator;
-pub mod aware_provider;
 pub mod host;
-pub mod ort_shared;
 pub mod preference;
 pub mod target;
 
 pub use allocation::{Allocation, PinnedThreadPool};
 pub use allocator::{AllocationError, ResourceAllocator};
-pub use aware_provider::ResourceAwareProvider;
 pub use host::{CpuTopology, HostInventory};
-pub use ort_shared::OrtSharedEnv;
 pub use preference::{QosClass, TargetRequest, WorkloadKind, WorkloadPreference};
 pub use target::ComputeTargetId;

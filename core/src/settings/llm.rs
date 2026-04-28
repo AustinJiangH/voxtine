@@ -11,8 +11,6 @@ pub enum LlmBackendKind {
     LlamaCpp,
     /// Apple Silicon path; planned alongside the macOS port.
     Mlx,
-    /// Intel-only OpenVINO runtime; placeholder.
-    OpenVino,
 }
 
 #[derive(Debug, Clone)]
@@ -80,13 +78,6 @@ pub(crate) fn build_choice(s: &LlmSettings, models: &ModelsSettings) -> Result<L
             bail!(
                 "LlmBackendKind::Mlx is not yet implemented. \
                  Track the macOS port for the MLX runtime addition."
-            );
-        }
-        LlmBackendKind::OpenVino => {
-            let _ = (models, s);
-            bail!(
-                "LlmBackendKind::OpenVino is reserved; no backend file \
-                 has shipped yet."
             );
         }
     }

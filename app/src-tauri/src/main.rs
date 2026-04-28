@@ -148,9 +148,10 @@ fn main() {
     // that the scheduler applies to "background" processes by
     // default — Surface tablets in particular run hot under that
     // policy and get clamped to ~1.5 GHz despite spec'd 4.8 GHz
-    // boost. HIGH_PRIORITY_CLASS is the right level: it gets us
-    // unthrottled CPU without crossing into REALTIME_PRIORITY_CLASS
-    // (which can starve audio drivers and the desktop compositor).
+    // boost. We use ABOVE_NORMAL_PRIORITY_CLASS: enough to bypass
+    // EcoQoS, but doesn't preempt the UI / audio threads the way
+    // HIGH did (HIGH starved Tauri's IPC-to-webview forwarder and
+    // text appeared after audio).
     boost_process_priority();
 
     tauri::Builder::default()

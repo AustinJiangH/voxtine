@@ -11,7 +11,6 @@
 
 use crate::runtime::allocation::{Allocation, AllocationGuard, PinnedThreadPool};
 use crate::runtime::host::HostInventory;
-use crate::runtime::ort_shared::OrtSharedEnv;
 use crate::runtime::preference::{
     QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
 };
@@ -42,8 +41,6 @@ pub struct ResourceAllocator {
 
 struct AllocatorState {
     free_cores: Vec<usize>,
-    ort_cpu_thread_total: usize,
-    ort_env: Option<Arc<OrtSharedEnv>>,
 }
 
 impl ResourceAllocator {
@@ -51,11 +48,7 @@ impl ResourceAllocator {
         let free_cores = inventory.cpu_topology.allocatable_ids.clone();
         Self {
             inventory,
-            state: Arc::new(Mutex::new(AllocatorState {
-                free_cores,
-                ort_cpu_thread_total: 0,
-                ort_env: None,
-            })),
+            state: Arc::new(Mutex::new(AllocatorState { free_cores })),
         }
     }
 
@@ -87,15 +80,14 @@ impl ResourceAllocator {
     ) -> Result<Option<Allocation>, AllocationError> {
         match request {
             TargetRequest::PinnedCpu { cores } => self
-                .alloc_cpu(workload, qos, *cores, *cores, uses_ort(workload))
+                .alloc_cpu(workload, qos, *cores, *cores)
                 .map(Some),
             TargetRequest::DedicatedCpu { min, prefer } => {
                 let take = (*prefer).min(self.free_cpu_count()).max(*min);
                 if take > self.free_cpu_count() {
                     return Ok(None);
                 }
-                self.alloc_cpu(workload, qos, *min, take, uses_ort(workload))
-                    .map(Some)
+                self.alloc_cpu(workload, qos, *min, take).map(Some)
             }
             TargetRequest::SharedCpu { threads } => {
                 Ok(Some(self.alloc_shared_cpu(workload, qos, *threads)))
@@ -109,7 +101,6 @@ impl ResourceAllocator {
         qos: QosClass,
         min: usize,
         take: usize,
-        register_ort: bool,
     ) -> Result<Allocation, AllocationError> {
         let mut state = self
             .state
@@ -127,20 +118,6 @@ impl ResourceAllocator {
         let hint_only = cfg!(target_os = "macos");
         let pool = PinnedThreadPool::new(ids.clone(), hint_only)
             .map_err(|e| AllocationError::Internal(format!("pool spawn failed: {e}")))?;
-
-        if register_ort {
-            state.ort_cpu_thread_total = state.ort_cpu_thread_total.saturating_add(take);
-        }
-        let ort_env = if register_ort {
-            let total = state.ort_cpu_thread_total;
-            let env = state
-                .ort_env
-                .get_or_insert_with(|| OrtSharedEnv::new(total))
-                .clone();
-            Some(env)
-        } else {
-            None
-        };
 
         log::info!(
             "runtime: allocated cpu[{}-{}] ({} core(s)) to {} qos={:?}{}",
@@ -167,13 +144,7 @@ impl ResourceAllocator {
                 s.free_cores.sort_unstable();
             }
         });
-        Ok(Allocation::new(
-            target,
-            Some(Arc::new(pool)),
-            ort_env,
-            qos,
-            release,
-        ))
+        Ok(Allocation::new(target, Some(Arc::new(pool)), qos, release))
     }
 
     fn alloc_shared_cpu(
@@ -197,20 +168,8 @@ impl ResourceAllocator {
         let pool = std::sync::Arc::new(
             PinnedThreadPool::new(Vec::new(), true).expect("empty pool always builds"),
         );
-        if uses_ort(workload) {
-            if let Ok(mut state) = self.state.lock() {
-                state.ort_cpu_thread_total = state.ort_cpu_thread_total.saturating_add(n);
-            }
-        }
-        Allocation::new(target, Some(pool), None, qos, release)
+        Allocation::new(target, Some(pool), qos, release)
     }
-}
-
-fn uses_ort(workload: WorkloadKind) -> bool {
-    matches!(
-        workload,
-        WorkloadKind::Vad | WorkloadKind::Stt | WorkloadKind::Tts
-    )
 }
 
 #[cfg(test)]
