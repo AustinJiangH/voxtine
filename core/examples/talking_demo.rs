@@ -392,8 +392,6 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
             british_english: false,
             max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
-            intra_op_threads_quiet: None,
-            runtime_state: None,
         };
     }
     if want_kokoro && !kokoro_available {

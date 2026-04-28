@@ -144,12 +144,6 @@ where
     /// long synthesis waits. See
     /// [[2026-04-26 Per-Response Streaming Latency]].
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
-    /// Phase V dynamic shift state. When `Some`, the engine spawns
-    /// an event-listener task that flips `llm_busy` on
-    /// `LlmStartedSampling` / `LlmTurnFinished`, so workloads with
-    /// a quiet execution mode (Kokoro TTS) pick the quiet path
-    /// during LLM-active windows. `None` = no dynamic behaviour.
-    runtime_state: Option<std::sync::Arc<crate::runtime::RuntimeState>>,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -177,20 +171,7 @@ where
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
-            runtime_state: None,
         }
-    }
-
-    /// Plumb a shared [`RuntimeState`] into the engine. When set,
-    /// the engine spawns an event-listener task that flips
-    /// `llm_busy` per LLM turn boundary, enabling Phase V dynamic
-    /// shift in workloads that read it (Kokoro TTS).
-    pub fn with_runtime_state(
-        mut self,
-        state: std::sync::Arc<crate::runtime::RuntimeState>,
-    ) -> Self {
-        self.runtime_state = Some(state);
-        self
     }
 
     /// Enable a looping thinking sound that plays during the gap
@@ -905,7 +886,6 @@ where
         // path additionally forwards a SynthRequest to the worker.
         let mut handler = handler;
         let event_broadcast = broadcast_tx.clone();
-        let runtime_state_for_events = self.runtime_state.clone();
         let event_task = tokio::spawn(async move {
             let mut rx = event_rx;
             while let Some(ev) = rx.recv().await {
@@ -966,19 +946,7 @@ where
                     PipelineEvent::FinalTranscript { text, .. } => {
                         handler.on_final_transcript(text);
                     }
-                    PipelineEvent::LlmToken { text, .. } => {
-                        // Phase V: first token = LLM is now actively
-                        // generating, flip `llm_busy` so Kokoro
-                        // picks the quiet session for the next
-                        // dispatch. Idempotent — set every token.
-                        if let Some(state) = &runtime_state_for_events {
-                            if !state.llm_busy() {
-                                state.set_llm_busy(true);
-                                log::info!("runtime: llm_busy → true (token started)");
-                            }
-                        }
-                        handler.on_token(text);
-                    }
+                    PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
                     PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
                     PipelineEvent::LlmToolCall { .. } => {
                         // Tool calls are dispatched by the MCP layer
@@ -987,17 +955,7 @@ where
                         // still surfaces `EngineEvent::LlmToolCall` so
                         // UI / metrics can observe.
                     }
-                    PipelineEvent::LlmFinished { .. } => {
-                        // Phase V: LLM idle → Kokoro picks the fast
-                        // session for the rest of the turn. Most of
-                        // a typical reply's TTS work happens after
-                        // this point (LLM finishes ~3 s in, TTS
-                        // synthesises clauses for ~10 s after).
-                        if let Some(state) = &runtime_state_for_events {
-                            state.set_llm_busy(false);
-                            log::info!("runtime: llm_busy → false (turn finished)");
-                        }
-                    }
+                    PipelineEvent::LlmFinished { .. } => {}
                     PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
                 }
 

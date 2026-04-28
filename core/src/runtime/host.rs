@@ -45,16 +45,29 @@ impl HostInventory {
     /// Compact one-line summary for boot logs.
     pub fn summary(&self) -> String {
         format!(
-            "{} physical / {} logical CPU(s)\
+            "{} physical / {} logical CPU(s){os}\
              {coreml}{directml}{cuda}{rocm}{openvino}",
             self.cpu_topology.physical_cores,
             self.cpu_topology.logical_cpus,
+            os = format!(" on {}", os_label()),
             coreml = if self.coreml_available { ", CoreML" } else { "" },
             directml = format_count(", DirectML×", self.directml_adapters.len()),
             cuda = format_count(", CUDA×", self.cuda_devices.len()),
             rocm = format_count(", ROCm×", self.rocm_devices.len()),
             openvino = format_count(", OpenVINO×", self.openvino_devices.len()),
         )
+    }
+}
+
+fn os_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        std::env::consts::OS
     }
 }
 

@@ -42,6 +42,7 @@ pub mod aware_provider;
 pub mod host;
 pub mod ort_shared;
 pub mod preference;
+pub mod profile;
 pub mod state;
 pub mod target;
 
@@ -50,6 +51,10 @@ pub use allocator::{ResourceAllocator, AllocationError};
 pub use aware_provider::ResourceAwareProvider;
 pub use host::{CpuTopology, HostInventory};
 pub use ort_shared::OrtSharedEnv;
+pub use profile::{
+    detect as detect_profile, AppleSilicon, GenericCpu, HardwareProfile, NvidiaCudaDesktop,
+    SurfaceProIntelXe,
+};
 pub use state::RuntimeState;
 pub use preference::{
     AppleComputeUnits, CoreMlOpts, CudaTargetOpts, DmlTargetOpts, OpenVinoOpts, QosClass,

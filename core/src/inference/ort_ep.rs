@@ -63,6 +63,25 @@ pub fn apply_execution_providers(builder: SessionBuilder) -> Result<SessionBuild
     // tells you what we *asked for*; whether ORT actually hit the
     // GPU shows up in `ort`'s own tracing output at debug level.
     log::info!("ort_ep: registering {} GPU EP(s): {}", eps.len(), ep_names());
+
+    // **Required for DirectML.** Microsoft's DirectML EP doc states
+    // verbatim: "the DirectML execution provider does not support
+    // the use of memory pattern optimizations or parallel execution
+    // … these options must be disabled or an error will be returned."
+    // The "error" surfaces as `STATUS_ACCESS_VIOLATION` during
+    // session commit on Windows — exactly the crash signature we
+    // chased. Sequential execution is ORT's default, so the only
+    // call we have to make is `with_memory_pattern(false)`.
+    // https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html
+    //
+    // Apply on every GPU build. CoreML doesn't require it but
+    // doesn't break with it either. CPU-only builds skip via the
+    // empty-eps short-circuit above, so the call is free of cost
+    // when no GPU is wired.
+    let builder = builder
+        .with_memory_pattern(false)
+        .map_err(|e| anyhow!("failed to disable memory pattern (required by DirectML EP): {e}"))?;
+
     builder
         .with_execution_providers(eps)
         .map_err(|e| anyhow!("failed to register ORT execution providers: {e}"))

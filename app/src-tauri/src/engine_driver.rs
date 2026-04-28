@@ -676,8 +676,6 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
             british_english: false,
             max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None, // runtime allocator fills this
-            intra_op_threads_quiet: None, // runtime allocator fills this
-            runtime_state: None, // EngineConfig::build_direct attaches this
         }
     } else {
         TtsChoice::Piper {

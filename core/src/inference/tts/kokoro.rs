@@ -111,25 +111,10 @@ pub struct KokoroConfig {
     pub max_phrase_chars: usize,
     /// Cap ORT's intra-op thread pool for this session. `None` =
     /// library default. Wired by the runtime layer's
-    /// `ResourceAllocator` so Kokoro and llama.cpp don't both ask
-    /// for `num_physical_cores` and thrash the cache.
-    /// See [[2026-04-27 Hardware Resource Orchestration]].
+    /// `ResourceAllocator` so Kokoro doesn't oversubscribe a
+    /// hyperthreaded CPU. See [[2026-04-27 Hardware Resource
+    /// Orchestration]].
     pub intra_op_threads: Option<usize>,
-    /// Phase V dynamic shift. When `Some(N)`, build a SECOND ORT
-    /// session sized to N intra-op threads alongside the main one.
-    /// `KokoroTts` picks between the two at dispatch time based on
-    /// `runtime_state.llm_busy()` — the main session when the LLM
-    /// is idle (full thread count, fastest), the quiet session
-    /// when the LLM is generating (low thread count, doesn't fight
-    /// llama.cpp for cache).
-    ///
-    /// `None` = single-session mode (Phase II behaviour). Memory
-    /// cost when set: ~2× Kokoro model footprint (~80 MB for the
-    /// int8 model). Boot cost: ~2× warmup time.
-    pub intra_op_threads_quiet: Option<usize>,
-    /// Live runtime state the dispatch path reads to pick the
-    /// session. `None` = fast-only (always main session).
-    pub runtime_state: Option<std::sync::Arc<crate::runtime::RuntimeState>>,
 }
 
 /// Default for `KokoroConfig::max_phrase_chars`. Mirrored in
@@ -147,8 +132,6 @@ impl Default for KokoroConfig {
             british_english: false,
             max_phrase_chars: DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
-            intra_op_threads_quiet: None,
-            runtime_state: None,
         }
     }
 }
@@ -326,14 +309,7 @@ impl VoiceStyle {
 }
 
 pub struct KokoroTts {
-    /// Fast session — used when the LLM is idle. Sized to
-    /// `config.intra_op_threads` (or ORT default).
     session: Session,
-    /// Quiet session — used when `runtime_state.llm_busy()` is true.
-    /// Built only when `config.intra_op_threads_quiet` is `Some`.
-    /// Phase V dynamic shift; see [[2026-04-27 Hardware Resource
-    /// Orchestration]].
-    quiet_session: Option<Session>,
     style: VoiceStyle,
     config: KokoroConfig,
     g2p: misaki_rs::G2P,
@@ -351,36 +327,19 @@ impl KokoroTts {
             voice_path
         );
 
-        // Helper closure: build one session with the given thread
-        // cap. Reused below for the optional quiet session.
-        let build_session = |intra: Option<usize>, label: &str| -> Result<Session> {
-            let mut sb =
-                crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?;
-            if let Some(n) = intra {
-                sb = sb.with_intra_threads(n.max(1)).map_err(|e| {
-                    anyhow::anyhow!("failed to set kokoro {label} intra_op_num_threads={n}: {e}")
-                })?;
-                log::info!(
-                    "KokoroTts: {label} session intra_op_num_threads={}",
-                    n.max(1)
-                );
-            } else {
-                log::info!("KokoroTts: {label} session intra_op_num_threads=<library default>");
-            }
-            sb.commit_from_file(&onnx_path)
-                .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))
-        };
-
-        let session = build_session(config.intra_op_threads, "fast")?;
-        let quiet_session = match config.intra_op_threads_quiet {
-            Some(n) if Some(n) != config.intra_op_threads => {
-                // Only build the quiet session if it'd differ from
-                // the fast one. Saves the model-load cost when
-                // someone configures both to the same value.
-                Some(build_session(Some(n), "quiet")?)
-            }
-            _ => None,
-        };
+        let mut sb =
+            crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?;
+        if let Some(n) = config.intra_op_threads {
+            sb = sb.with_intra_threads(n.max(1)).map_err(|e| {
+                anyhow::anyhow!("failed to set kokoro intra_op_num_threads={n}: {e}")
+            })?;
+            log::info!("KokoroTts: session intra_op_num_threads={}", n.max(1));
+        } else {
+            log::info!("KokoroTts: session intra_op_num_threads=<library default>");
+        }
+        let session = sb
+            .commit_from_file(&onnx_path)
+            .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))?;
 
         let input_names: Vec<_> = session.inputs().iter().map(|i| i.name().to_string()).collect();
         for want in ["input_ids", "style", "speed"] {
@@ -404,7 +363,6 @@ impl KokoroTts {
 
         let mut engine = Self {
             session,
-            quiet_session,
             style,
             config,
             g2p,
@@ -504,23 +462,8 @@ impl KokoroTts {
         let speed = Tensor::from_array(([1_i64], vec![self.config.speed]))
             .context("build Kokoro speed tensor")?;
 
-        // Phase V: pick the fast or quiet session based on whether
-        // the LLM is currently burning cycles. When `runtime_state`
-        // is wired and reports `llm_busy`, we use the small-thread
-        // session so Kokoro doesn't fight llama.cpp for L2/L3 cache.
-        // When the LLM is idle (the dominant case for a typical
-        // turn), we use the fast session at full thread count.
-        let session = match (
-            self.config.runtime_state.as_ref(),
-            self.quiet_session.as_mut(),
-        ) {
-            (Some(state), Some(quiet)) if state.llm_busy() => {
-                log::debug!("KokoroTts: using quiet session (llm_busy=true)");
-                quiet
-            }
-            _ => &mut self.session,
-        };
-        let outputs = session
+        let outputs = self
+            .session
             .run(ort::inputs![
                 "input_ids" => input_ids,
                 "style" => style_tensor,
