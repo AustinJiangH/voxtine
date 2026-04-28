@@ -22,6 +22,11 @@ pub struct SttConfig {
     pub use_gpu: bool,
     /// Initial prompt (a.k.a. context biasing) — improves spelling of niche words.
     pub initial_prompt: Option<String>,
+    /// ORT `intra_op_num_threads` for the Whisper encoder + decoder
+    /// sessions. `None` = library default. Wired by the runtime
+    /// allocator so STT doesn't fight LLM/TTS for cores. See
+    /// [[2026-04-27 Hardware Resource Orchestration]].
+    pub intra_op_threads: Option<usize>,
 }
 
 impl Default for SttConfig {
@@ -31,6 +36,7 @@ impl Default for SttConfig {
             sample_rate: 16_000,
             use_gpu: false,
             initial_prompt: None,
+            intra_op_threads: None,
         }
     }
 }

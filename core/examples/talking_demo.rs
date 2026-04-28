@@ -391,6 +391,7 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
             speed: 1.0,
             british_english: false,
             max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+            intra_op_threads: None,
         };
     }
     if want_kokoro && !kokoro_available {
@@ -463,6 +464,7 @@ async fn main() -> Result<()> {
         sample_rate: 16_000,
         use_gpu: false,
         initial_prompt: None,
+        intra_op_threads: None,
     };
     let llm = LlmChoice::LlamaCpp {
         model: paths.llm_file.to_string_lossy().into_owned(),

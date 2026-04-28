@@ -27,6 +27,7 @@ pub mod inference;
 pub mod mcp;
 pub mod media;
 pub mod pipeline;
+pub mod runtime;
 pub mod settings;
 pub mod transport;
 

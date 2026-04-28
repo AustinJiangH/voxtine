@@ -91,6 +91,112 @@ pub enum LlmChoice {
 }
 
 impl LlmChoice {
+    /// Default hardware preference for this LLM choice. Walked by the
+    /// `ResourceAllocator` in priority order.
+    ///
+    /// llama.cpp is the only real LLM today: prefers GPU (CUDA / ROCm
+    /// — Metal isn't a separate ORT EP, llama.cpp talks to it directly
+    /// via its `n_gpu_layers`), then a dedicated CPU partition. Mock
+    /// backend asks for one core because its "inference" is just a
+    /// canned token loop.
+    pub fn default_preference(
+        &self,
+        #[allow(unused_variables)] host: &crate::runtime::HostInventory,
+    ) -> crate::runtime::WorkloadPreference {
+        use crate::runtime::{
+            CudaTargetOpts, QosClass, RocmTargetOpts, TargetRequest, WorkloadKind,
+            WorkloadPreference,
+        };
+        match self {
+            LlmChoice::Mock { .. } => {
+                WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1)
+            }
+            #[cfg(feature = "llm-llama-cpp")]
+            LlmChoice::LlamaCpp { n_gpu_layers, .. } => {
+                let mut fallbacks: Vec<TargetRequest> = Vec::new();
+                // If the user already asked for GPU layers, prefer
+                // GPU paths. Otherwise stay on CPU (their explicit
+                // 0 means CPU-only).
+                if *n_gpu_layers > 0 {
+                    fallbacks.push(TargetRequest::Cuda {
+                        ordinal: None,
+                        opts: CudaTargetOpts::default(),
+                    });
+                    fallbacks.push(TargetRequest::Rocm {
+                        ordinal: None,
+                        opts: RocmTargetOpts::default(),
+                    });
+                }
+                // CPU partition. Reserve 4 cores when we have ≥8
+                // logical CPUs; 2 on smaller machines so VAD/STT/TTS
+                // still get something. The `min` is what we'll
+                // tolerate; `prefer` is the nice-to-have.
+                let total = host.cpu_topology.allocatable_ids.len();
+                let prefer = if total >= 8 {
+                    4
+                } else if total >= 4 {
+                    2
+                } else {
+                    1
+                };
+                fallbacks.push(TargetRequest::DedicatedCpu {
+                    min: 1,
+                    prefer,
+                });
+                WorkloadPreference {
+                    workload: WorkloadKind::Llm,
+                    qos: QosClass::Throughput,
+                    fallbacks,
+                }
+            }
+        }
+    }
+
+    /// Mutate this choice's config to honour the granted allocation.
+    /// Called BEFORE `build()` so the construction call uses the
+    /// allotted thread count / GPU device. No-op for the mock.
+    pub fn apply_allocation(
+        &mut self,
+        #[allow(unused_variables)] alloc: &crate::runtime::Allocation,
+    ) -> Result<()> {
+        match self {
+            LlmChoice::Mock { .. } => Ok(()),
+            #[cfg(feature = "llm-llama-cpp")]
+            LlmChoice::LlamaCpp {
+                threads,
+                n_gpu_layers,
+                ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                match &alloc.target {
+                    ComputeTargetId::CpuCores { ids, .. } => {
+                        *threads = ids.len() as i32;
+                    }
+                    ComputeTargetId::CudaDevice { .. }
+                    | ComputeTargetId::RocmDevice { .. } => {
+                        // GPU allocation: keep whatever n_gpu_layers
+                        // the user set (or default to "all" if they
+                        // left it at 0 + we got a GPU).
+                        if *n_gpu_layers == 0 {
+                            *n_gpu_layers = 99;
+                        }
+                        // Helper-thread count (CPU-side dispatch +
+                        // sampler) — leave llama.cpp's default for
+                        // GPU mode unless the alloc explicitly
+                        // included CPU helper cores.
+                    }
+                    other => {
+                        log::warn!(
+                            "llm: allocator returned unsupported target {other:?} \
+                             — keeping configured threads={threads}"
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn build(&self, resolver: &ModelResolver) -> Result<LlmBackend> {
         // `resolver` is only consulted by feature-gated backends;
         // silence the warning on builds that compile none of them.

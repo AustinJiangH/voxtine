@@ -604,12 +604,22 @@ impl WhisperOnnxEngine {
         // is compiled in or the EP fails to initialise — see
         // `inference::ort_ep`.
         use crate::inference::ort_ep::apply_execution_providers;
-        let encoder = apply_execution_providers(Session::builder()?)?
-            .commit_from_file(&encoder_path)
-            .with_context(|| format!("failed to load encoder {encoder_path:?}"))?;
-        let decoder = apply_execution_providers(Session::builder()?)?
-            .commit_from_file(&decoder_path)
-            .with_context(|| format!("failed to load decoder {decoder_path:?}"))?;
+        let intra = config.intra_op_threads;
+        let mk_session = |path: &std::path::Path| -> Result<Session> {
+            let mut sb = apply_execution_providers(Session::builder()?)?;
+            if let Some(n) = intra {
+                sb = sb
+                    .with_intra_threads(n.max(1))
+                    .map_err(|e| anyhow::anyhow!("failed to set whisper intra_op_num_threads={n}: {e}"))?;
+            }
+            sb.commit_from_file(path)
+                .with_context(|| format!("failed to load whisper session {path:?}"))
+        };
+        if let Some(n) = intra {
+            log::info!("WhisperOnnxEngine: session intra_op_num_threads={}", n.max(1));
+        }
+        let encoder = mk_session(&encoder_path)?;
+        let decoder = mk_session(&decoder_path)?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer.json: {e}"))?;
 
@@ -1212,7 +1222,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: String::new(),
             sample_rate: 0,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1225,7 +1235,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: "definitely/does/not/exist".to_string(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1421,7 +1431,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         let mut engine =
@@ -1485,7 +1495,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         let mut engine =
@@ -1604,7 +1614,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         let mut engine = WhisperOnnxEngine::new(cfg).expect("engine constructs");

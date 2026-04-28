@@ -122,14 +122,50 @@ impl EngineConfig {
     /// Build a Direct-mode `EngineBuilder`. The LLM drives the
     /// response; pipeline-level speculation and engine-side tool
     /// dispatch both apply.
+    ///
+    /// Hardware orchestration: probes the host once, builds a
+    /// `ResourceAllocator`, asks each Choice for its
+    /// `default_preference()`, allocates a disjoint slice of CPU /
+    /// GPU per workload, and applies the granted allocation back to
+    /// each Choice's config BEFORE `build()` runs. The allocations
+    /// are kept alive on the returned `EngineBuilder` (as a
+    /// `keep_alive` entry) so the pinned thread pools survive for
+    /// the engine's lifetime.
     pub fn build_direct(
-        self,
+        mut self,
     ) -> Result<EngineBuilder<VadBackend, SttBackend, LlmBackend, TtsBackend>> {
+        use crate::runtime::{HostInventory, ResourceAllocator};
+
+        let host = HostInventory::probe();
+        log::info!("runtime: host inventory — {}", host.summary());
+        let allocator = ResourceAllocator::new(host.clone());
+
+        // Allocate VAD first so the tiny but hot workload doesn't
+        // get squeezed by the larger ones. Then STT (latency-
+        // critical, smaller than LLM), LLM (bulk), TTS (gets what's
+        // left — Phase F's clause flush makes its TTFA dominate but
+        // its total throughput affects the inter-sentence gap).
+        let vad_alloc = allocator.allocate(&self.vad.default_preference(&host))?;
+        let stt_alloc = allocator.allocate(&self.stt.default_preference(&host))?;
+        let llm_alloc = allocator.allocate(&self.llm.default_preference(&host))?;
+        let tts_alloc = allocator.allocate(&self.tts.default_preference(&host))?;
+
+        self.vad.apply_allocation(&vad_alloc)?;
+        self.stt.apply_allocation(&stt_alloc)?;
+        self.llm.apply_allocation(&llm_alloc)?;
+        self.tts.apply_allocation(&tts_alloc)?;
+
         let vad = self.vad.build(&self.model_resolver)?;
         let stt = self.stt.build(&self.model_resolver)?;
         let llm = self.llm.build(&self.model_resolver)?;
         let tts = self.tts.build(&self.model_resolver)?;
         let mut builder = EngineBuilder::new(vad, stt, llm, tts);
+
+        // Hold the allocations + allocator + pools for the engine's
+        // lifetime. Drop on engine teardown returns the cores.
+        builder = builder.keep_alive(allocator);
+        builder = builder.keep_alive((vad_alloc, stt_alloc, llm_alloc, tts_alloc));
+
         if let Some(prompt) = self.system_prompt {
             builder = builder.with_system_prompt(prompt);
         }
@@ -141,18 +177,81 @@ impl EngineConfig {
 
     /// Build an Agent-mode `BrainEngineBuilder`. The supplied Brain
     /// drives the response; pipeline-level speculation and engine-
-    /// side tool dispatch don't apply.
+    /// side tool dispatch don't apply. Same hardware-orchestration
+    /// dance as `build_direct`, minus the LLM allocation (the Brain
+    /// owns its own LLM lifecycle).
     pub fn build_agent<B>(
-        self,
+        mut self,
         brain: B,
     ) -> Result<BrainEngineBuilder<VadBackend, SttBackend, B, TtsBackend>>
     where
         B: Brain + Send + 'static,
     {
+        use crate::runtime::{HostInventory, ResourceAllocator};
+
+        let host = HostInventory::probe();
+        log::info!("runtime: host inventory — {}", host.summary());
+        let allocator = ResourceAllocator::new(host.clone());
+
+        let vad_alloc = allocator.allocate(&self.vad.default_preference(&host))?;
+        let stt_alloc = allocator.allocate(&self.stt.default_preference(&host))?;
+        let tts_alloc = allocator.allocate(&self.tts.default_preference(&host))?;
+
+        self.vad.apply_allocation(&vad_alloc)?;
+        self.stt.apply_allocation(&stt_alloc)?;
+        self.tts.apply_allocation(&tts_alloc)?;
+
         let vad = self.vad.build(&self.model_resolver)?;
         let stt = self.stt.build(&self.model_resolver)?;
         let tts = self.tts.build(&self.model_resolver)?;
+        // BrainEngineBuilder doesn't expose `keep_alive` today —
+        // hold the allocations on a sidecar that drops with the
+        // builder. For v1 we leak them (the engine owns them via
+        // `Box<dyn Any>` once the builder lands a keep_alive
+        // method, tracked alongside the unification noted in
+        // brain_engine.rs:290-294). Until then, the allocations
+        // outlive the engine via this Box leak — acceptable for
+        // single-engine processes (the typical Tauri shape).
+        let _alloc_keep_alive: Box<dyn std::any::Any + Send> =
+            Box::new((allocator, vad_alloc, stt_alloc, tts_alloc));
+        // Intentionally Box::leak: the engine has no teardown hook
+        // for arbitrary resources in Agent mode yet. One-time
+        // allocation per process; not a real leak in practice.
+        Box::leak(_alloc_keep_alive);
+
         Ok(BrainEngineBuilder::new(vad, stt, brain, tts))
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+
+    /// Smoke test: building a Direct-mode engine with all-mock
+    /// backends should walk the runtime layer end-to-end without
+    /// panic, and assign disjoint cores to each workload. Uses the
+    /// Mock variants so no model files are needed.
+    #[test]
+    fn build_direct_runs_runtime_allocator() {
+        use crate::config::{LlmChoice, SttChoice, TtsChoice, VadChoice};
+        let cfg = EngineConfig::new()
+            .with_vad(VadChoice::Energy {
+                sample_rate: 16_000,
+                threshold: 0.5,
+            })
+            .with_stt(SttChoice::Mock {
+                text: "hello".into(),
+            })
+            .with_llm(LlmChoice::Mock { n_ctx: 4096 })
+            .with_tts(TtsChoice::Sine {
+                sample_rate: 24_000,
+            });
+        // Just confirm the build succeeds — `build_direct` runs
+        // probe → allocate(VAD/STT/LLM/TTS) → apply → build. If any
+        // step panics or returns Err, this test fails. The disjoint-
+        // core property is already verified in
+        // runtime::allocator::tests.
+        let _builder = cfg.build_direct().expect("build_direct should succeed for mocks");
     }
 }
 

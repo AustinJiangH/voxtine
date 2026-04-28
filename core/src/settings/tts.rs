@@ -64,6 +64,11 @@ pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<T
                     speed: 1.0,
                     british_english: false,
                     max_phrase_chars: s.max_phrase_chars,
+                    // Filled in by `EngineConfig::build_direct` after
+                    // the runtime allocator decides — leave `None`
+                    // here so the settings layer doesn't lock in a
+                    // value the runtime might want to override.
+                    intra_op_threads: None,
                 })
             }
             #[cfg(not(feature = "tts-kokoro"))]

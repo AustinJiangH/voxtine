@@ -149,6 +149,16 @@ tracing.workspace = true
 serde_json = { workspace = true, optional = true }
 
 cpal = "0.15"
+# Hardware orchestration deps. `num_cpus` for physical/logical core
+# counts (cross-platform, no_std-friendly, ~zero compile cost).
+# `core_affinity` for thread pinning on Linux/Windows/macOS — Apple
+# Silicon ignores the call (documented), so the abstraction degrades
+# to QoS hint there. See `core/src/runtime/`.
+num_cpus = "1.16"
+core_affinity = "0.8"
+# `thiserror` for the `AllocationError` enum's Display + Error impls.
+# Tiny dep, no compile-time hit beyond a derive macro.
+thiserror = "1.0"
 # whisper.cpp backend (gated behind `stt-whisper-cpp`). Optional to keep
 # ggml out of the default binary so `llm-llama-cpp` links cleanly.
 whisper-rs = { version = "0.16.0", optional = true }

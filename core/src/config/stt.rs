@@ -118,10 +118,78 @@ pub enum SttChoice {
         /// happens via the shared `ort` environment, not per engine.
         use_gpu: bool,
         initial_prompt: Option<String>,
+        /// Cap ORT's intra-op pool. `None` = library default. Wired
+        /// by `runtime::ResourceAllocator` via `apply_allocation`.
+        intra_op_threads: Option<usize>,
     },
 }
 
 impl SttChoice {
+    /// Default hardware preference. Whisper-ONNX likes 2 cores —
+    /// the encoder is the heavy step, fits well in two-thread intra-
+    /// op parallelism without GPU dispatch overhead.
+    pub fn default_preference(
+        &self,
+        host: &crate::runtime::HostInventory,
+    ) -> crate::runtime::WorkloadPreference {
+        use crate::runtime::{
+            DmlTargetOpts, QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
+        };
+        match self {
+            SttChoice::Mock { .. } => {
+                WorkloadPreference::pinned_cpu(WorkloadKind::Stt, 1)
+            }
+            #[cfg(feature = "stt-whisper-cpp")]
+            SttChoice::WhisperCpp { .. } => WorkloadPreference {
+                workload: WorkloadKind::Stt,
+                qos: QosClass::Latency,
+                fallbacks: vec![TargetRequest::DedicatedCpu { min: 1, prefer: 2 }],
+            },
+            #[cfg(feature = "stt-whisper-onnx")]
+            SttChoice::WhisperOnnx { .. } => {
+                let total = host.cpu_topology.allocatable_ids.len();
+                let prefer = if total >= 6 { 2 } else { 1 };
+                WorkloadPreference {
+                    workload: WorkloadKind::Stt,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![
+                        TargetRequest::DirectMl {
+                            ordinal: None,
+                            opts: DmlTargetOpts {
+                                serialise_run: true,
+                            },
+                        },
+                        TargetRequest::DedicatedCpu { min: 1, prefer },
+                    ],
+                }
+            }
+        }
+    }
+
+    /// Mutate this choice's config. For Whisper-ONNX: stores the
+    /// CPU-allotted thread count on the `intra_op_threads` field,
+    /// read at session-build time.
+    pub fn apply_allocation(
+        &mut self,
+        alloc: &crate::runtime::Allocation,
+    ) -> Result<()> {
+        match self {
+            SttChoice::Mock { .. } => Ok(()),
+            #[cfg(feature = "stt-whisper-cpp")]
+            SttChoice::WhisperCpp { .. } => Ok(()),
+            #[cfg(feature = "stt-whisper-onnx")]
+            SttChoice::WhisperOnnx {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                if let ComputeTargetId::CpuCores { ids, .. } = &alloc.target {
+                    *intra_op_threads = Some(ids.len().max(1));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn build(&self, resolver: &ModelResolver) -> Result<SttBackend> {
         // `resolver` is only consulted by feature-gated real backends;
         // silence the warning under --no-default-features where only
@@ -152,6 +220,7 @@ impl SttChoice {
                 sample_rate,
                 use_gpu,
                 initial_prompt,
+                intra_op_threads,
             } => {
                 let resolved = resolver.resolve(model)?;
                 let engine = WhisperOnnxEngine::new(SttConfig {
@@ -159,6 +228,7 @@ impl SttChoice {
                     sample_rate: *sample_rate,
                     use_gpu: *use_gpu,
                     initial_prompt: initial_prompt.clone(),
+                    intra_op_threads: *intra_op_threads,
                 })?;
                 Ok(SttBackend::WhisperOnnx(Box::new(engine)))
             }
@@ -192,7 +262,7 @@ mod tests {
         let choice = SttChoice::WhisperCpp {
             model: "nonexistent.bin".into(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());
@@ -208,7 +278,7 @@ mod tests {
         let choice = SttChoice::WhisperOnnx {
             model: "nonexistent-onnx-dir".into(),
             sample_rate: 16_000,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());
@@ -220,7 +290,7 @@ mod tests {
         let choice = SttChoice::WhisperOnnx {
             model: "any.onnx".into(),
             sample_rate: 0,
-            use_gpu: false,
+            use_gpu: false, intra_op_threads: None,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());

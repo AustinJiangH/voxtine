@@ -123,6 +123,12 @@ pub enum TtsChoice {
         /// Force-split intra-clause inputs longer than this (chars).
         /// See `KokoroConfig::max_phrase_chars` for tuning notes.
         max_phrase_chars: usize,
+        /// ORT `intra_op_num_threads` for the Kokoro session.
+        /// `None` = library default (typically physical core count,
+        /// which is what gives us the contention we're trying to
+        /// fix). Wired from `runtime::Allocation` via
+        /// `apply_allocation`.
+        intra_op_threads: Option<usize>,
     },
     /// Apple-MLX-backed Kokoro. Same fields as `Kokoro` (model and
     /// voice files share the on-disk layout); the runtime is the
@@ -141,6 +147,86 @@ pub enum TtsChoice {
 }
 
 impl TtsChoice {
+    /// Default hardware preference for this TTS choice. See
+    /// [[2026-04-27 Hardware Resource Orchestration]] § Worked
+    /// examples for the rationale per backend.
+    pub fn default_preference(
+        &self,
+        host: &crate::runtime::HostInventory,
+    ) -> crate::runtime::WorkloadPreference {
+        use crate::runtime::{
+            DmlTargetOpts, QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
+        };
+        match self {
+            TtsChoice::Sine { .. } => {
+                WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1)
+            }
+            #[cfg(feature = "tts-piper")]
+            TtsChoice::Piper { .. } => WorkloadPreference {
+                workload: WorkloadKind::Tts,
+                qos: QosClass::Latency,
+                fallbacks: vec![TargetRequest::DedicatedCpu { min: 1, prefer: 1 }],
+            },
+            #[cfg(feature = "tts-kokoro")]
+            TtsChoice::Kokoro { .. } => {
+                let total = host.cpu_topology.allocatable_ids.len();
+                let prefer_cpu = if total >= 8 { 2 } else { 1 };
+                WorkloadPreference {
+                    workload: WorkloadKind::Tts,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![
+                        TargetRequest::AnyGpu { min_vram_mb: 512 },
+                        TargetRequest::DirectMl {
+                            ordinal: None,
+                            opts: DmlTargetOpts {
+                                serialise_run: true,
+                            },
+                        },
+                        TargetRequest::DedicatedCpu {
+                            min: 1,
+                            prefer: prefer_cpu,
+                        },
+                    ],
+                }
+            }
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsChoice::KokoroMlx { .. } => WorkloadPreference {
+                workload: WorkloadKind::Tts,
+                qos: QosClass::Latency,
+                fallbacks: vec![TargetRequest::AppleCoreML {
+                    units: crate::runtime::AppleComputeUnits::All,
+                    opts: crate::runtime::CoreMlOpts::default(),
+                }],
+            },
+        }
+    }
+
+    /// Mutate this choice's config to honour the granted allocation.
+    /// Currently records the CPU thread count for Kokoro (used at
+    /// session-build time via `SessionBuilder::with_intra_threads`).
+    pub fn apply_allocation(
+        &mut self,
+        alloc: &crate::runtime::Allocation,
+    ) -> Result<()> {
+        match self {
+            TtsChoice::Sine { .. } => Ok(()),
+            #[cfg(feature = "tts-piper")]
+            TtsChoice::Piper { .. } => Ok(()),
+            #[cfg(feature = "tts-kokoro")]
+            TtsChoice::Kokoro {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                if let ComputeTargetId::CpuCores { ids, .. } = &alloc.target {
+                    *intra_op_threads = Some(ids.len().max(1));
+                }
+                Ok(())
+            }
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsChoice::KokoroMlx { .. } => Ok(()),
+        }
+    }
+
     pub fn build(&self, resolver: &ModelResolver) -> Result<TtsBackend> {
         // `resolver` is only consulted by feature-gated real backends;
         // silence the warning under builds that compile none of them.
@@ -175,6 +261,7 @@ impl TtsChoice {
                 speed,
                 british_english,
                 max_phrase_chars,
+                intra_op_threads,
             } => {
                 let model_path = resolver.resolve(model)?;
                 let voices_resolved = match voices_dir {
@@ -188,6 +275,7 @@ impl TtsChoice {
                     speed: *speed,
                     british_english: *british_english,
                     max_phrase_chars: *max_phrase_chars,
+                    intra_op_threads: *intra_op_threads,
                 };
                 let engine = KokoroTts::new(cfg)?;
                 Ok(TtsBackend::Kokoro(Box::new(engine)))

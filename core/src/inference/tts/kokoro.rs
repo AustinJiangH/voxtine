@@ -109,6 +109,12 @@ pub struct KokoroConfig {
     ///   * 120 was the legacy default; left it as the floor that
     ///     "doesn't really help" for callers porting old configs.
     pub max_phrase_chars: usize,
+    /// Cap ORT's intra-op thread pool for this session. `None` =
+    /// library default. Wired by the runtime layer's
+    /// `ResourceAllocator` so Kokoro and llama.cpp don't both ask
+    /// for `num_physical_cores` and thrash the cache.
+    /// See [[2026-04-27 Hardware Resource Orchestration]].
+    pub intra_op_threads: Option<usize>,
 }
 
 /// Default for `KokoroConfig::max_phrase_chars`. Mirrored in
@@ -125,6 +131,7 @@ impl Default for KokoroConfig {
             speed: 1.0,
             british_english: false,
             max_phrase_chars: DEFAULT_MAX_PHRASE_CHARS,
+            intra_op_threads: None,
         }
     }
 }
@@ -320,7 +327,14 @@ impl KokoroTts {
             voice_path
         );
 
-        let session = crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?
+        let mut sb = crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?;
+        if let Some(n) = config.intra_op_threads {
+            sb = sb
+                .with_intra_threads(n.max(1))
+                .map_err(|e| anyhow::anyhow!("failed to set kokoro intra_op_num_threads={n}: {e}"))?;
+            log::info!("KokoroTts: session intra_op_num_threads={}", n.max(1));
+        }
+        let session = sb
             .commit_from_file(&onnx_path)
             .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))?;
 

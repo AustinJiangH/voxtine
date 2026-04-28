@@ -68,6 +68,43 @@ pub fn apply_execution_providers(builder: SessionBuilder) -> Result<SessionBuild
         .map_err(|e| anyhow!("failed to register ORT execution providers: {e}"))
 }
 
+/// Apply execution providers AND honor a runtime `Allocation`.
+///
+/// On a CPU allocation, sets `intra_op_num_threads` to the allotted
+/// thread count so this session's ORT pool doesn't oversubscribe
+/// the cores assigned to other workloads. On a GPU allocation, the
+/// thread count knob doesn't apply — the EP runs on its own
+/// dispatch queue.
+///
+/// Use this from any session-build site that has access to a
+/// `runtime::Allocation`. The EP-only `apply_execution_providers`
+/// stays as a no-allocation fallback for code paths that haven't
+/// been threaded through the runtime yet.
+pub fn apply_allocation_to_session(
+    builder: SessionBuilder,
+    allocation: &crate::runtime::Allocation,
+) -> Result<SessionBuilder> {
+    use crate::runtime::ComputeTargetId;
+
+    let mut builder = apply_execution_providers(builder)?;
+
+    if let ComputeTargetId::CpuCores { ids, .. } = &allocation.target {
+        let n = ids.len().max(1);
+        // ort 2.0-rc.12: `with_intra_threads` consumes self,
+        // returns `Result<SessionBuilder>`. The ergonomics in this
+        // crate version differ from upstream ORT C# — propagate.
+        builder = builder
+            .with_intra_threads(n)
+            .map_err(|e| anyhow!("failed to set intra_op_num_threads={n}: {e}"))?;
+        log::info!(
+            "ort_ep: session intra_op_num_threads={n} (allocated {} core(s))",
+            ids.len(),
+        );
+    }
+
+    Ok(builder)
+}
+
 #[cfg(any(feature = "gpu-directml", feature = "gpu-coreml"))]
 fn ep_names() -> String {
     let mut names: Vec<&'static str> = Vec::new();
