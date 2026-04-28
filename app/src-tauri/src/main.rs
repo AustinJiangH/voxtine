@@ -78,12 +78,24 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     guard
 }
 
-/// Raise the process to `HIGH_PRIORITY_CLASS` on Windows. No-op on
-/// other platforms. Two effects on Windows:
-///   1. The OS scheduler gives us more CPU time during contention.
-///   2. Windows' EcoQoS / "efficiency mode" background-throttling —
-///      enabled by default for processes the OS thinks are
-///      background — is bypassed for HIGH+ priority processes.
+/// Raise the process to `ABOVE_NORMAL_PRIORITY_CLASS` on Windows.
+/// No-op on other platforms.
+///
+/// Why ABOVE_NORMAL and not HIGH:
+/// HIGH was the first attempt and it worked too well — under
+/// inference load (8 worker threads pegged), HIGH-priority threads
+/// preempt NORMAL-priority ones aggressively, including Tauri's
+/// IPC-to-webview event forwarder. Symptom: audio plays out of
+/// the speaker BEFORE the corresponding text appears in the UI,
+/// because the `LlmSentence` broadcast queues up while the engine
+/// hogs the CPU. CPAL/WASAPI audio is MMCSS-prioritised so it's
+/// fine; the webview pipe isn't.
+///
+/// ABOVE_NORMAL still bypasses Windows' EcoQoS / "efficiency mode"
+/// background-throttling (the original goal — keep boost clocks
+/// high on Surface tablets), but doesn't aggressively preempt
+/// other normal-priority work. UI thread + audio + engine all
+/// coexist.
 ///
 /// On macOS / Linux there's no equivalent that makes sense as a
 /// blanket process-wide knob (per-thread QoS classes / setpriority
@@ -94,17 +106,21 @@ fn boost_process_priority() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
+            GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
         };
         // SAFETY: GetCurrentProcess returns a pseudo-handle that's
         // always valid for the calling process; SetPriorityClass is
         // a single FFI call with no aliasing concerns.
-        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+        let ok = unsafe {
+            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)
+        };
         if ok != 0 {
-            tracing::info!("voixtin: process priority raised to HIGH_PRIORITY_CLASS");
+            tracing::info!(
+                "voixtin: process priority raised to ABOVE_NORMAL_PRIORITY_CLASS"
+            );
         } else {
             tracing::warn!(
-                "voixtin: SetPriorityClass(HIGH) failed — process stays at default priority"
+                "voixtin: SetPriorityClass(ABOVE_NORMAL) failed — process stays at default priority"
             );
         }
     }
