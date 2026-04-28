@@ -2,13 +2,13 @@
 //!
 //! Concrete backends live in sibling modules gated by Cargo features:
 //!
-//! * [`crate::inference::stt_whisper_cpp`] — whisper.cpp (via the
-//!   `whisper-rs` crate). Opt-in via the `stt-whisper-cpp` feature.
+//! * [`crate::inference::architectures::whisper::runtime_cpp`] — whisper.cpp (via the
+//!   `whisper-rs` crate). Opt-in via the `arch-whisper-cpp` feature.
 //!   Ships a private copy of ggml and therefore **cannot coexist**
-//!   with `llm-llama-cpp` in the same binary.
-//! * [`crate::inference::stt_whisper_onnx`] — Whisper running on the
+//!   with `arch-llama-cpp` in the same binary.
+//! * [`crate::inference::architectures::whisper::runtime_onnx`] — Whisper running on the
 //!   ONNX Runtime we already use for Silero VAD. Default-on via the
-//!   `stt-whisper-onnx` feature. No ggml, so it composes with any LLM
+//!   `arch-whisper-onnx` feature. No ggml, so it composes with any LLM
 //!   backend. Currently a skeleton; see that module for what's
 //!   outstanding.
 

@@ -40,7 +40,7 @@
 //!   the pipeline observes the closed result channel and stops cleanly
 //!   instead of hanging.
 
-use crate::inference::stt::SttProvider;
+use crate::inference::traits::SttProvider;
 use crate::media::AudioFrame;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -264,7 +264,7 @@ pub async fn run<S: SttProvider + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::stt::Transcript;
+    use crate::inference::traits::Transcript;
     use anyhow::Result;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

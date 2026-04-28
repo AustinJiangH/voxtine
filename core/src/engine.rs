@@ -15,9 +15,9 @@ use crate::audio::{
 };
 use crate::media::AudioFrame;
 use crate::event::EngineEvent;
-use crate::inference::llm::LlmProvider;
-use crate::inference::stt::SttProvider;
-use crate::inference::tts::TtsProvider;
+use crate::inference::traits::LlmProvider;
+use crate::inference::traits::SttProvider;
+use crate::inference::traits::TtsProvider;
 use crate::pipeline::{
     ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, TurnMetrics,
 };
@@ -448,16 +448,16 @@ where
         // OpenVINO when they ship). Errors are logged but not fatal —
         // worst case the first turn pays the cold cost.
         #[cfg(feature = "mcp")]
-        let prime_tools: Vec<crate::inference::llm::ToolDef> = mcp_dispatcher
+        let prime_tools: Vec<crate::inference::traits::ToolDef> = mcp_dispatcher
             .as_ref()
             .map(|d| d.tool_defs().to_vec())
             .unwrap_or_default();
         #[cfg(not(feature = "mcp"))]
-        let prime_tools: Vec<crate::inference::llm::ToolDef> = Vec::new();
+        let prime_tools: Vec<crate::inference::traits::ToolDef> = Vec::new();
         let should_prime = composed_prompt.is_some() || !prime_tools.is_empty();
         if should_prime {
-            let prime_request = crate::inference::llm::GenerationRequest {
-                messages: vec![crate::inference::llm::Message::user("hello")],
+            let prime_request = crate::inference::traits::GenerationRequest {
+                messages: vec![crate::inference::traits::Message::user("hello")],
                 system_prompt: composed_prompt.clone(),
                 sampling: Default::default(),
                 max_tokens: Some(1),
@@ -1431,9 +1431,9 @@ mod tests {
     use super::*;
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
-    use crate::inference::llm::{LlmEvent, LlmProvider};
-    use crate::inference::stt::{SttProvider, Transcript};
-    use crate::inference::tts::{ChunkedSineTts, SineToneTts};
+    use crate::inference::traits::{LlmEvent, LlmProvider};
+    use crate::inference::traits::{SttProvider, Transcript};
+    use crate::inference::traits::{ChunkedSineTts, SineToneTts};
     use crate::media::{AudioFrame, TokenFrame};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex as StdMutex;
@@ -1499,8 +1499,8 @@ mod tests {
 
     struct CannedLlm;
     impl LlmProvider for CannedLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
-            crate::inference::llm::Capabilities {
+        fn capabilities(&self) -> crate::inference::traits::Capabilities {
+            crate::inference::traits::Capabilities {
                 backend: "canned-test",
                 model_name: "CannedLlm".into(),
                 context_length: 0,
@@ -1510,7 +1510,7 @@ mod tests {
         }
         fn generate_stream(
             &mut self,
-            _request: crate::inference::llm::GenerationRequest,
+            _request: crate::inference::traits::GenerationRequest,
             tx: mpsc::Sender<LlmEvent>,
             _abort: Arc<AtomicBool>,
         ) -> Result<()> {
@@ -1522,7 +1522,7 @@ mod tests {
                     .await
                     .ok();
                 tx.send(LlmEvent::Finished {
-                    reason: crate::inference::llm::FinishReason::EndOfStream,
+                    reason: crate::inference::traits::FinishReason::EndOfStream,
                 })
                 .await
                 .ok();
@@ -1986,8 +1986,8 @@ mod tests {
             reset_count: Arc<StdMutex<usize>>,
         }
         impl LlmProvider for ResetTrackingLlm {
-            fn capabilities(&self) -> crate::inference::llm::Capabilities {
-                crate::inference::llm::Capabilities {
+            fn capabilities(&self) -> crate::inference::traits::Capabilities {
+                crate::inference::traits::Capabilities {
                     backend: "reset-tracking-test",
                     model_name: "ResetTrackingLlm".into(),
                     context_length: 0,
@@ -1997,14 +1997,14 @@ mod tests {
             }
             fn generate_stream(
                 &mut self,
-                _request: crate::inference::llm::GenerationRequest,
+                _request: crate::inference::traits::GenerationRequest,
                 tx: mpsc::Sender<LlmEvent>,
                 _abort: Arc<AtomicBool>,
             ) -> Result<()> {
                 tokio::spawn(async move {
                     tx.send(LlmEvent::Token(TokenFrame::now("ok"))).await.ok();
                     tx.send(LlmEvent::Finished {
-                        reason: crate::inference::llm::FinishReason::EndOfStream,
+                        reason: crate::inference::traits::FinishReason::EndOfStream,
                     })
                     .await
                     .ok();

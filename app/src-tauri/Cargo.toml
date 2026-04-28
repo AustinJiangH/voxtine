@@ -14,10 +14,10 @@ tauri-build = "2.0.0-rc"
 # MCP for tool calls, and serde for forwarding `EngineEvent` payloads
 # to the webview via Tauri's IPC.
 voixtin-core = { path = "../../core", features = [
-    "stt-whisper-onnx",
-    "llm-llama-cpp",
-    "tts-kokoro",
-    "tts-piper",
+    "arch-whisper-onnx",
+    "arch-llama-cpp",
+    "arch-kokoro",
+    "arch-piper",
     "mcp",
     "serde",
 ] }

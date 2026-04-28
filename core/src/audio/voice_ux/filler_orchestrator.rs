@@ -236,7 +236,7 @@ impl FillerOrchestrator {
 /// the TTS provider moves into the worker task. Phrases that synthesise
 /// to zero samples are skipped (don't bother the orchestrator with
 /// silent "phrases").
-pub fn prerender_phrases<T: crate::inference::tts::TtsProvider>(
+pub fn prerender_phrases<T: crate::inference::traits::TtsProvider>(
     tts: &mut T,
     phrases: &[String],
     sink_rate: u32,
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn prerender_produces_one_bank_entry_per_nonempty_phrase() {
-        use crate::inference::tts::SineToneTts;
+        use crate::inference::traits::SineToneTts;
         let mut tts = SineToneTts::new(16_000);
         let phrases = vec![
             "hmm".to_string(),
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn prerender_resamples_when_sink_rate_differs() {
-        use crate::inference::tts::SineToneTts;
+        use crate::inference::traits::SineToneTts;
         let mut tts = SineToneTts::new(16_000);
         let bank = prerender_phrases(&mut tts, &["hi there".to_string()], 48_000);
         assert_eq!(bank.phrases.len(), 1);

@@ -11,10 +11,10 @@
 //! Backends shipped today:
 //!
 //! * `SineToneTts` / `ChunkedSineTts` — always available, no model.
-//! * `PiperTts` (module [`super::tts_piper`]) — gated behind the
-//!   `tts-piper` Cargo feature. Runs a Piper (`rhasspy/piper`) ONNX
-//!   voice through `ort`, supports voices whose config declares
-//!   `phoneme_type == "text"`.
+//! * `PiperTts` (module [`crate::inference::architectures::piper`]) —
+//!   gated behind the `arch-piper` Cargo feature. Runs a Piper
+//!   (`rhasspy/piper`) ONNX voice through `ort`, supports voices whose
+//!   config declares `phoneme_type == "text"`.
 
 use crate::media::AudioFrame;
 use anyhow::Result;

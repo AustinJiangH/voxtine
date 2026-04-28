@@ -1,6 +1,6 @@
 //! Kokoro-on-ONNX TTS backend.
 //!
-//! Gated behind the `tts-kokoro` Cargo feature. Uses `ort` (already in
+//! Gated behind the `arch-kokoro` Cargo feature. Uses `ort` (already in
 //! the tree for Silero VAD + ONNX Whisper + Piper) + `misaki-rs`
 //! (pure-Rust grapheme-to-phoneme; we deliberately disable its optional
 //! `espeak` feature so we don't re-introduce the native-C dep the rest
@@ -8,7 +8,7 @@
 //!
 //! # Why Kokoro
 //!
-//! The existing [`super::tts_piper`] backend only supports Piper voices
+//! The existing [`super::piper`] backend only supports Piper voices
 //! whose `phoneme_type == "text"` — a single obscure Ukrainian voice at
 //! the time of writing. Feeding that voice English produces
 //! unrecognisable audio (every ASCII letter is outside its Cyrillic
@@ -48,9 +48,9 @@
 //!
 //! Output: a single f32 tensor of shape `(1, samples)` at **24 000 Hz**.
 
-#![cfg(feature = "tts-kokoro")]
+#![cfg(feature = "arch-kokoro")]
 
-use crate::inference::tts::TtsProvider;
+use crate::inference::traits::TtsProvider;
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -378,7 +378,7 @@ impl KokoroTts {
             Ok(_) => {
                 tracing::info!(
                     ms = warmup_started.elapsed().as_millis() as u64,
-                    "tts-kokoro: warmup complete"
+                    "arch-kokoro: warmup complete"
                 );
             }
             Err(e) => {
@@ -387,7 +387,7 @@ impl KokoroTts {
                 // the same error if there's a problem.
                 tracing::warn!(
                     error = %e,
-                    "tts-kokoro: warmup synth failed (engine still usable, first real call will re-try)"
+                    "arch-kokoro: warmup synth failed (engine still usable, first real call will re-try)"
                 );
             }
         }
@@ -406,7 +406,7 @@ impl KokoroTts {
         let phonemes = match self.g2p.g2p(text) {
             Ok((p, _tokens)) => p,
             Err(e) => {
-                tracing::warn!(error = %e, preview = preview(text).as_str(), "tts-kokoro: misaki g2p failed");
+                tracing::warn!(error = %e, preview = preview(text).as_str(), "arch-kokoro: misaki g2p failed");
                 return Vec::new();
             }
         };
@@ -440,7 +440,7 @@ impl KokoroTts {
         if ids.len() <= 2 {
             tracing::debug!(
                 preview = preview(text).as_str(),
-                "tts-kokoro: no phonemes resolved, returning empty frame"
+                "arch-kokoro: no phonemes resolved, returning empty frame"
             );
             return Ok(AudioFrame::new_mono(Vec::new(), KOKORO_SAMPLE_RATE));
         }
@@ -497,7 +497,7 @@ impl KokoroTts {
             samples = sample_n,
             audio_ms = audio_ms,
             ms = started_at.elapsed().as_millis() as u64,
-            "tts-kokoro: synthesized"
+            "arch-kokoro: synthesized"
         );
         Ok(AudioFrame::new_mono(samples, KOKORO_SAMPLE_RATE))
     }

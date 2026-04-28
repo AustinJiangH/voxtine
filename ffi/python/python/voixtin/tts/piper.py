@@ -1,7 +1,7 @@
 """Piper TTS backend — fast CPU synthesis.
 
 Not yet implemented. See the TTS design doc and the planned
-``feat/tts-piper-backend`` branch.
+``feat/arch-piper-backend`` branch.
 """
 
 

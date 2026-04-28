@@ -16,9 +16,9 @@
 use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
 use crate::inference::brain::Brain;
-use crate::inference::llm::FinishReason;
-use crate::inference::stt::SttProvider;
-use crate::inference::stt::worker::{self, SttCommand, SttResult};
+use crate::inference::traits::FinishReason;
+use crate::inference::traits::SttProvider;
+use crate::inference::workers::stt::{self as stt_worker, SttCommand, SttResult};
 use crate::media::{AudioFrame, TokenFrame};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
@@ -102,7 +102,7 @@ where
             .stt
             .take()
             .expect("BrainPipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
 
         loop {
             tokio::select! {
@@ -356,7 +356,7 @@ async fn spawn_brain_run<B: Brain + Send + 'static>(
     tokio::spawn(async move {
         let mut first_token_at: Option<Instant> = None;
         let mut first_sentence_at: Option<Instant> = None;
-        let mut accumulator = crate::inference::llm::SentenceAccumulator::new();
+        let mut accumulator = crate::inference::traits::SentenceAccumulator::new();
 
         while let Some(chunk) = chunk_rx.recv().await {
             if controller.generation() != turn_id {
@@ -470,7 +470,7 @@ const _: fn() = || {
 mod tests {
     use super::*;
     use crate::audio::vad::{VadDecision, VadProvider};
-    use crate::inference::stt::{SttProvider, Transcript};
+    use crate::inference::traits::{SttProvider, Transcript};
 
     struct ToggleVad {
         flip: bool,

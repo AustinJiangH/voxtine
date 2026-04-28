@@ -1,6 +1,6 @@
 //! Piper-on-ONNX TTS backend.
 //!
-//! Gated behind the `tts-piper` Cargo feature. Uses the same `ort`
+//! Gated behind the `arch-piper` Cargo feature. Uses the same `ort`
 //! crate already pulled in for Silero VAD + ONNX Whisper, so no new
 //! C++ toolchain requirements.
 //!
@@ -63,9 +63,9 @@
 //! chunk. That doesn't reduce synthesis time but does cut
 //! time-to-first-audio for multi-sentence inputs.
 
-#![cfg(feature = "tts-piper")]
+#![cfg(feature = "arch-piper")]
 
-use crate::inference::tts::TtsProvider;
+use crate::inference::traits::TtsProvider;
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -223,7 +223,7 @@ impl PiperTts {
         if phoneme_ids.is_empty() {
             tracing::debug!(
                 preview = preview(text).as_str(),
-                "tts-piper: no phonemes resolved, returning empty frame"
+                "arch-piper: no phonemes resolved, returning empty frame"
             );
             // Nothing to synthesise — return an empty frame rather
             // than submitting a zero-length input to the model, which
@@ -290,7 +290,7 @@ impl PiperTts {
             samples = sample_n,
             audio_ms = audio_ms,
             ms = started_at.elapsed().as_millis() as u64,
-            "tts-piper: synthesized"
+            "arch-piper: synthesized"
         );
         Ok(AudioFrame::new_mono(samples, self.sample_rate))
     }

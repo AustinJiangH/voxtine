@@ -1,18 +1,31 @@
-//! Inference backends — STT, TTS, LLM, and the high-level Brain.
+//! Inference layer — STT, TTS, LLM, and the high-level Brain.
 //!
-//! Each capability has its own subdirectory with a `provider.rs`
-//! defining the trait + shared types and one file per concrete
-//! backend. The `mod.rs` for each capability re-exports the trait
-//! types so callers can write `crate::inference::llm::LlmProvider`
-//! without caring whether the implementation lives in `llm/provider.rs`
-//! or `llm/llama_cpp.rs`.
+//! Organised in three layers:
 //!
-//! Adding a new backend: drop a file in the appropriate subdir,
-//! gate it behind a Cargo feature, register it in the subdir's
-//! `mod.rs`. No changes here required.
+//! * [`traits`] — the runtime-agnostic provider contracts the engine
+//!   consumes (`TtsProvider`, `SttProvider`, `LlmProvider`) plus the
+//!   shared value/config types (`Transcript`, `SttConfig`, `TtsConfig`,
+//!   message/event/sampling types). Always compiled.
+//! * [`runtimes`] — model-agnostic runtime wrappers reused across
+//!   architectures. Today: `llama_cpp` (handles any GGUF). Future:
+//!   `onnx` (extracted ORT session boilerplate), `mlx`.
+//! * [`architectures`] — per-architecture adapters that compose a
+//!   runtime with architecture-specific preprocessing (vocab, G2P,
+//!   mel spectrogram, etc.) and implement one of the provider traits.
+//!   Today: `kokoro`, `piper`, `whisper`.
+//!
+//! Plus [`workers`] for the long-running async wrappers (currently
+//! the STT worker that runs any `SttProvider` on the blocking pool),
+//! [`brain`] for the high-level orchestrator, and [`denoise`] for the
+//! audio-denoise pipeline.
+//!
+//! Adding a new architecture: drop a file in `architectures/`, gate it
+//! behind an `arch-*` Cargo feature, register it in
+//! `architectures/mod.rs`. No changes here required.
 
+pub mod architectures;
 pub mod brain;
 pub mod denoise;
-pub mod llm;
-pub mod stt;
-pub mod tts;
+pub mod runtimes;
+pub mod traits;
+pub mod workers;

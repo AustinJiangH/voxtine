@@ -1,9 +1,9 @@
 //! Whisper-on-ONNX STT backend.
 //!
-//! Gated behind the `stt-whisper-onnx` Cargo feature, which is on by
+//! Gated behind the `arch-whisper-onnx` Cargo feature, which is on by
 //! default. Uses the same `ort` crate already pulled in for Silero VAD,
 //! which means it **does not link ggml** and therefore composes with
-//! `llm-llama-cpp` in the same process — the problem `stt-whisper-cpp`
+//! `arch-llama-cpp` in the same process — the problem `arch-whisper-cpp`
 //! runs into on MSVC.
 //!
 //! # Model layout
@@ -41,9 +41,9 @@
 //! `transcribe` from a `spawn_blocking` task, so we don't touch tokio
 //! in this module.
 
-#![cfg(feature = "stt-whisper-onnx")]
+#![cfg(feature = "arch-whisper-onnx")]
 
-use crate::inference::stt::{SttConfig, SttProvider, Transcript};
+use crate::inference::traits::{SttConfig, SttProvider, Transcript};
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use ort::session::Session;
@@ -1467,7 +1467,7 @@ mod tests {
     ///
     /// ```bash
     /// VOIXTIN_WHISPER_CLIP=/tmp/voixtin-debug/stt_final_*.wav \
-    ///   cargo test -p voixtin-core --features stt-whisper-onnx \
+    ///   cargo test -p voixtin-core --features arch-whisper-onnx \
     ///   env_gated_inference_smoke -- --nocapture
     /// ```
     #[test]

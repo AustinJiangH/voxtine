@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 /// What the client reports about a single tool the server exposes.
 /// Independent of any specific backend (rmcp, custom HTTP, whatever).
-/// Not the same as `crate::inference::llm::ToolDef` — that's the LLM
+/// Not the same as `crate::inference::traits::ToolDef` — that's the LLM
 /// trait's wire shape; this is the MCP layer's view, with the source
 /// server's namespace identity baked in.
 #[derive(Debug, Clone)]

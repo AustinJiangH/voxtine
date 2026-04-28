@@ -11,7 +11,7 @@
 //! `window.emit("voixtin", payload)`); a metrics exporter another;
 //! and so on.
 
-use crate::inference::llm::{FinishReason, ToolCall};
+use crate::inference::traits::{FinishReason, ToolCall};
 use crate::pipeline::{PipelineEvent, TurnMetrics};
 use std::time::Instant;
 
@@ -428,7 +428,7 @@ mod timestamp_tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::*;
-    use crate::inference::llm::{FinishReason, ToolCall};
+    use crate::inference::traits::{FinishReason, ToolCall};
     use crate::pipeline::TurnMetrics;
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};

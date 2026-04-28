@@ -53,9 +53,9 @@ pub(crate) fn build_choice(s: &LlmSettings, models: &ModelsSettings) -> Result<L
     match s.backend {
         LlmBackendKind::Mock => Ok(LlmChoice::Mock { n_ctx: s.n_ctx }),
         LlmBackendKind::LlamaCpp => {
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             {
-                use crate::inference::llm::llama_cpp::DEFAULT_SEED;
+                use crate::inference::runtimes::llama_cpp::DEFAULT_SEED;
                 Ok(LlmChoice::LlamaCpp {
                     model: models.llm_gguf.clone(),
                     n_ctx: s.n_ctx,
@@ -64,12 +64,12 @@ pub(crate) fn build_choice(s: &LlmSettings, models: &ModelsSettings) -> Result<L
                     threads: s.threads,
                 })
             }
-            #[cfg(not(feature = "llm-llama-cpp"))]
+            #[cfg(not(feature = "arch-llama-cpp"))]
             {
                 let _ = (models, s);
                 bail!(
                     "LlmBackendKind::LlamaCpp selected but the \
-                     `llm-llama-cpp` feature is not enabled in this build"
+                     `arch-llama-cpp` feature is not enabled in this build"
                 );
             }
         }

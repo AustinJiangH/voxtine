@@ -1,7 +1,7 @@
-#![cfg(feature = "llm-llama-cpp")]
+#![cfg(feature = "arch-llama-cpp")]
 //! llama.cpp backend (via the `llama-cpp-2` crate).
 //!
-//! Compiled into the binary when the `llm-llama-cpp` Cargo feature is
+//! Compiled into the binary when the `arch-llama-cpp` Cargo feature is
 //! enabled. Provides a real `LlmProvider` on top of the shared
 //! `LlamaBackend` singleton: loads a GGUF model, runs inference on a
 //! dedicated worker thread that owns the persistent `LlamaContext`,
@@ -56,11 +56,18 @@
 //!   here. See the note at the bottom of
 //!   [[2026-04-21 LLM Backend Selection]] for status.
 
-use crate::inference::llm::{
+// Streaming parser that pulls `<tool_call>{json}</tool_call>` markers
+// out of llama.cpp's text output. Lives under this runtime because
+// llama.cpp is the only backend that emits tool calls inline in the
+// token stream today; graduates to a more central location once a
+// second backend needs it.
+pub(crate) mod tool_call_parser;
+
+use crate::inference::traits::{
     Capabilities, FinishReason, GenerationRequest, LlmEvent, LlmProvider, Role,
     SamplingParams, SentenceAccumulator,
 };
-use crate::inference::llm::tool_call_parser::{ParsedEvent, ToolCallParser};
+use tool_call_parser::{ParsedEvent, ToolCallParser};
 use crate::media::TokenFrame;
 use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -1055,7 +1062,7 @@ fn flatten_messages(request: &GenerationRequest) -> Vec<(&'static str, String)> 
 ///
 /// Note we don't go through any chat template here — this is raw text
 /// that the per-template renderer treats as the system message.
-fn render_tools_section(tools: &[crate::inference::llm::ToolDef]) -> String {
+fn render_tools_section(tools: &[crate::inference::traits::ToolDef]) -> String {
     let mut out = String::from(
         "# Tools\n\n\
          You may call one or more functions to assist with the user query.\n\n\
@@ -1109,7 +1116,7 @@ fn render_tools_section(tools: &[crate::inference::llm::ToolDef]) -> String {
 /// string (per `ToolCall::arguments` docs). If a backend ever produces
 /// non-JSON arguments the marker still parses as text — the model just
 /// sees the raw string.
-fn render_assistant_with_tool_calls(text: &str, calls: &[crate::inference::llm::ToolCall]) -> String {
+fn render_assistant_with_tool_calls(text: &str, calls: &[crate::inference::traits::ToolCall]) -> String {
     let mut out = String::with_capacity(text.len() + calls.len() * 64);
     out.push_str(text);
     for call in calls {
@@ -1216,7 +1223,7 @@ mod tests {
     use super::*;
     use crate::config::llm::{LlmBackend, LlmChoice};
     use crate::config::resolver::ModelResolver;
-    use crate::inference::llm::{GenerationRequest, LlmEvent, Message, SamplingParams};
+    use crate::inference::traits::{GenerationRequest, LlmEvent, Message, SamplingParams};
 
     #[test]
     fn default_config_has_sane_defaults() {
@@ -1316,7 +1323,7 @@ mod tests {
         // sees any tool definitions even when `request.tools` is
         // populated — symptom: bot says "I can't access files" even
         // with MCP fully wired.
-        use crate::inference::llm::ToolDef;
+        use crate::inference::traits::ToolDef;
         let req = GenerationRequest {
             messages: vec![Message::user("list files")],
             system_prompt: Some("be concise".into()),
@@ -1360,7 +1367,7 @@ mod tests {
         // When the caller didn't supply a system prompt but tools are
         // configured, the tools section stands alone as the system
         // message.
-        use crate::inference::llm::ToolDef;
+        use crate::inference::traits::ToolDef;
         let req = GenerationRequest {
             messages: vec![Message::user("hi")],
             system_prompt: None,
@@ -1391,7 +1398,7 @@ mod tests {
 
     #[test]
     fn flatten_messages_renders_assistant_tool_calls_into_content() {
-        use crate::inference::llm::ToolCall;
+        use crate::inference::traits::ToolCall;
         let assistant = Message::assistant_with_tool_calls(
             "let me check",
             vec![ToolCall {
@@ -1428,7 +1435,7 @@ mod tests {
 
     #[test]
     fn flatten_messages_renders_empty_text_with_only_tool_calls() {
-        use crate::inference::llm::ToolCall;
+        use crate::inference::traits::ToolCall;
         let assistant = Message::assistant_with_tool_calls(
             "",
             vec![ToolCall {
@@ -1456,7 +1463,7 @@ mod tests {
 
     #[test]
     fn flatten_messages_renders_multiple_tool_calls_separated_by_newlines() {
-        use crate::inference::llm::ToolCall;
+        use crate::inference::traits::ToolCall;
         let assistant = Message::assistant_with_tool_calls(
             "looking up both",
             vec![

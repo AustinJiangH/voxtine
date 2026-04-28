@@ -37,7 +37,7 @@ pub struct McpServerRegistry {
     routes: HashMap<String, ToolOrigin>,
     /// Merged tool-defs in the shape the LLM sees. Exposed name is
     /// applied; local name is stored on the origin for dispatch.
-    tool_defs: Vec<crate::inference::llm::ToolDef>,
+    tool_defs: Vec<crate::inference::traits::ToolDef>,
 }
 
 impl McpServerRegistry {
@@ -50,7 +50,7 @@ impl McpServerRegistry {
     /// Tool definitions as the LLM sees them (with exposed names).
     /// The pipeline merges these into `GenerationRequest.tools` on
     /// every turn.
-    pub fn tool_defs(&self) -> &[crate::inference::llm::ToolDef] {
+    pub fn tool_defs(&self) -> &[crate::inference::traits::ToolDef] {
         &self.tool_defs
     }
 
@@ -116,7 +116,7 @@ impl McpServerRegistryBuilder {
         // its flat name; a name exposed by multiple gets every instance
         // prefixed with `<server>.<tool>`.
         let mut routes: HashMap<String, ToolOrigin> = HashMap::new();
-        let mut tool_defs: Vec<crate::inference::llm::ToolDef> = Vec::new();
+        let mut tool_defs: Vec<crate::inference::traits::ToolDef> = Vec::new();
         for (label, tools) in &client_tools {
             for t in tools {
                 let collided = name_counts.get(&t.name).copied().unwrap_or(0) > 1;
@@ -145,7 +145,7 @@ impl McpServerRegistryBuilder {
                         exposed_name: exposed_name.clone(),
                     },
                 );
-                tool_defs.push(crate::inference::llm::ToolDef {
+                tool_defs.push(crate::inference::traits::ToolDef {
                     name: exposed_name,
                     description: t.description.clone(),
                     parameters_schema: t.parameters_schema.clone(),

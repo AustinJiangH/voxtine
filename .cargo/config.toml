@@ -4,7 +4,7 @@ CMAKE = "C:\\Program Files\\CMake\\bin\\cmake.exe"
 # llama.cpp (via `llama-cpp-sys-2`) bundles headers whose UTF-8 byte
 # sequences MSVC's cl.exe misinterprets under the default code page,
 # producing `C2001: newline in constant`. Force UTF-8 source encoding
-# so the `llm-llama-cpp` feature builds cleanly on Windows MSVC.
+# so the `arch-llama-cpp` feature builds cleanly on Windows MSVC.
 CFLAGS = "-utf-8"
 CXXFLAGS = "-utf-8"
 
@@ -20,7 +20,7 @@ CXXFLAGS = "-utf-8"
 #   cargo cl          → clippy -p voixtin-core --all-targets
 #
 # Full-stack (all real backends, cold build ~5 min, warm ~20 s):
-#   cargo t-all       → test with stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro
+#   cargo t-all       → test with arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro
 #   cargo c-all       → check with ^
 #   cargo cl-all      → clippy with ^ --all-targets
 #   cargo demo        → run the end-to-end talking_demo in release mode
@@ -30,14 +30,14 @@ CXXFLAGS = "-utf-8"
 t         = "test -p voixtin-core"
 c         = "check -p voixtin-core"
 cl        = "clippy -p voixtin-core --all-targets"
-t-all     = "test -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,mcp"
-c-all     = "check -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,mcp"
-cl-all    = "clippy -p voixtin-core --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,mcp --all-targets"
+t-all     = "test -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
+c-all     = "check -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
+cl-all    = "clippy -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp --all-targets"
 # The demo uses MCP in M1 so the full feature set is the default. Set
 # `VOIXTIN_MCP_FILESYSTEM_ROOT=<path>` before running to actually
 # connect to the filesystem server; leave unset for a pure chatbot.
-demo      = "run --release -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,mcp"
-demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-onnx,llm-llama-cpp,tts-piper,tts-kokoro,mcp"
+demo      = "run --release -p voixtin-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
+demo-dev  = "run -p voixtin-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
 
 # THE Tauri-app commands. Use these — don't hand-type the cargo
 # invocation each time.

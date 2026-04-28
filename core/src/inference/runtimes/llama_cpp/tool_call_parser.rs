@@ -45,7 +45,7 @@
 //!   suffix. Memory bounded at ~tens of bytes for normal output, plus
 //!   the size of an in-flight marker (a few hundred bytes typically).
 
-use super::ToolCall;
+use crate::inference::traits::ToolCall;
 
 const OPEN_MARKER: &str = "<tool_call>";
 const CLOSE_MARKER: &str = "</tool_call>";
@@ -257,7 +257,7 @@ fn longest_prefix_match(haystack: &str, needle: &str) -> usize {
 ///
 /// Uses `serde_json::Value` directly rather than a `Deserialize` derive
 /// to avoid pulling `serde` into the core dep tree just for this one
-/// struct shape — `serde_json` is already a dep of the `llm-llama-cpp`
+/// struct shape — `serde_json` is already a dep of the `arch-llama-cpp`
 /// feature.
 fn parse_tool_call_json(json_text: &str, index: usize) -> Result<ToolCall, ParseError> {
     let value: serde_json::Value =

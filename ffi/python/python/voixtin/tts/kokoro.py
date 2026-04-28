@@ -1,7 +1,7 @@
 """Kokoro TTS backend — high-quality ONNX-backed voice.
 
 Not yet implemented. Targets macOS Neural Engine. See the TTS design
-doc and the planned ``feat/tts-kokoro-backend`` branch.
+doc and the planned ``feat/arch-kokoro-backend`` branch.
 """
 
 

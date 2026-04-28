@@ -1,10 +1,10 @@
 use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::{VadProvider, VadState};
-use crate::inference::llm::{
+use crate::inference::traits::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams, ToolCall,
 };
-use crate::inference::stt::SttProvider;
-use crate::inference::stt::worker::{self, SttCommand, SttResult};
+use crate::inference::traits::SttProvider;
+use crate::inference::workers::stt::{self as stt_worker, SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -391,7 +391,7 @@ where
     /// chatbot. M1 snapshots once per request; M2 will swap to an
     /// `ArcSwap` so `notifications/tools/list_changed` mid-conversation
     /// affects the next turn.
-    fn current_tool_defs(&self) -> Vec<crate::inference::llm::ToolDef> {
+    fn current_tool_defs(&self) -> Vec<crate::inference::traits::ToolDef> {
         #[cfg(feature = "mcp")]
         {
             self.mcp_dispatcher
@@ -424,7 +424,7 @@ where
             .stt
             .take()
             .expect("Pipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
 
         // Take the conversation-command receiver out of self so we can
         // select on it without holding a mutable borrow. If the pipeline
@@ -1032,12 +1032,12 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     // MCP is off or no tools are registered. The vec gets reused for
     // continuation requests inside the spawned task.
     #[cfg(feature = "mcp")]
-    let tools: Vec<crate::inference::llm::ToolDef> = mcp_dispatcher
+    let tools: Vec<crate::inference::traits::ToolDef> = mcp_dispatcher
         .as_ref()
         .map(|d| d.tool_defs().to_vec())
         .unwrap_or_default();
     #[cfg(not(feature = "mcp"))]
-    let tools: Vec<crate::inference::llm::ToolDef> = Vec::new();
+    let tools: Vec<crate::inference::traits::ToolDef> = Vec::new();
     let initial_request = build_request_with_history(
         &history,
         history_limit,
@@ -1311,7 +1311,7 @@ fn build_request_with_history(
     system_prompt: Option<String>,
     sampling: SamplingParams,
     user_message: Message,
-    tools: Vec<crate::inference::llm::ToolDef>,
+    tools: Vec<crate::inference::traits::ToolDef>,
 ) -> GenerationRequest {
     let mut messages = {
         let h = history.lock().unwrap();
@@ -1891,8 +1891,8 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
 mod tests {
     use super::*;
     use crate::audio::vad::VadDecision;
-    use crate::inference::llm::LlmEvent;
-    use crate::inference::stt::Transcript;
+    use crate::inference::traits::LlmEvent;
+    use crate::inference::traits::Transcript;
     use crate::media::TokenFrame;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1938,8 +1938,8 @@ mod tests {
         }
     }
 
-    fn mock_capabilities(name: &str) -> crate::inference::llm::Capabilities {
-        crate::inference::llm::Capabilities {
+    fn mock_capabilities(name: &str) -> crate::inference::traits::Capabilities {
+        crate::inference::traits::Capabilities {
             backend: "mock-test",
             model_name: name.to_string(),
             context_length: 0,
@@ -1950,7 +1950,7 @@ mod tests {
 
     struct MockLlm;
     impl LlmProvider for MockLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+        fn capabilities(&self) -> crate::inference::traits::Capabilities {
             mock_capabilities("MockLlm")
         }
         fn generate_stream(
@@ -2398,7 +2398,7 @@ mod tests {
     async fn barge_in_drops_stale_llm_events_and_suppresses_metrics() {
         struct SlowLlm;
         impl LlmProvider for SlowLlm {
-            fn capabilities(&self) -> crate::inference::llm::Capabilities {
+            fn capabilities(&self) -> crate::inference::traits::Capabilities {
                 mock_capabilities("SlowLlm")
             }
             fn generate_stream(
@@ -2625,7 +2625,7 @@ mod tests {
         next: Arc<AtomicUsize>,
     }
     impl LlmProvider for CapturingLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+        fn capabilities(&self) -> crate::inference::traits::Capabilities {
             mock_capabilities("CapturingLlm")
         }
         fn generate_stream(
@@ -2729,7 +2729,7 @@ mod tests {
 
         // Turn 1: just the new user message.
         assert_eq!(captured[0].messages.len(), 1);
-        assert_eq!(captured[0].messages[0].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[0].messages[0].role, crate::inference::traits::Role::User);
         assert_eq!(captured[0].messages[0].content, "hello");
 
         // Turn 2: prior user + prior assistant + new user.
@@ -2743,14 +2743,14 @@ mod tests {
                 .map(|m| (m.role, m.content.clone()))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(captured[1].messages[0].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[1].messages[0].role, crate::inference::traits::Role::User);
         assert_eq!(captured[1].messages[0].content, "hello");
         assert_eq!(
             captured[1].messages[1].role,
-            crate::inference::llm::Role::Assistant
+            crate::inference::traits::Role::Assistant
         );
         assert_eq!(captured[1].messages[1].content, "reply-A");
-        assert_eq!(captured[1].messages[2].role, crate::inference::llm::Role::User);
+        assert_eq!(captured[1].messages[2].role, crate::inference::traits::Role::User);
         assert_eq!(captured[1].messages[2].content, "follow up");
 
         drop(audio_tx);
@@ -2906,12 +2906,12 @@ mod tests {
     fn helper_build_request_with_history_threads_tools_through() {
         let history = Arc::new(StdMutex::new(Vec::new()));
         let tools = vec![
-            crate::inference::llm::ToolDef {
+            crate::inference::traits::ToolDef {
                 name: "read_file".into(),
                 description: "Read a file".into(),
                 parameters_schema: r#"{"type":"object"}"#.into(),
             },
-            crate::inference::llm::ToolDef {
+            crate::inference::traits::ToolDef {
                 name: "list_directory".into(),
                 description: "List a directory".into(),
                 parameters_schema: r#"{"type":"object"}"#.into(),
@@ -3004,7 +3004,7 @@ mod tests {
         inner_reply: String,
     }
     impl LlmProvider for ResetCountingLlm {
-        fn capabilities(&self) -> crate::inference::llm::Capabilities {
+        fn capabilities(&self) -> crate::inference::traits::Capabilities {
             mock_capabilities("ResetCountingLlm")
         }
         fn generate_stream(

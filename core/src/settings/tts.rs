@@ -6,7 +6,7 @@ use anyhow::Result;
 // `bail!` is referenced only inside #[cfg(not(feature = …))] arms,
 // which compile out when the relevant feature is on. Use the macro
 // path inline below so the import doesn't go "unused" under
-// --features tts-kokoro,tts-piper.
+// --features arch-kokoro,arch-piper.
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TtsBackendKind {
@@ -40,7 +40,7 @@ impl Default for TtsSettings {
             voice: "af_heart".to_string(),
             // Mirror the Kokoro backend's own default so settings-
             // driven configs land where the direct API does. See
-            // [`crate::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS`].
+            // [`crate::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS`].
             max_phrase_chars: 80,
         }
     }
@@ -49,12 +49,13 @@ impl Default for TtsSettings {
 pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<TtsChoice> {
     // Future MLX-backed Kokoro will land as its own
     // `TtsBackendKind` arm once the bridge is wired under
-    // `inference/tts/mlx/`. Until then settings exposes the
+    // `inference/architectures/kokoro/` (per-runtime sub-files,
+    // alongside the ONNX one). Until then settings exposes the
     // ONNX backends only.
     match s.backend {
         TtsBackendKind::Sine => Ok(TtsChoice::Sine { sample_rate: 48_000 }),
         TtsBackendKind::Kokoro => {
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             {
                 Ok(TtsChoice::Kokoro {
                     model: models.tts_kokoro.clone(),
@@ -70,17 +71,17 @@ pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<T
                     intra_op_threads: None,
                 })
             }
-            #[cfg(not(feature = "tts-kokoro"))]
+            #[cfg(not(feature = "arch-kokoro"))]
             {
                 let _ = (models, s);
                 anyhow::bail!(
                     "TtsBackendKind::Kokoro selected but the \
-                     `tts-kokoro` feature is not enabled in this build"
+                     `arch-kokoro` feature is not enabled in this build"
                 );
             }
         }
         TtsBackendKind::Piper => {
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             {
                 Ok(TtsChoice::Piper {
                     model: models.tts_piper_voice.clone(),
@@ -90,12 +91,12 @@ pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<T
                     noise_w: 0.8,
                 })
             }
-            #[cfg(not(feature = "tts-piper"))]
+            #[cfg(not(feature = "arch-piper"))]
             {
                 let _ = (models, s);
                 anyhow::bail!(
                     "TtsBackendKind::Piper selected but the \
-                     `tts-piper` feature is not enabled in this build"
+                     `arch-piper` feature is not enabled in this build"
                 );
             }
         }

@@ -7,9 +7,9 @@
 //! given feature doesn't pay for its symbols.
 
 use crate::config::resolver::ModelResolver;
-#[cfg(feature = "llm-llama-cpp")]
-use crate::inference::llm::llama_cpp::{LlamaCppConfig, LlamaCppEngine, DEFAULT_SEED};
-use crate::inference::llm::{
+#[cfg(feature = "arch-llama-cpp")]
+use crate::inference::runtimes::llama_cpp::{LlamaCppConfig, LlamaCppEngine, DEFAULT_SEED};
+use crate::inference::traits::{
     Capabilities, GenerationRequest, LlmConfig, LlmEvent, LlmProvider, MistralEngine,
 };
 use anyhow::Result;
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 pub enum LlmBackend {
     Mock(MistralEngine),
-    #[cfg(feature = "llm-llama-cpp")]
+    #[cfg(feature = "arch-llama-cpp")]
     LlamaCpp(LlamaCppEngine),
     // Future backends slot in the same way:
     //   #[cfg(feature = "llm-mlx")]       Mlx(MlxEngine),
@@ -30,7 +30,7 @@ impl LlmProvider for LlmBackend {
     fn capabilities(&self) -> Capabilities {
         match self {
             LlmBackend::Mock(m) => m.capabilities(),
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.capabilities(),
         }
     }
@@ -42,14 +42,14 @@ impl LlmProvider for LlmBackend {
     ) -> Result<()> {
         match self {
             LlmBackend::Mock(m) => m.generate_stream(request, tx, abort_signal),
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.generate_stream(request, tx, abort_signal),
         }
     }
     fn reset_conversation(&mut self) {
         match self {
             LlmBackend::Mock(m) => m.reset_conversation(),
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.reset_conversation(),
         }
     }
@@ -60,7 +60,7 @@ impl LlmProvider for LlmBackend {
         // and the trait's default no-op masked the bug.
         match self {
             LlmBackend::Mock(m) => m.prime(request),
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.prime(request),
         }
     }
@@ -77,7 +77,7 @@ pub enum LlmChoice {
     /// resolved via `ModelResolver`, so an absolute path, a filename
     /// under `VOIXTIN_MODEL_PATH`, or a filename under `./models/` all
     /// work.
-    #[cfg(feature = "llm-llama-cpp")]
+    #[cfg(feature = "arch-llama-cpp")]
     LlamaCpp {
         model: String,
         n_ctx: u32,
@@ -110,7 +110,7 @@ impl LlmChoice {
             LlmChoice::Mock { .. } => {
                 WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1)
             }
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmChoice::LlamaCpp { .. } => {
                 // CPU-only preference. llama.cpp's CUDA / Metal
                 // paths (when built with --features cuda / metal)
@@ -146,7 +146,7 @@ impl LlmChoice {
     ) -> Result<()> {
         match self {
             LlmChoice::Mock { .. } => Ok(()),
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmChoice::LlamaCpp { threads, .. } => {
                 use crate::runtime::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
@@ -159,7 +159,7 @@ impl LlmChoice {
     pub fn build(&self, resolver: &ModelResolver) -> Result<LlmBackend> {
         // `resolver` is only consulted by feature-gated backends;
         // silence the warning on builds that compile none of them.
-        #[cfg(not(feature = "llm-llama-cpp"))]
+        #[cfg(not(feature = "arch-llama-cpp"))]
         let _ = resolver;
         match self {
             LlmChoice::Mock { n_ctx } => {
@@ -170,7 +170,7 @@ impl LlmChoice {
                 })?;
                 Ok(LlmBackend::Mock(engine))
             }
-            #[cfg(feature = "llm-llama-cpp")]
+            #[cfg(feature = "arch-llama-cpp")]
             LlmChoice::LlamaCpp {
                 model,
                 n_ctx,
@@ -199,14 +199,14 @@ impl Default for LlmChoice {
 }
 
 /// Pick a sensible LLM backend for the current platform from among
-/// the ones compiled in. With `llm-llama-cpp` enabled and
+/// the ones compiled in. With `arch-llama-cpp` enabled and
 /// `VOIXTIN_LLM_MODEL` pointing at a `.gguf` file, returns a llama.cpp
 /// choice; otherwise falls back to the mock. Once more real backends
 /// ship (MLX on macOS, OpenVINO on Windows+Intel), this grows the
 /// per-platform probe logic described in
 /// [[2026-04-21 LLM Backend Selection]].
 pub fn default_llm_for_platform() -> LlmChoice {
-    #[cfg(feature = "llm-llama-cpp")]
+    #[cfg(feature = "arch-llama-cpp")]
     {
         if let Some(choice) = default_llama_cpp_choice() {
             return choice;
@@ -215,7 +215,7 @@ pub fn default_llm_for_platform() -> LlmChoice {
     LlmChoice::default()
 }
 
-#[cfg(feature = "llm-llama-cpp")]
+#[cfg(feature = "arch-llama-cpp")]
 fn default_llama_cpp_choice() -> Option<LlmChoice> {
     let raw = std::env::var("VOIXTIN_LLM_MODEL").ok()?;
     if !raw.to_ascii_lowercase().ends_with(".gguf") {
@@ -264,7 +264,7 @@ mod tests {
         assert!(matches!(choice, LlmChoice::Mock { .. }));
     }
 
-    #[cfg(feature = "llm-llama-cpp")]
+    #[cfg(feature = "arch-llama-cpp")]
     #[test]
     #[serial]
     fn default_platform_picks_llama_when_env_points_at_gguf() {
@@ -278,7 +278,7 @@ mod tests {
         assert!(matches!(choice, LlmChoice::LlamaCpp { .. }));
     }
 
-    #[cfg(feature = "llm-llama-cpp")]
+    #[cfg(feature = "arch-llama-cpp")]
     #[test]
     #[serial]
     fn default_platform_ignores_non_gguf_env() {

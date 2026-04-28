@@ -5,56 +5,59 @@ edition = "2021"
 
 [features]
 # Default: canned-token mock LLM + ONNX-backed Whisper STT. The
-# whisper.cpp backend is opt-in (see `stt-whisper-cpp`) because it
+# whisper.cpp backend is opt-in (see `arch-whisper-cpp`) because it
 # statically links ggml, which collides with `llama-cpp-2`'s copy
 # of ggml at link time on MSVC.
-default = ["llm-mock", "stt-whisper-onnx"]
+default = ["llm-mock", "arch-whisper-onnx"]
 
-# LLM backends. Each gates both the corresponding `LlmChoice` variant
-# in `config::llm` and (eventually) the dep that implements it. Today
-# only `llm-mock` and `llm-llama-cpp` activate anything; the others are
-# placeholders so downstream consumers can start depending on the
-# feature names.
+# Architecture features. Each gates an architecture adapter under
+# `inference/architectures/<arch>/` (or `inference/runtimes/<runtime>/`
+# for the LLM, where the runtime IS the loader). The `arch-` prefix
+# distinguishes architecture-specific code from runtime-acceleration
+# features (`cuda`, `mlx`) — see the design doc
+# `2026-04-27 Inference Layout — Runtimes Architectures Python.md`.
+#
+# * `arch-llama-cpp` — llama.cpp via `llama-cpp-2`. Runtime IS the
+#   loader: any GGUF works, no per-architecture file needed.
+# * `arch-whisper-onnx` — default. Whisper architecture on the ORT
+#   runtime. Uses `ort` (already in the dep tree for Silero VAD) so no
+#   new C++ toolchain requirements. Safe to combine with `arch-llama-cpp`
+#   — the two share the same ONNX Runtime, no static ggml.
+# * `arch-whisper-cpp` — opt-in. Whisper architecture on the
+#   `whisper-rs`/whisper.cpp runtime. Pulls in a private copy of ggml;
+#   **cannot coexist with `arch-llama-cpp`** in the same binary without
+#   link errors. Kept available for users who only need STT and accept
+#   the tradeoff.
+# * `arch-piper` — opt-in. Piper (`rhasspy/piper`) ONNX voice via `ort`
+#   (same runtime as Silero VAD + ONNX Whisper). Supports voices whose
+#   `*.onnx.json` config declares `phoneme_type == "text"`; espeak-
+#   phonemized voices are a follow-up (we deliberately don't pull in
+#   espeak-ng native bindings — the MSVC build pain isn't worth it).
+#   Pulls serde_json for parsing the `*.onnx.json` voice config.
+# * `arch-kokoro` — opt-in. `hexgrad/Kokoro-82M` via `ort`. ONNX VITS-
+#   family English voice with much better quality than any
+#   `phoneme_type: "text"` Piper voice. The model wants phoneme token
+#   IDs, so we pair it with `misaki-rs` (pure-Rust G2P;
+#   `default-features = false` disables its optional espeak-ng fallback
+#   so we don't re-introduce the native-C dep that `arch-piper` avoids).
+#   Voice style is supplied as a 510×256 f32 tensor stored as a raw
+#   `.bin` (the HF `voices/*.bin` files — raw packed f32, not pickles).
+#
+# `llm-mock` is a test fake (canned-token in-process mock), not a real
+# architecture, so it keeps its own prefix.
 llm-mock = []
-llm-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:serde_json"]
+arch-llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:serde_json"]
+arch-whisper-onnx = ["dep:tokenizers", "dep:rustfft", "dep:serde_json"]
+arch-whisper-cpp = ["dep:whisper-rs"]
+arch-piper = ["dep:serde_json"]
+arch-kokoro = ["dep:misaki-rs"]
+
+# Placeholder features kept so downstream consumers can start depending on
+# the names. `llm-mlx` will gate the future MLX-backed LLM; `llm-openvino`
+# is reserved (cross-vendor abstraction was dropped per cleanup PR — kept
+# only as a no-op gate). Today these activate nothing.
 llm-mlx = []
 llm-openvino = []
-
-# STT backends.
-#
-# * `stt-whisper-onnx` — default. Uses `ort` (already in the dep tree
-#   for Silero VAD) so no new C++ toolchain requirements. Runs a
-#   HuggingFace-style split Whisper ONNX export (encoder + decoder +
-#   tokenizer.json) with an inline mel-spectrogram front-end and a
-#   greedy decode loop. Safe to combine with `llm-llama-cpp` — the two
-#   share the same ONNX Runtime, no static ggml.
-# * `stt-whisper-cpp` — opt-in. The legacy `whisper-rs` path. Pulls in
-#   a private copy of ggml; **cannot coexist with `llm-llama-cpp`** in
-#   the same binary without link errors. Kept available for users who
-#   only need STT and accept the tradeoff.
-stt-whisper-onnx = ["dep:tokenizers", "dep:rustfft", "dep:serde_json"]
-stt-whisper-cpp = ["dep:whisper-rs"]
-
-# TTS backends.
-#
-# * `tts-piper` — opt-in. Runs a Piper (`rhasspy/piper`) ONNX voice
-#   through `ort` (same runtime as Silero VAD + ONNX Whisper, so no new
-#   C++ toolchain requirements). Supports voices whose `*.onnx.json`
-#   config declares `phoneme_type == "text"`; espeak-phonemized voices
-#   are a follow-up (we deliberately don't pull in espeak-ng native
-#   bindings — the MSVC build pain isn't worth it for a first backend).
-#   Pulls serde_json for parsing the `*.onnx.json` voice config.
-# * `tts-kokoro` — opt-in. Runs `hexgrad/Kokoro-82M` through `ort`.
-#   Kokoro is an ONNX VITS-family English voice with much better
-#   quality than any `phoneme_type: "text"` Piper voice. The model
-#   wants phoneme token IDs, so we pair it with `misaki-rs` (pure-Rust
-#   G2P; `default-features = false` disables its optional espeak-ng
-#   fallback so we don't re-introduce the native-C dep that `tts-piper`
-#   avoids). Voice style is supplied as a 510×256 f32 tensor stored as
-#   a raw `.bin` (the HF `voices/*.bin` files — these are raw packed
-#   f32, not pickles, despite the repo's metadata suggesting otherwise).
-tts-piper = ["dep:serde_json"]
-tts-kokoro = ["dep:misaki-rs"]
 
 # Hardware-acceleration features. voixtin's accelerated paths are
 # **only** for the two targets we actually ship: NVIDIA via CUDA and
@@ -62,9 +65,10 @@ tts-kokoro = ["dep:misaki-rs"]
 # (DirectML / CoreML EP / OpenVINO) was tried and dropped — the
 # runtimes are fundamentally different and fighting `ort` to bridge
 # them across vendors gave us segfaults and zero performance wins.
-# Each accelerated build lives in its own per-target source dir
-# (`inference/{llm,stt,tts}/{cuda,mlx}/`) and uses the runtime each
-# vendor actually optimises for.
+# Each accelerated path lives in the relevant runtime module
+# (`inference/runtimes/onnx/` for ORT-CUDA, `inference/runtimes/llama_cpp/`
+# for llama.cpp CUDA layer offload, future `inference/runtimes/mlx/` for
+# Apple Silicon) and uses the runtime each vendor actually optimises for.
 #
 # `cuda` and `mlx` are mutually exclusive at runtime — pick one per
 # build. CPU-only (default) stays available for laptops without
@@ -103,11 +107,11 @@ serde = ["dep:serde", "dep:serde_json"]
 # without the right flags fails with a clear message instead of a
 # wall of cfg-gated type errors. Both TTS backends are listed so the
 # demo can pick Kokoro when present and fall back to Piper/sine
-# otherwise; the `tts-kokoro` dep is small (misaki-rs is pure Rust),
+# otherwise; the `arch-kokoro` dep is small (misaki-rs is pure Rust),
 # so bundling both doesn't inflate the demo build meaningfully.
 [[example]]
 name = "talking_demo"
-required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper", "tts-kokoro", "mcp"]
+required-features = ["arch-whisper-onnx", "arch-llama-cpp", "arch-piper", "arch-kokoro", "mcp"]
 
 # Diagnostic: synthesise a known sentence through whichever TTS
 # backend is compiled + pointed at by env vars, then dump the WAV +
@@ -116,7 +120,7 @@ required-features = ["stt-whisper-onnx", "llm-llama-cpp", "tts-piper", "tts-koko
 # verification in the repo history).
 [[example]]
 name = "dump_tts"
-required-features = ["tts-kokoro"]
+required-features = ["arch-kokoro"]
 
 [dependencies]
 tokio.workspace = true
@@ -145,11 +149,11 @@ core_affinity = "0.8"
 # `thiserror` for the `AllocationError` enum's Display + Error impls.
 # Tiny dep, no compile-time hit beyond a derive macro.
 thiserror = "1.0"
-# whisper.cpp backend (gated behind `stt-whisper-cpp`). Optional to keep
-# ggml out of the default binary so `llm-llama-cpp` links cleanly.
+# whisper.cpp backend (gated behind `arch-whisper-cpp`). Optional to keep
+# ggml out of the default binary so `arch-llama-cpp` links cleanly.
 whisper-rs = { version = "0.16.0", optional = true }
 ort = "2.0.0-rc.12" # Silero VAD + Whisper ONNX
-# llama.cpp backend (gated behind `llm-llama-cpp`). `default-features = false`
+# llama.cpp backend (gated behind `arch-llama-cpp`). `default-features = false`
 # avoids pulling OpenMP + Android stdcxx on Windows/MSVC; the `sampler` feature
 # exposes the high-level `LlamaSampler` chain builder we use for
 # temperature / top-k / top-p / repeat-penalty.
@@ -168,7 +172,7 @@ encoding_rs = { version = "0.8", optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 # STFT / FFT for the Whisper mel-spectrogram front-end.
 rustfft = { version = "6", optional = true }
-# Pure-Rust grapheme-to-phoneme for the `tts-kokoro` backend. Disabled
+# Pure-Rust grapheme-to-phoneme for the `arch-kokoro` backend. Disabled
 # default features to skip the optional espeak-ng fallback — that
 # fallback would pull in the exact native-C toolchain we dodge
 # elsewhere. OOV words will be spelled letter-by-letter instead, which

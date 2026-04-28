@@ -1,14 +1,14 @@
 //! whisper.cpp-backed STT (via the `whisper-rs` crate).
 //!
-//! Gated behind the `stt-whisper-cpp` Cargo feature. This backend
-//! statically links ggml; combining it with `llm-llama-cpp` in the
+//! Gated behind the `arch-whisper-cpp` Cargo feature. This backend
+//! statically links ggml; combining it with `arch-llama-cpp` in the
 //! same binary produces duplicate-symbol link errors on MSVC. If you
 //! need both STT and LLM in the same process, use the default ONNX
-//! Whisper backend (`stt-whisper-onnx`) instead.
+//! Whisper backend (`arch-whisper-onnx`) instead.
 
-#![cfg(feature = "stt-whisper-cpp")]
+#![cfg(feature = "arch-whisper-cpp")]
 
-use crate::inference::stt::{SttConfig, SttProvider, Transcript};
+use crate::inference::traits::{SttConfig, SttProvider, Transcript};
 use crate::media::AudioFrame;
 use anyhow::{Context, Result};
 use std::path::Path;

@@ -12,8 +12,8 @@
 //!
 //! Picks a backend by inspecting the env:
 //!
-//!   * `VOIXTIN_KOKORO_MODEL` set + `tts-kokoro` feature → Kokoro.
-//!   * `VOIXTIN_PIPER_VOICE` set + `tts-piper` feature → Piper.
+//!   * `VOIXTIN_KOKORO_MODEL` set + `arch-kokoro` feature → Kokoro.
+//!   * `VOIXTIN_PIPER_VOICE` set + `arch-piper` feature → Piper.
 //!
 //! Run with:
 //!
@@ -21,15 +21,15 @@
 //! # Kokoro (preferred, produces recognisable English):
 //! VOIXTIN_KOKORO_MODEL=models/kokoro/model_q8f16.onnx \
 //! cargo run --release --example dump_piper_tts -p voixtin-core \
-//!     --features tts-kokoro -- "Hello, how are you today?" out.wav
+//!     --features arch-kokoro -- "Hello, how are you today?" out.wav
 //!
 //! # Piper (regression check against the Ukrainian voice):
 //! VOIXTIN_PIPER_VOICE=models/piper/uk_UA-ukrainian_tts-medium/voice.onnx \
 //! cargo run --release --example dump_piper_tts -p voixtin-core \
-//!     --features tts-piper -- "Hello, how are you today?" out.wav
+//!     --features arch-piper -- "Hello, how are you today?" out.wav
 //! ```
 
-#![cfg(any(feature = "tts-piper", feature = "tts-kokoro"))]
+#![cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
 
 use anyhow::{Context, Result};
 use std::env;
@@ -37,11 +37,11 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use voixtin_core::inference::tts::TtsProvider;
-#[cfg(feature = "tts-kokoro")]
-use voixtin_core::inference::tts::kokoro::{KokoroConfig, KokoroTts};
-#[cfg(feature = "tts-piper")]
-use voixtin_core::inference::tts::piper::{PiperConfig, PiperTts};
+use voixtin_core::inference::traits::TtsProvider;
+#[cfg(feature = "arch-kokoro")]
+use voixtin_core::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
+#[cfg(feature = "arch-piper")]
+use voixtin_core::inference::architectures::piper::{PiperConfig, PiperTts};
 
 fn write_wav_mono_f32(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     // Minimal PCM-16 WAV writer. Clips to [-1, 1] and quantises. Keeps
@@ -112,7 +112,7 @@ fn report_stats(label: &str, samples: &[f32], sample_rate: u32) {
 }
 
 fn synth(text: &str) -> Result<(Vec<f32>, u32, &'static str)> {
-    #[cfg(feature = "tts-kokoro")]
+    #[cfg(feature = "arch-kokoro")]
     {
         if let Some(model) = env::var_os("VOIXTIN_KOKORO_MODEL") {
             let voices_dir = env::var_os("VOIXTIN_KOKORO_VOICES").map(PathBuf::from);
@@ -129,7 +129,7 @@ fn synth(text: &str) -> Result<(Vec<f32>, u32, &'static str)> {
             return Ok((frame.samples.to_vec(), sr, "kokoro"));
         }
     }
-    #[cfg(feature = "tts-piper")]
+    #[cfg(feature = "arch-piper")]
     {
         let voice = env::var_os("VOIXTIN_PIPER_VOICE")
             .map(PathBuf::from)

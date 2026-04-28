@@ -1,20 +1,20 @@
 //! TTS backend selection.
 
 use crate::config::resolver::ModelResolver;
-use crate::inference::tts::{SineToneTts, TtsProvider};
+use crate::inference::traits::{SineToneTts, TtsProvider};
 use crate::media::AudioFrame;
 use anyhow::Result;
 
-#[cfg(feature = "tts-kokoro")]
-use crate::inference::tts::kokoro::{KokoroConfig, KokoroTts};
-#[cfg(feature = "tts-piper")]
-use crate::inference::tts::piper::{PiperConfig, PiperTts};
+#[cfg(feature = "arch-kokoro")]
+use crate::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
+#[cfg(feature = "arch-piper")]
+use crate::inference::architectures::piper::{PiperConfig, PiperTts};
 
 pub enum TtsBackend {
     Sine(SineToneTts),
-    #[cfg(feature = "tts-piper")]
+    #[cfg(feature = "arch-piper")]
     Piper(Box<PiperTts>),
-    #[cfg(feature = "tts-kokoro")]
+    #[cfg(feature = "arch-kokoro")]
     Kokoro(Box<KokoroTts>),
 }
 
@@ -22,18 +22,18 @@ impl TtsProvider for TtsBackend {
     fn sample_rate(&self) -> u32 {
         match self {
             TtsBackend::Sine(t) => t.sample_rate(),
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsBackend::Piper(t) => t.sample_rate(),
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.sample_rate(),
         }
     }
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
         match self {
             TtsBackend::Sine(t) => t.synthesize(text),
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsBackend::Piper(t) => t.synthesize(text),
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize(text),
         }
     }
@@ -44,9 +44,9 @@ impl TtsProvider for TtsBackend {
     ) -> Result<()> {
         match self {
             TtsBackend::Sine(t) => t.synthesize_stream(text, emit),
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsBackend::Piper(t) => t.synthesize_stream(text, emit),
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
         }
     }
@@ -58,7 +58,7 @@ pub enum TtsChoice {
     Sine {
         sample_rate: u32,
     },
-    #[cfg(feature = "tts-piper")]
+    #[cfg(feature = "arch-piper")]
     Piper {
         model: String,
         voice: Option<String>,
@@ -66,7 +66,7 @@ pub enum TtsChoice {
         noise_scale: f32,
         noise_w: f32,
     },
-    #[cfg(feature = "tts-kokoro")]
+    #[cfg(feature = "arch-kokoro")]
     Kokoro {
         model: String,
         voices_dir: Option<String>,
@@ -80,8 +80,9 @@ pub enum TtsChoice {
 
 impl TtsChoice {
     /// Default hardware preference for this TTS choice. Post-cleanup
-    /// these are CPU-only — accelerated paths land in per-target
-    /// source trees (`inference/tts/{cuda,mlx}/`) not here.
+    /// these are CPU-only — accelerated paths land in per-runtime
+    /// source files under `inference/architectures/<arch>/` (e.g. a
+    /// future `runtime_mlx.rs` sibling to the ONNX one), not here.
     pub fn default_preference(
         &self,
         host: &crate::runtime::HostInventory,
@@ -93,13 +94,13 @@ impl TtsChoice {
             TtsChoice::Sine { .. } => {
                 WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1)
             }
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsChoice::Piper { .. } => WorkloadPreference {
                 workload: WorkloadKind::Tts,
                 qos: QosClass::Latency,
                 fallbacks: vec![TargetRequest::DedicatedCpu { min: 1, prefer: 1 }],
             },
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsChoice::Kokoro { .. } => {
                 // Use logical CPUs (HT-included). Same reasoning as
                 // LLM: max out hardware while synthesis is running,
@@ -122,9 +123,9 @@ impl TtsChoice {
     ) -> Result<()> {
         match self {
             TtsChoice::Sine { .. } => Ok(()),
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsChoice::Piper { .. } => Ok(()),
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsChoice::Kokoro {
                 intra_op_threads, ..
             } => {
@@ -137,11 +138,11 @@ impl TtsChoice {
     }
 
     pub fn build(&self, resolver: &ModelResolver) -> Result<TtsBackend> {
-        #[cfg(not(any(feature = "tts-piper", feature = "tts-kokoro")))]
+        #[cfg(not(any(feature = "arch-piper", feature = "arch-kokoro")))]
         let _ = resolver;
         match self {
             TtsChoice::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
-            #[cfg(feature = "tts-piper")]
+            #[cfg(feature = "arch-piper")]
             TtsChoice::Piper {
                 model,
                 voice: _voice,
@@ -160,7 +161,7 @@ impl TtsChoice {
                 let engine = PiperTts::new(cfg)?;
                 Ok(TtsBackend::Piper(Box::new(engine)))
             }
-            #[cfg(feature = "tts-kokoro")]
+            #[cfg(feature = "arch-kokoro")]
             TtsChoice::Kokoro {
                 model,
                 voices_dir,
@@ -217,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "tts-piper")]
+    #[cfg(feature = "arch-piper")]
     fn piper_choice_fails_cleanly_when_model_is_missing() {
         let choice = TtsChoice::Piper {
             model: "definitely-not-a-real-voice.onnx".to_string(),

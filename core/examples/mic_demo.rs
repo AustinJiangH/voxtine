@@ -10,9 +10,9 @@ use anyhow::Result;
 use std::time::Instant;
 use voixtin_core::audio::EnergyVad;
 use voixtin_core::engine::{AgentHandler, EngineBuilder};
-use voixtin_core::inference::llm::{LlmConfig, MistralEngine};
-use voixtin_core::inference::stt::{SttProvider, Transcript};
-use voixtin_core::inference::tts::SineToneTts;
+use voixtin_core::inference::traits::{LlmConfig, MistralEngine};
+use voixtin_core::inference::traits::{SttProvider, Transcript};
+use voixtin_core::inference::traits::SineToneTts;
 use voixtin_core::media::AudioFrame;
 use voixtin_core::pipeline::TurnMetrics;
 

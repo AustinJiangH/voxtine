@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use super::event::McpEvent;
 use super::registry::McpServerRegistry;
 use super::McpError;
-use crate::inference::llm::{Message, ToolCall};
+use crate::inference::traits::{Message, ToolCall};
 
 /// The outcome of dispatching a tool call.
 pub struct DispatchOutcome {
@@ -69,7 +69,7 @@ impl McpToolDispatcher {
     /// The merged tool-defs the LLM should see this turn. Thin pass-
     /// through; kept on the dispatcher so the pipeline only has to
     /// hold one handle.
-    pub fn tool_defs(&self) -> &[crate::inference::llm::ToolDef] {
+    pub fn tool_defs(&self) -> &[crate::inference::traits::ToolDef] {
         self.registry.tool_defs()
     }
 

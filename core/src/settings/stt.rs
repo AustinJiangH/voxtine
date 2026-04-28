@@ -50,7 +50,7 @@ pub(crate) fn build_choice(s: &SttSettings, models: &ModelsSettings) -> Result<S
             text: "hello".to_string(),
         }),
         SttBackendKind::WhisperOnnx => {
-            #[cfg(feature = "stt-whisper-onnx")]
+            #[cfg(feature = "arch-whisper-onnx")]
             {
                 Ok(SttChoice::WhisperOnnx {
                     model: models.stt_whisper_dir.clone(),
@@ -60,17 +60,17 @@ pub(crate) fn build_choice(s: &SttSettings, models: &ModelsSettings) -> Result<S
                     intra_op_threads: None, // runtime allocator fills this
                 })
             }
-            #[cfg(not(feature = "stt-whisper-onnx"))]
+            #[cfg(not(feature = "arch-whisper-onnx"))]
             {
                 let _ = models;
                 bail!(
                     "SttBackendKind::WhisperOnnx selected but the \
-                     `stt-whisper-onnx` feature is not enabled in this build"
+                     `arch-whisper-onnx` feature is not enabled in this build"
                 );
             }
         }
         SttBackendKind::WhisperCpp => {
-            #[cfg(feature = "stt-whisper-cpp")]
+            #[cfg(feature = "arch-whisper-cpp")]
             {
                 Ok(SttChoice::WhisperCpp {
                     model: models.stt_whisper_dir.clone(),
@@ -79,12 +79,12 @@ pub(crate) fn build_choice(s: &SttSettings, models: &ModelsSettings) -> Result<S
                     initial_prompt: None,
                 })
             }
-            #[cfg(not(feature = "stt-whisper-cpp"))]
+            #[cfg(not(feature = "arch-whisper-cpp"))]
             {
                 let _ = models;
                 bail!(
                     "SttBackendKind::WhisperCpp selected but the \
-                     `stt-whisper-cpp` feature is not enabled in this build"
+                     `arch-whisper-cpp` feature is not enabled in this build"
                 );
             }
         }

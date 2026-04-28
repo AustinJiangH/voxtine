@@ -83,7 +83,7 @@ impl Settings {
     ///
     /// Returns an error when the user selected a backend that wasn't
     /// compiled in (`SttBackendKind::WhisperOnnx` without the
-    /// `stt-whisper-onnx` feature, etc.) — the frontend can show this
+    /// `arch-whisper-onnx` feature, etc.) — the frontend can show this
     /// as a "this build doesn't support that backend" message.
     pub fn to_engine_config(&self) -> anyhow::Result<crate::config::EngineConfig> {
         use crate::audio::{AudioDriverConfig, PlaybackConfig};

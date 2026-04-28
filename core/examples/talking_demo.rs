@@ -5,7 +5,7 @@
 //!
 //! ```bash
 //! cargo run --release --example talking_demo -p voixtin-core \
-//!     --features stt-whisper-onnx,llm-llama-cpp,tts-piper
+//!     --features arch-whisper-onnx,arch-llama-cpp,arch-piper
 //! ```
 //!
 //! # Models
@@ -390,7 +390,7 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
             voice: kokoro_voice,
             speed: 1.0,
             british_english: false,
-            max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+            max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
         };
     }

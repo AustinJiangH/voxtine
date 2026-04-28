@@ -502,7 +502,7 @@ mod tests {
     /// Helper: peak-detect a real-valued sine in a mono buffer. Returns
     /// the frequency (Hz) corresponding to the max magnitude FFT bin.
     /// We roll our own naïve DFT scanner because core already pulls
-    /// in `rustfft` only under the `stt-whisper-onnx` feature, and we
+    /// in `rustfft` only under the `arch-whisper-onnx` feature, and we
     /// want the resampler tests to run under the default-features set
     /// too. For 1-3 candidate frequencies at this test's buffer sizes
     /// (~1000 samples) a targeted sweep is fine.

@@ -1,17 +1,17 @@
 // Guard against combining the two ggml-backed features in one build.
-// `stt-whisper-cpp` and `llm-llama-cpp` each statically link their own
+// `arch-whisper-cpp` and `arch-llama-cpp` each statically link their own
 // copy of ggml; the linker sees duplicate definitions of every
 // `ggml-quants` symbol and fails with hundreds of `error LNK2005` lines
 // on MSVC. Failing at feature-resolve time gives a readable error
 // before the 60-second build wastes everybody's time. Users who need
 // both STT and LLM in one process should stay on the default
-// `stt-whisper-onnx` (which shares ORT with the VAD, no ggml).
-#[cfg(all(feature = "stt-whisper-cpp", feature = "llm-llama-cpp"))]
+// `arch-whisper-onnx` (which shares ORT with the VAD, no ggml).
+#[cfg(all(feature = "arch-whisper-cpp", feature = "arch-llama-cpp"))]
 compile_error!(
-    "features `stt-whisper-cpp` and `llm-llama-cpp` cannot be enabled \
+    "features `arch-whisper-cpp` and `arch-llama-cpp` cannot be enabled \
      together: both statically link ggml and collide at link time. \
-     Use `stt-whisper-onnx` (default) alongside `llm-llama-cpp`, or \
-     drop `llm-llama-cpp` if you specifically need whisper.cpp."
+     Use `arch-whisper-onnx` (default) alongside `arch-llama-cpp`, or \
+     drop `arch-llama-cpp` if you specifically need whisper.cpp."
 );
 
 pub mod audio;
