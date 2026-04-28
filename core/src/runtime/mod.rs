@@ -8,9 +8,12 @@
 //!
 //! Why it's gone: voixtin's accelerated paths are now CUDA-only on
 //! Windows/Linux + NVIDIA, and MLX-only on macOS Apple Silicon.
-//! Each lives in its own per-target source tree
-//! (`inference/{llm,stt,tts}/{cuda,mlx}/`) and uses the runtime each
-//! vendor actually optimises for. There's no shared abstraction
+//! Each lives in the relevant runtime module
+//! (`inference/runtimes/llama_cpp/` for the llama.cpp CUDA layer
+//! offload today; future `inference/runtimes/onnx/` for ORT-CUDA
+//! once the ORT session boilerplate is extracted; future
+//! `inference/runtimes/mlx/` for Apple Silicon) and uses the runtime
+//! each vendor actually optimises for. There's no shared abstraction
 //! between CUDA and MLX worth maintaining — they're entirely
 //! different runtimes, not different EPs to plug into a generic
 //! engine.

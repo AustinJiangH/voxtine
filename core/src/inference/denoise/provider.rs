@@ -2,8 +2,8 @@
 //!
 //! Mirrors the shape of the other capability traits (`VadProvider`,
 //! `SttProvider`, `TtsProvider`, `LlmProvider`): one trait, swapped
-//! at the engine boundary via the matching `DenoiseChoice` /
-//! `DenoiseBackend` enums in `config::denoise`.
+//! at the engine boundary via the matching `DenoiseSettings` /
+//! `DenoiseBackend` enums in [`crate::settings::denoise`].
 //!
 //! Backends process mono PCM in fixed-size frames. The frame size
 //! is backend-defined because every neural denoiser ships with its
