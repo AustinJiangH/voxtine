@@ -101,7 +101,11 @@ impl TtsChoice {
             },
             #[cfg(feature = "tts-kokoro")]
             TtsChoice::Kokoro { .. } => {
-                let total = host.cpu_topology.physical_cores.max(1);
+                // Use logical CPUs (HT-included). Same reasoning as
+                // LLM: max out hardware while synthesis is running,
+                // accept any HT cache-thrash as the lesser evil vs
+                // leaving cores idle.
+                let total = host.cpu_topology.logical_cpus.max(1);
                 WorkloadPreference {
                     workload: WorkloadKind::Tts,
                     qos: QosClass::Latency,

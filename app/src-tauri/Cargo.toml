@@ -53,6 +53,16 @@ dirs = "5"
 # 26 Liquid Glass feel.
 window-vibrancy = "0.6"
 
+# Windows API access for the process-priority boost at startup
+# (`SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)`).
+# Surface tablets in particular default to "Balanced" power plan +
+# Windows' efficiency-mode background-process throttling, both of
+# which cap voixtin's actual CPU usage well below 100%. Boosting
+# the process priority class tells the OS scheduler to prefer us
+# during contention. Tiny dep — only enabled on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }
+
 [features]
 # Default off. The accelerated paths are vendor-specific — pick one
 # at build time:

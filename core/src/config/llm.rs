@@ -116,7 +116,16 @@ impl LlmChoice {
                 // paths (when built with --features cuda / metal)
                 // are picked up by llama.cpp itself via its own
                 // `n_gpu_layers` config — not by this allocator.
-                let total = host.cpu_topology.physical_cores.max(1);
+                //
+                // Use **logical** CPUs (HT included), not physical.
+                // The "physical only" guidance from llama.cpp's docs
+                // is right for sustained-pressure server workloads
+                // where HT pairs thrash; for a desktop voice agent
+                // where the LLM only runs for ~5 s per turn and we
+                // want to MAX out the hardware while it's running,
+                // logical-count wins. If sustained throughput
+                // suffers under contention we can revisit.
+                let total = host.cpu_topology.logical_cpus.max(1);
                 let mut fallbacks: Vec<TargetRequest> = Vec::new();
                 fallbacks.push(TargetRequest::SharedCpu { threads: total });
                 WorkloadPreference {

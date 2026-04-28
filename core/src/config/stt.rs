@@ -145,12 +145,16 @@ impl SttChoice {
             },
             #[cfg(feature = "stt-whisper-onnx")]
             SttChoice::WhisperOnnx { .. } => {
-                let total = host.cpu_topology.allocatable_ids.len();
-                let prefer = if total >= 6 { 2 } else { 1 };
+                // STT is the user-perceived first wait (speech ends
+                // → transcription → LLM). Burn every available core
+                // for the ~1.5 s it runs. Use SharedCpu (no
+                // partition consumption) since LLM/TTS aren't
+                // active during STT.
+                let total = host.cpu_topology.logical_cpus.max(1);
                 WorkloadPreference {
                     workload: WorkloadKind::Stt,
                     qos: QosClass::Latency,
-                    fallbacks: vec![TargetRequest::DedicatedCpu { min: 1, prefer }],
+                    fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
                 }
             }
         }

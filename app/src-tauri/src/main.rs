@@ -78,6 +78,44 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     guard
 }
 
+/// Raise the process to `HIGH_PRIORITY_CLASS` on Windows. No-op on
+/// other platforms. Two effects on Windows:
+///   1. The OS scheduler gives us more CPU time during contention.
+///   2. Windows' EcoQoS / "efficiency mode" background-throttling —
+///      enabled by default for processes the OS thinks are
+///      background — is bypassed for HIGH+ priority processes.
+///
+/// On macOS / Linux there's no equivalent that makes sense as a
+/// blanket process-wide knob (per-thread QoS classes / setpriority
+/// nice values are the right primitive but require per-thread
+/// setup). Add platform-specific paths if real measurement shows
+/// throttling there too.
+fn boost_process_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
+        };
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that's
+        // always valid for the calling process; SetPriorityClass is
+        // a single FFI call with no aliasing concerns.
+        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+        if ok != 0 {
+            tracing::info!("voixtin: process priority raised to HIGH_PRIORITY_CLASS");
+        } else {
+            tracing::warn!(
+                "voixtin: SetPriorityClass(HIGH) failed — process stays at default priority"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tracing::debug!(
+            "voixtin: process-priority boost skipped (only implemented on Windows)"
+        );
+    }
+}
+
 fn main() {
     // Set up logging to BOTH stderr (visible in debug `cargo run`)
     // AND a rotating file in the platform config dir (the only
@@ -87,6 +125,17 @@ fn main() {
     // alive for the process lifetime so writes don't get dropped
     // on shutdown.
     let _log_guard = init_logging();
+
+    // Boost process priority so the OS scheduler favours us during
+    // contention with browser tabs / other apps. On Windows this
+    // also exempts us from EcoQoS / efficiency-mode throttling
+    // that the scheduler applies to "background" processes by
+    // default — Surface tablets in particular run hot under that
+    // policy and get clamped to ~1.5 GHz despite spec'd 4.8 GHz
+    // boost. HIGH_PRIORITY_CLASS is the right level: it gets us
+    // unthrottled CPU without crossing into REALTIME_PRIORITY_CLASS
+    // (which can starve audio drivers and the desktop compositor).
+    boost_process_priority();
 
     tauri::Builder::default()
         .setup(|app| {
