@@ -15,7 +15,6 @@ compile_error!(
 );
 
 pub mod audio;
-pub mod config;
 pub mod engine;
 pub mod event;
 #[cfg(feature = "serde")]

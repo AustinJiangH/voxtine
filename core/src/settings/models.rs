@@ -7,7 +7,7 @@
 //! set the per-model field to an absolute path (the resolver
 //! recognises absolutes verbatim).
 
-use crate::config::platform_cache_dir;
+use crate::settings::resolver::platform_cache_dir;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]

@@ -29,16 +29,16 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use voixtin_core::engine::agent::BrainEngineBuilder;
-use voixtin_core::config::{
-    LlmBackend, LlmChoice, ModelResolver, SttBackend, SttChoice, TtsBackend, TtsChoice, VadBackend,
-    VadChoice,
-};
 use voixtin_core::engine::{EngineBuilder, NoOpHandler};
 use voixtin_core::inference::brain::Brain;
+use voixtin_core::settings::{
+    LlmBackend, LlmSettings, ModelResolver, ModelsSettings, SttBackend, SttSettings, TtsBackend,
+    TtsSettings, VadBackend, VadSettings,
+};
 
 // ---------------------------------------------------------------------
 // Python wrapper classes. Each holds an `Option<Backend>` (from
-// `voixtin_core::config`). `VoiceSession` takes ownership by calling
+// `voixtin_core::settings`). `VoiceSession` takes ownership by calling
 // `borrow_mut()` on the Py<Wrapper> and `.take()`ing the inner field.
 // ---------------------------------------------------------------------
 
@@ -64,11 +64,11 @@ impl PyEnergyVad {
     #[pyo3(signature = (sample_rate = 16_000, threshold = 0.02))]
     fn new(sample_rate: u32, threshold: f32) -> PyResult<Self> {
         let backend = build_err(
-            VadChoice::Energy {
+            VadSettings::Energy {
                 sample_rate,
                 threshold,
             }
-            .build(&empty_resolver()),
+            .build(&empty_resolver(), &ModelsSettings::default()),
         )?;
         Ok(Self {
             inner: Some(backend),
@@ -86,7 +86,9 @@ impl PyMockStt {
     #[new]
     #[pyo3(signature = (text = String::from("hello")))]
     fn new(text: String) -> PyResult<Self> {
-        let backend = build_err(SttChoice::Mock { text }.build(&empty_resolver()))?;
+        let backend = build_err(
+            SttSettings::Mock { text }.build(&empty_resolver(), &ModelsSettings::default()),
+        )?;
         Ok(Self {
             inner: Some(backend),
         })
@@ -103,7 +105,9 @@ impl PyMockLlm {
     #[new]
     #[pyo3(signature = (n_ctx = 4096))]
     fn new(n_ctx: u32) -> PyResult<Self> {
-        let backend = build_err(LlmChoice::Mock { n_ctx }.build(&empty_resolver()))?;
+        let backend = build_err(
+            LlmSettings::Mock { n_ctx }.build(&empty_resolver(), &ModelsSettings::default()),
+        )?;
         Ok(Self {
             inner: Some(backend),
         })
@@ -120,7 +124,9 @@ impl PySineTts {
     #[new]
     #[pyo3(signature = (sample_rate = 16_000))]
     fn new(sample_rate: u32) -> PyResult<Self> {
-        let backend = build_err(TtsChoice::Sine { sample_rate }.build(&empty_resolver()))?;
+        let backend = build_err(
+            TtsSettings::Sine { sample_rate }.build(&empty_resolver(), &ModelsSettings::default()),
+        )?;
         Ok(Self {
             inner: Some(backend),
         })

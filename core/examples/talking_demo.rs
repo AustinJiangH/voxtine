@@ -1,5 +1,5 @@
 //! End-to-end "talking demo": real Silero VAD + Whisper ONNX STT +
-//! llama.cpp LLM + Piper TTS, wired through `EngineConfig`.
+//! llama.cpp LLM + Piper TTS, wired through `Settings`.
 //!
 //! Run with:
 //!
@@ -10,7 +10,7 @@
 //!
 //! # Models
 //!
-//! The demo resolves model paths via `ModelResolver`. By default it
+//! The demo resolves model paths via `Settings`'s built-in resolver. By default it
 //! looks for files under `./models/` relative to the repo root. Each
 //! path can be overridden with an environment variable:
 //!
@@ -112,11 +112,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use voixtin_core::audio::{AudioDriverConfig, PlaybackConfig};
-use voixtin_core::config::{
-    platform_cache_dir, EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
-};
 use voixtin_core::engine::pipeline::direct::TurnMetrics;
 use voixtin_core::engine::AgentHandler;
+use voixtin_core::settings::{
+    platform_cache_dir, LlmSettings, ModelsSettings, Settings, SttSettings, TtsSettings,
+    VadSettings,
+};
 
 // ---------------------------------------------------------------------
 // Model-path resolution
@@ -197,7 +198,7 @@ impl ModelPaths {
     /// Returns an error describing every missing path at once, so the
     /// user doesn't have to re-run to discover the next one. Piper is
     /// deliberately NOT checked here — a missing voice file is a
-    /// non-fatal condition (the demo falls back to `TtsChoice::Sine`),
+    /// non-fatal condition (the demo falls back to `TtsSettings::Sine`),
     /// so absence is handled in `choose_tts` instead.
     fn validate(&self) -> Result<()> {
         let mut missing: Vec<String> = Vec::new();
@@ -360,7 +361,7 @@ fn npx_command() -> &'static str {
     }
 }
 
-fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
+fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsSettings {
     // Priority: explicit env override > Kokoro (recognisable English) >
     // Piper (only if a text-type voice is on disk — the Ukrainian
     // default yields babble) > sine. Sine is always a safe fallback —
@@ -373,7 +374,7 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
     let want_kokoro = matches!(env_choice.as_deref(), Some("kokoro"));
 
     if want_sine {
-        return TtsChoice::Sine {
+        return TtsSettings::Sine {
             sample_rate: 48_000,
         };
     }
@@ -384,8 +385,8 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
         // available and no override). `voice` resolves from env later
         // via the Kokoro backend itself.
         let kokoro_voice = env::var("VOIXTIN_KOKORO_VOICE").ok();
-        return TtsChoice::Kokoro {
-            model: kokoro_model.to_string_lossy().into_owned(),
+        return TtsSettings::Kokoro {
+            model: Some(kokoro_model.to_path_buf()),
             voices_dir: None,
             voice: kokoro_voice,
             speed: 1.0,
@@ -408,19 +409,19 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsChoice {
                 "[warn] VOIXTIN_DEMO_TTS=piper but {:?} is missing — falling back to sine",
                 piper_voice
             );
-            return TtsChoice::Sine {
+            return TtsSettings::Sine {
                 sample_rate: 48_000,
             };
         }
-        TtsChoice::Piper {
-            model: piper_voice.to_string_lossy().into_owned(),
+        TtsSettings::Piper {
+            model: Some(piper_voice.to_path_buf()),
             voice: None,
             length_scale: 1.0,
             noise_scale: 0.667,
             noise_w: 0.8,
         }
     } else {
-        TtsChoice::Sine {
+        TtsSettings::Sine {
             sample_rate: 48_000,
         }
     }
@@ -449,25 +450,23 @@ async fn main() -> Result<()> {
     let paths = ModelPaths::resolve().context("resolving model paths")?;
     paths.validate()?;
 
-    let resolver = ModelResolver::empty().with_path(&paths.models_root);
-
-    let vad = VadChoice::Silero {
-        model: paths.vad_file.to_string_lossy().into_owned(),
+    let vad = VadSettings::Silero {
+        model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
         start_threshold: parse_env_f32("VOIXTIN_VAD_START"),
         end_threshold: parse_env_f32("VOIXTIN_VAD_END"),
         min_silence_ms: None,
         min_speech_frames: None,
     };
-    let stt = SttChoice::WhisperOnnx {
-        model: paths.whisper_dir.to_string_lossy().into_owned(),
+    let stt = SttSettings::WhisperOnnx {
+        model: Some(paths.whisper_dir.clone()),
         sample_rate: 16_000,
         use_gpu: false,
         initial_prompt: None,
         intra_op_threads: None,
     };
-    let llm = LlmChoice::LlamaCpp {
-        model: paths.llm_file.to_string_lossy().into_owned(),
+    let llm = LlmSettings::LlamaCpp {
+        model: Some(paths.llm_file.clone()),
         n_ctx: 4096,
         n_gpu_layers: 0,
         seed: 0xFFFF_FFFF,
@@ -483,24 +482,28 @@ async fn main() -> Result<()> {
     eprintln!("  STT:  Whisper @ {:?}", paths.whisper_dir);
     eprintln!("  LLM:  llama.cpp @ {:?}", paths.llm_file);
     match &tts {
-        TtsChoice::Kokoro { model, voice, .. } => {
+        TtsSettings::Kokoro { model, voice, .. } => {
             eprintln!("  TTS:  Kokoro  @ {model:?} (voice={:?})", voice);
         }
-        TtsChoice::Piper { model, .. } => {
+        TtsSettings::Piper { model, .. } => {
             eprintln!("  TTS:  Piper   @ {model:?}");
         }
-        TtsChoice::Sine { sample_rate } => {
+        TtsSettings::Sine { sample_rate } => {
             eprintln!("  TTS:  sine tone ({sample_rate} Hz, fallback)");
         }
     }
     eprintln!();
 
-    let cfg = EngineConfig::new()
+    let models = ModelsSettings {
+        cache_dir: paths.models_root.clone(),
+        ..ModelsSettings::default()
+    };
+    let settings = Settings::new()
         .with_vad(vad)
         .with_stt(stt)
         .with_llm(llm)
         .with_tts(tts)
-        .with_model_resolver(resolver);
+        .with_models(models);
 
     let capture_gain = parse_env_f32("VOIXTIN_DEMO_GAIN").unwrap_or(1.0);
     if capture_gain != 1.0 {
@@ -522,7 +525,7 @@ async fn main() -> Result<()> {
     // immediately-hot behaviour (useful when piping input from a script).
     let auto_start = env::var("VOIXTIN_DEMO_AUTOSTART").ok().is_some();
 
-    let builder = cfg.build_direct().context("building engine")?;
+    let builder = settings.build_direct().context("building engine")?;
     let builder = if auto_start {
         builder
     } else {

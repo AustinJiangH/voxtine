@@ -25,11 +25,11 @@ use std::sync::Arc;
 use std::thread;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use voixtin_core::audio::{FillerConfig, GreetingConfig};
-use voixtin_core::config::{
-    EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
-};
 use voixtin_core::engine::NoOpHandler;
 use voixtin_core::event::EngineEvent;
+use voixtin_core::settings::{
+    LlmSettings, ModelsSettings, Settings, SttSettings, TtsSettings, VadSettings,
+};
 use voixtin_core::RunningEngine;
 
 /// Kick off the dedicated engine thread + return the controller
@@ -315,10 +315,10 @@ async fn build_and_install<R: tauri::Runtime>(
     let paths = resolve_paths(&settings.models).map_err(|e| format!("{e:#}"))?;
 
     push!("Configuring backends", 15);
-    let cfg = build_engine_config(&paths);
+    let core_settings = build_engine_settings(&paths);
 
     push!("Loading models (5–15s on cold cache)", 30);
-    let mut builder = cfg
+    let mut builder = core_settings
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
         .cpal_defaults()
@@ -443,7 +443,7 @@ struct ResolvedPaths {
 fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPaths> {
     use std::env;
     use std::path::PathBuf;
-    use voixtin_core::config::platform_cache_dir;
+    use voixtin_core::settings::platform_cache_dir;
 
     let models_root = match env::var_os("VOIXTIN_MODEL_DIR") {
         Some(p) => PathBuf::from(p),
@@ -641,26 +641,24 @@ fn npx_command() -> String {
     }
 }
 
-fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
-    let resolver = ModelResolver::empty().with_path(&paths.models_root);
-
-    let vad = VadChoice::Silero {
-        model: paths.vad_file.to_string_lossy().into_owned(),
+fn build_engine_settings(paths: &ResolvedPaths) -> Settings {
+    let vad = VadSettings::Silero {
+        model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
         start_threshold: None,
         end_threshold: None,
         min_silence_ms: None,
         min_speech_frames: None,
     };
-    let stt = SttChoice::WhisperOnnx {
-        model: paths.whisper_dir.to_string_lossy().into_owned(),
+    let stt = SttSettings::WhisperOnnx {
+        model: Some(paths.whisper_dir.clone()),
         sample_rate: 16_000,
         use_gpu: false,
         initial_prompt: None,
         intra_op_threads: None, // runtime allocator fills this
     };
-    let llm = LlmChoice::LlamaCpp {
-        model: paths.llm_file.to_string_lossy().into_owned(),
+    let llm = LlmSettings::LlamaCpp {
+        model: Some(paths.llm_file.clone()),
         n_ctx: 4096,
         n_gpu_layers: 0,
         seed: 0xFFFF_FFFF,
@@ -668,8 +666,8 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
     };
     // Prefer Kokoro when its model exists; fall back to Piper.
     let tts = if paths.kokoro_model.exists() {
-        TtsChoice::Kokoro {
-            model: paths.kokoro_model.to_string_lossy().into_owned(),
+        TtsSettings::Kokoro {
+            model: Some(paths.kokoro_model.clone()),
             voices_dir: None,
             voice: None,
             speed: 1.0,
@@ -678,8 +676,8 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
             intra_op_threads: None, // runtime allocator fills this
         }
     } else {
-        TtsChoice::Piper {
-            model: paths.piper_voice.to_string_lossy().into_owned(),
+        TtsSettings::Piper {
+            model: Some(paths.piper_voice.clone()),
             voice: None,
             length_scale: 1.0,
             noise_scale: 0.667,
@@ -687,10 +685,15 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
         }
     };
 
-    EngineConfig::new()
+    let models = ModelsSettings {
+        cache_dir: paths.models_root.clone(),
+        ..ModelsSettings::default()
+    };
+
+    Settings::new()
         .with_vad(vad)
         .with_stt(stt)
         .with_llm(llm)
         .with_tts(tts)
-        .with_model_resolver(resolver)
+        .with_models(models)
 }

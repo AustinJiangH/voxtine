@@ -1,17 +1,14 @@
 //! End-user settings — categorised, mutable, frontend-friendly.
 //!
 //! `Settings` is the value an app (CLI, desktop UI, integration test)
-//! constructs, mutates, and hands to the engine. It separates "what
-//! does the user want" from "what backend instances does the engine
-//! need to instantiate" — that second concern lives in
-//! [`crate::config::EngineConfig`], which is built from a `Settings`
-//! via the engine builder.
-//!
-//! Why split: an app reading settings from a TOML file or a UI form
-//! shouldn't have to construct backend `*Choice` enums by hand and
-//! shouldn't carry the model-resolver tree shape in its data model.
-//! `Settings` is plain data; `EngineConfig` is the boxed/feature-gated
-//! decisions the engine consumes.
+//! constructs, mutates, and hands to the engine. It bundles one
+//! variant-rich enum per capability (VAD, STT, LLM, TTS, denoise) plus
+//! audio I/O, MCP server list, and engine-wide knobs (system prompt,
+//! history limit). A single [`Settings::build_direct`] /
+//! [`Settings::build_agent`] call materialises every backend (resolving
+//! model paths via [`ModelResolver`]), allocates a disjoint slice of
+//! CPU per workload, and returns an [`EngineBuilder`] /
+//! [`BrainEngineBuilder`] ready to run.
 //!
 //! Categorisation:
 //!
@@ -21,39 +18,56 @@
 //! ├── audio      — input/output device hints, gain, sample rate
 //! ├── vad        — Silero/Energy choice + thresholds
 //! ├── denoise    — backend choice (None today)
-//! ├── stt        — backend choice + tunables (pre_roll_ms, …)
+//! ├── stt        — backend choice + tunables
 //! ├── tts        — backend choice + voice + chunking
-//! └── llm        — backend choice + sampling params + system prompt
+//! ├── llm        — backend choice + sampling params
+//! ├── mcp        — MCP server list
+//! ├── system_prompt   — Optional engine-wide system prompt
+//! └── history_limit   — Optional cap on rolling conversation history
 //! ```
 //!
-//! Each category has its own `Default` so apps can override only the
-//! piece they care about (`Settings { audio: my_audio,
-//! ..Settings::default() }`). The top-level `Default` composes all of
-//! them.
+//! Two-step lifecycle:
 //!
-//! `Settings` is `Clone + Debug` so apps can snapshot it for logging
-//! or undo. Persistence (TOML/JSON) is intentionally out of scope here
-//! — when a UI grows that need, derive `serde::Serialize` /
-//! `Deserialize` on the structs at that point. No serde dep today.
+//! ```no_run
+//! use voixtin_core::settings::{Settings, VadSettings, SttSettings, LlmSettings};
+//!
+//! let s = Settings::default()
+//!     .with_stt(SttSettings::Mock { text: "hello".into() })
+//!     .with_llm(LlmSettings::Mock { n_ctx: 4096 });
+//!
+//! // `.build_direct()` or `.build_agent(brain)` consumes the settings
+//! // and returns a ready `EngineBuilder` / `BrainEngineBuilder`.
+//! ```
 
 pub mod audio;
 pub mod denoise;
 pub mod llm;
 pub mod mcp;
 pub mod models;
+pub mod resolver;
 pub mod stt;
 pub mod tts;
 pub mod vad;
 
 pub use audio::AudioSettings;
-pub use denoise::DenoiseSettings;
-pub use llm::LlmSettings;
+pub use denoise::{DenoiseBackend, DenoiseSettings};
+pub use llm::{default_llm_for_platform, LlmBackend, LlmSettings};
 pub use mcp::{McpServerSettings, McpSettings, McpTransportKind};
 pub use models::ModelsSettings;
-pub use stt::SttSettings;
-pub use tts::TtsSettings;
-pub use vad::VadSettings;
+pub use resolver::{platform_cache_dir, ModelResolver};
+pub use stt::{SttBackend, SttSettings};
+pub use tts::{default_tts_for_platform, TtsBackend, TtsSettings};
+pub use vad::{VadBackend, VadSettings};
 
+use crate::engine::agent::BrainEngineBuilder;
+use crate::engine::EngineBuilder;
+use crate::inference::brain::Brain;
+use anyhow::Result;
+
+/// Declarative bundle: one field per decision the engine needs before
+/// it can run. Populate the categories, then call
+/// [`Settings::build_direct`] (for an engine-driven LLM response path)
+/// or [`Settings::build_agent`] (for a user-supplied [`Brain`]).
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub models: ModelsSettings,
@@ -63,63 +77,181 @@ pub struct Settings {
     pub stt: SttSettings,
     pub tts: TtsSettings,
     pub llm: LlmSettings,
-    /// MCP server list. Default empty (no MCP). `Settings::
-    /// to_engine_config()` does NOT auto-connect these — the caller
-    /// builds a registry via `McpSettings::build_registry().await`
-    /// (async) and hands it to `EngineBuilder::with_mcp_registry`.
-    /// Translator integration lands in `feat/mcp-multi-server-m2`
-    /// alongside settings persistence.
+    /// MCP server list. Default empty (no MCP). The build methods do
+    /// NOT auto-connect these — the caller builds a registry via
+    /// [`McpSettings::build_registry`] (async) and hands it to
+    /// `EngineBuilder::with_mcp_registry`. Translator integration
+    /// lands in `feat/mcp-multi-server-m2` alongside settings
+    /// persistence.
     pub mcp: McpSettings,
+    /// System prompt prepended to every LLM request the pipeline runs.
+    /// `None` = no system prompt. Forwarded to `EngineBuilder` and from
+    /// there to `Pipeline::with_system_prompt`.
+    pub system_prompt: Option<String>,
+    /// Cap on the rolling conversation history kept by the pipeline.
+    /// `None` = unbounded. Forwarded to `EngineBuilder::with_history_limit`.
+    pub history_limit: Option<usize>,
 }
 
 impl Settings {
-    /// Same as [`Default::default`] — kept as a method for consistency
-    /// with the rest of the config layer (`EngineConfig::new()` etc.).
+    /// Same as [`Default::default`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Translate user-facing settings into a runtime `EngineConfig`.
-    ///
-    /// Returns an error when the user selected a backend that wasn't
-    /// compiled in (`SttBackendKind::WhisperOnnx` without the
-    /// `arch-whisper-onnx` feature, etc.) — the frontend can show this
-    /// as a "this build doesn't support that backend" message.
-    pub fn to_engine_config(&self) -> anyhow::Result<crate::config::EngineConfig> {
-        use crate::audio::{AudioDriverConfig, PlaybackConfig};
-        use crate::config::{EngineConfig, ModelResolver};
-
-        let resolver = ModelResolver::empty().with_priority_path(&self.models.cache_dir);
-
-        let capture = AudioDriverConfig {
-            sample_rate: self.audio.capture_sample_rate,
-            channels: self.audio.capture_channels,
-            buffer_size: 1024,
-            gain: self.audio.capture_gain,
-        };
-
-        let playback = PlaybackConfig {
-            sample_rate: self.audio.capture_sample_rate,
-            channels: self.audio.capture_channels,
-        };
-
-        let mut cfg = EngineConfig::new()
-            .with_vad(vad::build_choice(&self.vad, &self.models)?)
-            .with_stt(stt::build_choice(&self.stt, &self.models)?)
-            .with_llm(llm::build_choice(&self.llm, &self.models)?)
-            .with_tts(tts::build_choice(&self.tts, &self.models)?)
-            .with_capture(capture)
-            .with_playback(playback)
-            .with_model_resolver(resolver);
-        // LlmSettings carries the system prompt as a plain String for
-        // serde-friendliness; the empty default means "no prompt." Map
-        // accordingly so a frontend that clears the field doesn't end
-        // up sending an empty system message to the model.
-        if !self.llm.system_prompt.is_empty() {
-            cfg = cfg.with_system_prompt(self.llm.system_prompt.clone());
-        }
-        Ok(cfg)
+    pub fn with_vad(mut self, v: VadSettings) -> Self {
+        self.vad = v;
+        self
     }
+    pub fn with_stt(mut self, s: SttSettings) -> Self {
+        self.stt = s;
+        self
+    }
+    pub fn with_llm(mut self, l: LlmSettings) -> Self {
+        self.llm = l;
+        self
+    }
+    pub fn with_tts(mut self, t: TtsSettings) -> Self {
+        self.tts = t;
+        self
+    }
+    pub fn with_denoise(mut self, d: DenoiseSettings) -> Self {
+        self.denoise = d;
+        self
+    }
+    pub fn with_audio(mut self, a: AudioSettings) -> Self {
+        self.audio = a;
+        self
+    }
+    pub fn with_models(mut self, m: ModelsSettings) -> Self {
+        self.models = m;
+        self
+    }
+    pub fn with_mcp(mut self, m: McpSettings) -> Self {
+        self.mcp = m;
+        self
+    }
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(prompt.into());
+        self
+    }
+    pub fn with_history_limit(mut self, n: usize) -> Self {
+        self.history_limit = Some(n);
+        self
+    }
+
+    /// Build a Direct-mode `EngineBuilder`. The LLM drives the
+    /// response; pipeline-level speculation and engine-side tool
+    /// dispatch both apply.
+    ///
+    /// Hardware orchestration: probes the host once, builds a
+    /// `ResourceAllocator`, asks each capability for its
+    /// `default_preference()`, allocates a disjoint slice of CPU /
+    /// GPU per workload, and applies the granted allocation back to
+    /// each setting's config BEFORE `build()` runs. The allocations
+    /// are kept alive on the returned `EngineBuilder` (as a
+    /// `keep_alive` entry) so the pinned thread pools survive for
+    /// the engine's lifetime.
+    pub fn build_direct(
+        mut self,
+    ) -> Result<EngineBuilder<VadBackend, SttBackend, LlmBackend, TtsBackend>> {
+        use crate::runtime::{HostInventory, ResourceAllocator};
+
+        let resolver = build_resolver(&self.models);
+        let host = HostInventory::probe();
+        log::info!("runtime: host inventory — {}", host.summary());
+        let allocator = ResourceAllocator::new(host.clone());
+
+        // Allocate VAD first so the tiny but hot workload doesn't
+        // get squeezed by the larger ones. Then STT (latency-
+        // critical, smaller than LLM), LLM (bulk), TTS (gets what's
+        // left — Phase F's clause flush makes its TTFA dominate but
+        // its total throughput affects the inter-sentence gap).
+        let vad_alloc = allocator.allocate(&self.vad.default_preference(&host))?;
+        let stt_alloc = allocator.allocate(&self.stt.default_preference(&host))?;
+        let llm_alloc = allocator.allocate(&self.llm.default_preference(&host))?;
+        let tts_alloc = allocator.allocate(&self.tts.default_preference(&host))?;
+
+        self.vad.apply_allocation(&vad_alloc)?;
+        self.stt.apply_allocation(&stt_alloc)?;
+        self.llm.apply_allocation(&llm_alloc)?;
+        self.tts.apply_allocation(&tts_alloc)?;
+
+        let vad = self.vad.build(&resolver, &self.models)?;
+        let stt = self.stt.build(&resolver, &self.models)?;
+        let llm = self.llm.build(&resolver, &self.models)?;
+        let tts = self.tts.build(&resolver, &self.models)?;
+        let mut builder = EngineBuilder::new(vad, stt, llm, tts);
+
+        // Hold the allocations + allocator + pools for the engine's
+        // lifetime. Drop on engine teardown returns the cores.
+        builder = builder.keep_alive(allocator);
+        builder = builder.keep_alive((vad_alloc, stt_alloc, llm_alloc, tts_alloc));
+
+        if let Some(prompt) = self.system_prompt {
+            builder = builder.with_system_prompt(prompt);
+        }
+        if let Some(limit) = self.history_limit {
+            builder = builder.with_history_limit(limit);
+        }
+        Ok(builder)
+    }
+
+    /// Build an Agent-mode `BrainEngineBuilder`. The supplied Brain
+    /// drives the response; pipeline-level speculation and engine-
+    /// side tool dispatch don't apply. Same hardware-orchestration
+    /// dance as `build_direct`, minus the LLM allocation (the Brain
+    /// owns its own LLM lifecycle).
+    pub fn build_agent<B>(
+        mut self,
+        brain: B,
+    ) -> Result<BrainEngineBuilder<VadBackend, SttBackend, B, TtsBackend>>
+    where
+        B: Brain + Send + 'static,
+    {
+        use crate::runtime::{HostInventory, ResourceAllocator};
+
+        let resolver = build_resolver(&self.models);
+        let host = HostInventory::probe();
+        log::info!("runtime: host inventory — {}", host.summary());
+        let allocator = ResourceAllocator::new(host.clone());
+
+        let vad_alloc = allocator.allocate(&self.vad.default_preference(&host))?;
+        let stt_alloc = allocator.allocate(&self.stt.default_preference(&host))?;
+        let tts_alloc = allocator.allocate(&self.tts.default_preference(&host))?;
+
+        self.vad.apply_allocation(&vad_alloc)?;
+        self.stt.apply_allocation(&stt_alloc)?;
+        self.tts.apply_allocation(&tts_alloc)?;
+
+        let vad = self.vad.build(&resolver, &self.models)?;
+        let stt = self.stt.build(&resolver, &self.models)?;
+        let tts = self.tts.build(&resolver, &self.models)?;
+        // BrainEngineBuilder doesn't expose `keep_alive` today —
+        // hold the allocations on a sidecar that drops with the
+        // builder. For v1 we leak them (the engine owns them via
+        // `Box<dyn Any>` once the builder lands a keep_alive
+        // method, tracked alongside the unification noted in
+        // engine/agent.rs:290-294). Until then, the allocations
+        // outlive the engine via this Box leak — acceptable for
+        // single-engine processes (the typical Tauri shape).
+        let _alloc_keep_alive: Box<dyn std::any::Any + Send> =
+            Box::new((allocator, vad_alloc, stt_alloc, tts_alloc));
+        // Intentionally Box::leak: the engine has no teardown hook
+        // for arbitrary resources in Agent mode yet. One-time
+        // allocation per process; not a real leak in practice.
+        Box::leak(_alloc_keep_alive);
+
+        Ok(BrainEngineBuilder::new(vad, stt, brain, tts))
+    }
+}
+
+/// Shared resolver factory: prioritise the configured cache dir, then
+/// fall back to the default search order (env var, `./models`,
+/// platform cache dir). Keeps `build_direct` and `build_agent` in
+/// sync without each duplicating the logic.
+fn build_resolver(models: &ModelsSettings) -> ModelResolver {
+    ModelResolver::new().with_priority_path(&models.cache_dir)
 }
 
 #[cfg(test)]
@@ -133,9 +265,6 @@ mod tests {
         // require any model file to exist on disk yet — a frontend
         // reading these into form widgets shouldn't fault.
         assert!(s.audio.capture_gain > 0.0);
-        assert!(s.vad.start_threshold > 0.0 && s.vad.start_threshold <= 1.0);
-        assert!(s.stt.pre_roll_ms > 0);
-        assert!(s.llm.n_ctx >= 1024);
     }
 
     #[test]
@@ -148,7 +277,55 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.audio.capture_gain, 4.0);
-        // Other categories untouched
-        assert_eq!(s.vad.start_threshold, VadSettings::default().start_threshold);
+    }
+
+    /// Smoke test: building a Direct-mode engine with all-mock
+    /// backends should walk the runtime layer end-to-end without
+    /// panic, and assign disjoint cores to each workload. Uses the
+    /// Mock variants so no model files are needed.
+    #[test]
+    fn build_direct_runs_runtime_allocator() {
+        let s = Settings::new()
+            .with_vad(VadSettings::Energy {
+                sample_rate: 16_000,
+                threshold: 0.5,
+            })
+            .with_stt(SttSettings::Mock {
+                text: "hello".into(),
+            })
+            .with_llm(LlmSettings::Mock { n_ctx: 4096 })
+            .with_tts(TtsSettings::Sine {
+                sample_rate: 24_000,
+            });
+        // Just confirm the build succeeds — `build_direct` runs
+        // probe → allocate(VAD/STT/LLM/TTS) → apply → build. If any
+        // step panics or returns Err, this test fails. The disjoint-
+        // core property is already verified in
+        // runtime::allocator::tests.
+        let _builder = s.build_direct().expect("build_direct should succeed for mocks");
+    }
+
+    #[test]
+    fn default_settings_builds_direct_mode_with_mocks() {
+        let s = Settings::default();
+        let builder = s.build_direct().expect("default settings build");
+        // Can't actually run the engine in a unit test (no audio
+        // source / sink wired), but constructing the builder proves
+        // the wiring is right.
+        drop(builder);
+    }
+
+    #[test]
+    fn builder_chain_configures_overrides() {
+        let s = Settings::new()
+            .with_stt(SttSettings::Mock {
+                text: "custom".into(),
+            })
+            .with_llm(LlmSettings::Mock { n_ctx: 8_192 })
+            .with_system_prompt("be terse");
+
+        assert!(matches!(s.stt, SttSettings::Mock { ref text } if text == "custom"));
+        assert!(matches!(s.llm, LlmSettings::Mock { n_ctx: 8_192 }));
+        assert_eq!(s.system_prompt.as_deref(), Some("be terse"));
     }
 }

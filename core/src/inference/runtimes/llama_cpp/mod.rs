@@ -1221,9 +1221,11 @@ fn role_str(role: Role) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::llm::{LlmBackend, LlmChoice};
-    use crate::config::resolver::ModelResolver;
     use crate::inference::traits::{GenerationRequest, LlmEvent, Message, SamplingParams};
+    use crate::settings::llm::{LlmBackend, LlmSettings};
+    use crate::settings::models::ModelsSettings;
+    use crate::settings::resolver::ModelResolver;
+    use std::path::PathBuf;
 
     #[test]
     fn default_config_has_sane_defaults() {
@@ -1606,15 +1608,15 @@ mod tests {
     fn llama_cpp_choice_errors_on_missing_model() {
         // Relative name + empty resolver → no search path hit → clean
         // `model … not found` error instead of a panic.
-        let choice = LlmChoice::LlamaCpp {
-            model: "does-not-exist.gguf".into(),
+        let s = LlmSettings::LlamaCpp {
+            model: Some(PathBuf::from("does-not-exist.gguf")),
             n_ctx: 2048,
             n_gpu_layers: 0,
             seed: DEFAULT_SEED,
             threads: 0,
         };
-        let err = choice
-            .build(&ModelResolver::empty())
+        let err = s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
             .err()
             .expect("build should fail when the model is missing");
         let msg = format!("{err:#}");
@@ -1630,14 +1632,16 @@ mod tests {
         // clean error, not a panic.
         let bogus =
             std::env::temp_dir().join("voixtin-definitely-not-a-real-model.gguf");
-        let choice = LlmChoice::LlamaCpp {
-            model: bogus.to_string_lossy().into_owned(),
+        let s = LlmSettings::LlamaCpp {
+            model: Some(bogus),
             n_ctx: 2048,
             n_gpu_layers: 0,
             seed: DEFAULT_SEED,
             threads: 0,
         };
-        assert!(choice.build(&ModelResolver::empty()).is_err());
+        assert!(s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .is_err());
     }
 
     // --------------------------------------------------------------

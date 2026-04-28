@@ -1,104 +1,268 @@
-//! TTS settings — backend choice + voice + chunking behaviour.
+//! TTS backend selection.
 
-use crate::config::tts::TtsChoice;
+use crate::inference::traits::{SineToneTts, TtsProvider};
+use crate::media::AudioFrame;
+use crate::settings::resolver::ModelResolver;
 use crate::settings::ModelsSettings;
 use anyhow::Result;
-// `bail!` is referenced only inside #[cfg(not(feature = …))] arms,
-// which compile out when the relevant feature is on. Use the macro
-// path inline below so the import doesn't go "unused" under
-// --features arch-kokoro,arch-piper.
+#[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum TtsBackendKind {
-    /// 440 Hz sine. Audio-out smoke test, no model file needed.
-    Sine,
-    #[default]
-    Kokoro,
-    Piper,
+#[cfg(feature = "arch-kokoro")]
+use crate::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
+#[cfg(feature = "arch-piper")]
+use crate::inference::architectures::piper::{PiperConfig, PiperTts};
+
+pub enum TtsBackend {
+    Sine(SineToneTts),
+    #[cfg(feature = "arch-piper")]
+    Piper(Box<PiperTts>),
+    #[cfg(feature = "arch-kokoro")]
+    Kokoro(Box<KokoroTts>),
 }
 
-#[derive(Debug, Clone)]
-pub struct TtsSettings {
-    pub backend: TtsBackendKind,
-
-    /// Voice identifier. Backend-specific:
-    /// * Kokoro: a voice name like `af_heart`, `am_michael`, …
-    /// * Piper:  ignored (the voice is the model file itself).
-    /// * Sine:   ignored.
-    pub voice: String,
-
-    /// Force-split a sentence at this length even if no punctuation
-    /// has appeared. Trades sentence-level naturalness for lower
-    /// time-to-first-audio on long monologues.
-    pub max_phrase_chars: usize,
-}
-
-impl Default for TtsSettings {
-    fn default() -> Self {
-        Self {
-            backend: TtsBackendKind::default(),
-            voice: "af_heart".to_string(),
-            // Mirror the Kokoro backend's own default so settings-
-            // driven configs land where the direct API does. See
-            // [`crate::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS`].
-            max_phrase_chars: 80,
+impl TtsProvider for TtsBackend {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            TtsBackend::Sine(t) => t.sample_rate(),
+            #[cfg(feature = "arch-piper")]
+            TtsBackend::Piper(t) => t.sample_rate(),
+            #[cfg(feature = "arch-kokoro")]
+            TtsBackend::Kokoro(t) => t.sample_rate(),
+        }
+    }
+    fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
+        match self {
+            TtsBackend::Sine(t) => t.synthesize(text),
+            #[cfg(feature = "arch-piper")]
+            TtsBackend::Piper(t) => t.synthesize(text),
+            #[cfg(feature = "arch-kokoro")]
+            TtsBackend::Kokoro(t) => t.synthesize(text),
+        }
+    }
+    fn synthesize_stream(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(AudioFrame) -> bool,
+    ) -> Result<()> {
+        match self {
+            TtsBackend::Sine(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "arch-piper")]
+            TtsBackend::Piper(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "arch-kokoro")]
+            TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
         }
     }
 }
 
-pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<TtsChoice> {
-    // Future MLX-backed Kokoro will land as its own
-    // `TtsBackendKind` arm once the bridge is wired under
-    // `inference/architectures/kokoro/` (per-runtime sub-files,
-    // alongside the ONNX one). Until then settings exposes the
-    // ONNX backends only.
-    match s.backend {
-        TtsBackendKind::Sine => Ok(TtsChoice::Sine { sample_rate: 48_000 }),
-        TtsBackendKind::Kokoro => {
-            #[cfg(feature = "arch-kokoro")]
-            {
-                Ok(TtsChoice::Kokoro {
-                    model: models.tts_kokoro.clone(),
-                    voices_dir: None,
-                    voice: Some(s.voice.clone()),
-                    speed: 1.0,
-                    british_english: false,
-                    max_phrase_chars: s.max_phrase_chars,
-                    // Filled in by `EngineConfig::build_direct` after
-                    // the runtime allocator decides — leave `None`
-                    // here so the settings layer doesn't lock in a
-                    // value the runtime might want to override.
-                    intra_op_threads: None,
-                })
+#[derive(Debug, Clone)]
+pub enum TtsSettings {
+    /// Sine tone. No model; useful for smoke tests.
+    Sine {
+        sample_rate: u32,
+    },
+    /// Piper voice file. `model: None` falls back to
+    /// [`ModelsSettings::tts_piper_voice`].
+    #[cfg(feature = "arch-piper")]
+    Piper {
+        model: Option<PathBuf>,
+        voice: Option<String>,
+        length_scale: f32,
+        noise_scale: f32,
+        noise_w: f32,
+    },
+    /// Kokoro ONNX. `model: None` falls back to
+    /// [`ModelsSettings::tts_kokoro`]; `voices_dir: None` lets the
+    /// architecture adapter pick its own default.
+    #[cfg(feature = "arch-kokoro")]
+    Kokoro {
+        model: Option<PathBuf>,
+        voices_dir: Option<PathBuf>,
+        voice: Option<String>,
+        speed: f32,
+        british_english: bool,
+        max_phrase_chars: usize,
+        intra_op_threads: Option<usize>,
+    },
+}
+
+impl TtsSettings {
+    /// Default hardware preference for this TTS choice. Post-cleanup
+    /// these are CPU-only — accelerated paths land in per-runtime
+    /// source files under `inference/architectures/<arch>/` (e.g. a
+    /// future `runtime_mlx.rs` sibling to the ONNX one), not here.
+    pub fn default_preference(
+        &self,
+        #[allow(unused_variables)] host: &crate::runtime::HostInventory,
+    ) -> crate::runtime::WorkloadPreference {
+        #[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+        use crate::runtime::{QosClass, TargetRequest};
+        use crate::runtime::{WorkloadKind, WorkloadPreference};
+        match self {
+            TtsSettings::Sine { .. } => {
+                WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1)
             }
-            #[cfg(not(feature = "arch-kokoro"))]
-            {
-                let _ = (models, s);
-                anyhow::bail!(
-                    "TtsBackendKind::Kokoro selected but the \
-                     `arch-kokoro` feature is not enabled in this build"
-                );
-            }
-        }
-        TtsBackendKind::Piper => {
             #[cfg(feature = "arch-piper")]
-            {
-                Ok(TtsChoice::Piper {
-                    model: models.tts_piper_voice.clone(),
-                    voice: Some(s.voice.clone()),
-                    length_scale: 1.0,
-                    noise_scale: 0.667,
-                    noise_w: 0.8,
-                })
-            }
-            #[cfg(not(feature = "arch-piper"))]
-            {
-                let _ = (models, s);
-                anyhow::bail!(
-                    "TtsBackendKind::Piper selected but the \
-                     `arch-piper` feature is not enabled in this build"
-                );
+            TtsSettings::Piper { .. } => WorkloadPreference {
+                workload: WorkloadKind::Tts,
+                qos: QosClass::Latency,
+                fallbacks: vec![TargetRequest::DedicatedCpu { min: 1, prefer: 1 }],
+            },
+            #[cfg(feature = "arch-kokoro")]
+            TtsSettings::Kokoro { .. } => {
+                // Use logical CPUs (HT-included). Same reasoning as
+                // LLM: max out hardware while synthesis is running,
+                // accept any HT cache-thrash as the lesser evil vs
+                // leaving cores idle.
+                let total = host.cpu_topology.logical_cpus.max(1);
+                WorkloadPreference {
+                    workload: WorkloadKind::Tts,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
+                }
             }
         }
+    }
+
+    /// Mutate this choice's config to honour the granted allocation.
+    pub fn apply_allocation(
+        &mut self,
+        #[allow(unused_variables)] alloc: &crate::runtime::Allocation,
+    ) -> Result<()> {
+        match self {
+            TtsSettings::Sine { .. } => Ok(()),
+            #[cfg(feature = "arch-piper")]
+            TtsSettings::Piper { .. } => Ok(()),
+            #[cfg(feature = "arch-kokoro")]
+            TtsSettings::Kokoro {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
+                *intra_op_threads = Some(ids.len().max(1));
+                Ok(())
+            }
+        }
+    }
+
+    pub fn build(
+        &self,
+        resolver: &ModelResolver,
+        models: &ModelsSettings,
+    ) -> Result<TtsBackend> {
+        #[cfg(not(any(feature = "arch-piper", feature = "arch-kokoro")))]
+        let _ = (resolver, models);
+        match self {
+            TtsSettings::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
+            #[cfg(feature = "arch-piper")]
+            TtsSettings::Piper {
+                model,
+                voice: _voice,
+                length_scale,
+                noise_scale,
+                noise_w,
+            } => {
+                let model_path = resolve_model_path(resolver, model.as_deref(), &models.tts_piper_voice)?;
+                let cfg = PiperConfig {
+                    model_path,
+                    speaker_id: None,
+                    length_scale: *length_scale,
+                    noise_scale: *noise_scale,
+                    noise_w: *noise_w,
+                };
+                let engine = PiperTts::new(cfg)?;
+                Ok(TtsBackend::Piper(Box::new(engine)))
+            }
+            #[cfg(feature = "arch-kokoro")]
+            TtsSettings::Kokoro {
+                model,
+                voices_dir,
+                voice,
+                speed,
+                british_english,
+                max_phrase_chars,
+                intra_op_threads,
+            } => {
+                let model_path = resolve_model_path(resolver, model.as_deref(), &models.tts_kokoro)?;
+                let voices_resolved = match voices_dir {
+                    Some(d) => Some(resolver.resolve(&d.to_string_lossy())?),
+                    None => None,
+                };
+                let cfg = KokoroConfig {
+                    model_path,
+                    voices_dir: voices_resolved,
+                    voice: voice.clone(),
+                    speed: *speed,
+                    british_english: *british_english,
+                    max_phrase_chars: *max_phrase_chars,
+                    intra_op_threads: *intra_op_threads,
+                };
+                let engine = KokoroTts::new(cfg)?;
+                Ok(TtsBackend::Kokoro(Box::new(engine)))
+            }
+        }
+    }
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        TtsSettings::Sine {
+            sample_rate: 48_000,
+        }
+    }
+}
+
+/// Resolve an optional explicit model path; fall back to the
+/// `ModelsSettings` default when `None`.
+#[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+fn resolve_model_path(
+    resolver: &ModelResolver,
+    explicit: Option<&std::path::Path>,
+    default_name: &str,
+) -> Result<PathBuf> {
+    match explicit {
+        Some(p) => resolver.resolve(&p.to_string_lossy()),
+        None => resolver.resolve(default_name),
+    }
+}
+
+pub fn default_tts_for_platform() -> TtsSettings {
+    TtsSettings::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sine_choice_builds() {
+        let s = TtsSettings::Sine {
+            sample_rate: 24_000,
+        };
+        let backend = s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .unwrap();
+        assert_eq!(backend.sample_rate(), 24_000);
+    }
+
+    #[test]
+    #[cfg(feature = "arch-piper")]
+    fn piper_choice_fails_cleanly_when_model_is_missing() {
+        let s = TtsSettings::Piper {
+            model: Some(PathBuf::from("definitely-not-a-real-voice.onnx")),
+            voice: None,
+            length_scale: 1.0,
+            noise_scale: 0.667,
+            noise_w: 0.8,
+        };
+        let err = s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .err()
+            .expect("expected an error for a missing piper model");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not found") || msg.contains("does not exist"),
+            "unexpected error message: {msg}"
+        );
     }
 }
