@@ -104,36 +104,20 @@ impl LlmChoice {
         #[allow(unused_variables)] host: &crate::runtime::HostInventory,
     ) -> crate::runtime::WorkloadPreference {
         use crate::runtime::{
-            CudaTargetOpts, QosClass, RocmTargetOpts, TargetRequest, WorkloadKind,
-            WorkloadPreference,
+            QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
         };
         match self {
             LlmChoice::Mock { .. } => {
                 WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1)
             }
             #[cfg(feature = "llm-llama-cpp")]
-            LlmChoice::LlamaCpp { n_gpu_layers, .. } => {
-                let mut fallbacks: Vec<TargetRequest> = Vec::new();
-                // If the user already asked for GPU layers, prefer
-                // GPU paths. Otherwise stay on CPU (their explicit
-                // 0 means CPU-only).
-                if *n_gpu_layers > 0 {
-                    fallbacks.push(TargetRequest::Cuda {
-                        ordinal: None,
-                        opts: CudaTargetOpts::default(),
-                    });
-                    fallbacks.push(TargetRequest::Rocm {
-                        ordinal: None,
-                        opts: RocmTargetOpts::default(),
-                    });
-                }
-                // Phase V policy: max hardware when alone. The LLM
-                // asks for ALL physical cores via SharedCpu so the
-                // partition allocator doesn't deplete cores
-                // available to TTS. Contention with TTS is handled
-                // by Kokoro's dynamic two-session shift, not by
-                // exclusive CPU reservation.
+            LlmChoice::LlamaCpp { .. } => {
+                // CPU-only preference. llama.cpp's CUDA / Metal
+                // paths (when built with --features cuda / metal)
+                // are picked up by llama.cpp itself via its own
+                // `n_gpu_layers` config — not by this allocator.
                 let total = host.cpu_topology.physical_cores.max(1);
+                let mut fallbacks: Vec<TargetRequest> = Vec::new();
                 fallbacks.push(TargetRequest::SharedCpu { threads: total });
                 WorkloadPreference {
                     workload: WorkloadKind::Llm,
@@ -154,36 +138,10 @@ impl LlmChoice {
         match self {
             LlmChoice::Mock { .. } => Ok(()),
             #[cfg(feature = "llm-llama-cpp")]
-            LlmChoice::LlamaCpp {
-                threads,
-                n_gpu_layers,
-                ..
-            } => {
+            LlmChoice::LlamaCpp { threads, .. } => {
                 use crate::runtime::ComputeTargetId;
-                match &alloc.target {
-                    ComputeTargetId::CpuCores { ids, .. } => {
-                        *threads = ids.len() as i32;
-                    }
-                    ComputeTargetId::CudaDevice { .. }
-                    | ComputeTargetId::RocmDevice { .. } => {
-                        // GPU allocation: keep whatever n_gpu_layers
-                        // the user set (or default to "all" if they
-                        // left it at 0 + we got a GPU).
-                        if *n_gpu_layers == 0 {
-                            *n_gpu_layers = 99;
-                        }
-                        // Helper-thread count (CPU-side dispatch +
-                        // sampler) — leave llama.cpp's default for
-                        // GPU mode unless the alloc explicitly
-                        // included CPU helper cores.
-                    }
-                    other => {
-                        log::warn!(
-                            "llm: allocator returned unsupported target {other:?} \
-                             — keeping configured threads={threads}"
-                        );
-                    }
-                }
+                let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
+                *threads = ids.len() as i32;
                 Ok(())
             }
         }

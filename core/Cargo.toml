@@ -55,36 +55,22 @@ stt-whisper-cpp = ["dep:whisper-rs"]
 #   f32, not pickles, despite the repo's metadata suggesting otherwise).
 tts-piper = ["dep:serde_json"]
 tts-kokoro = ["dep:misaki-rs"]
-# Apple-MLX-backed Kokoro for the macOS native path. Stub today —
-# the variant exists in `TtsBackend` / `TtsChoice` so consumers can
-# reference it from configuration ahead of the real implementation
-# landing, but `KokoroMlxTts::new` returns a "not implemented"
-# error. See `core/src/inference/tts/kokoro_mlx.rs` for the
-# contributor entry-point (mlx-rs port vs Swift bridge tradeoff).
-# Gated additionally on `target_os = "macos"` at the use site so a
-# Windows / Linux build that flips the flag still compiles.
-tts-kokoro-mlx = []
 
-# GPU execution providers for the ORT-backed models (Whisper STT,
-# Kokoro/Piper TTS). Default off — the build stays self-contained and
-# CPU-only. With either of these on, callers must also provide an
-# ORT runtime that has the matching EP compiled in:
+# Hardware-acceleration features. voixtin's accelerated paths are
+# **only** for the two targets we actually ship: NVIDIA via CUDA and
+# Apple Silicon via MLX. The cross-vendor ORT-EP abstraction
+# (DirectML / CoreML EP / OpenVINO) was tried and dropped — the
+# runtimes are fundamentally different and fighting `ort` to bridge
+# them across vendors gave us segfaults and zero performance wins.
+# Each accelerated build lives in its own per-target source dir
+# (`inference/{llm,stt,tts}/{cuda,mlx}/`) and uses the runtime each
+# vendor actually optimises for.
 #
-# * `gpu-directml` — Windows DirectML EP. Pyke's prebuilt `ort`
-#   binaries do NOT include DirectML; the typical setup is to point
-#   `ort` at Microsoft's `Microsoft.ML.OnnxRuntime.DirectML` NuGet
-#   via `ORT_STRATEGY=system` + `ORT_LIB_LOCATION=…`, then ship
-#   `DirectML.dll` + `onnxruntime.dll` next to the binary at deploy
-#   time. See `core/src/inference/ort_ep.rs` for the rationale and
-#   the `2026-04-23 ORT Runtime Crate (Considered, Deferred)` design
-#   doc for the wider context.
-# * `gpu-coreml` — macOS CoreML EP. Reserved for the eventual macOS
-#   port; no consumers today. Falls through to CPU on non-macOS.
-#
-# Silero VAD deliberately stays on CPU regardless of these flags —
-# 2.3 MB run every 32 ms loses to GPU dispatch overhead.
-gpu-directml = ["ort/directml"]
-gpu-coreml = ["ort/coreml"]
+# `cuda` and `mlx` are mutually exclusive at runtime — pick one per
+# build. CPU-only (default) stays available for laptops without
+# either acceleration target.
+cuda = []  # llama.cpp CUDA + future ORT-CUDA wiring; lands per-backend
+mlx = []   # mlx-rs bridges; macOS-only, gated at use sites
 
 # MCP (Model Context Protocol) client. When on, the engine can connect
 # outwards to MCP servers (filesystem, browser, GitHub, etc.) so the LLM

@@ -112,18 +112,8 @@ pub struct KokoroConfig {
     /// Cap ORT's intra-op thread pool for this session. `None` =
     /// library default. Wired by the runtime layer's
     /// `ResourceAllocator` so Kokoro doesn't oversubscribe a
-    /// hyperthreaded CPU. See [[2026-04-27 Hardware Resource
-    /// Orchestration]].
+    /// hyperthreaded CPU.
     pub intra_op_threads: Option<usize>,
-    /// Whether to register GPU execution providers for this
-    /// session. Wired by the runtime layer based on whether the
-    /// allocator granted a GPU target (true) or a CPU one (false).
-    /// `false` keeps the session pure-CPU even on a build with
-    /// `gpu-directml` / `gpu-coreml` enabled — necessary on
-    /// hardware where the GPU EP crashes (e.g. Surface Pro 8 +
-    /// Iris Xe + DirectML, see `runtime::profile`).
-    /// Default: false.
-    pub use_gpu_ep: bool,
 }
 
 /// Default for `KokoroConfig::max_phrase_chars`. Mirrored in
@@ -141,7 +131,6 @@ impl Default for KokoroConfig {
             british_english: false,
             max_phrase_chars: DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
-            use_gpu_ep: false,
         }
     }
 }
@@ -337,13 +326,7 @@ impl KokoroTts {
             voice_path
         );
 
-        let sb_raw = Session::builder()?;
-        let mut sb = if config.use_gpu_ep {
-            crate::inference::ort_ep::apply_execution_providers(sb_raw)?
-        } else {
-            log::info!("KokoroTts: GPU EP registration skipped (use_gpu_ep=false)");
-            sb_raw
-        };
+        let mut sb = Session::builder()?;
         if let Some(n) = config.intra_op_threads {
             sb = sb.with_intra_threads(n.max(1)).map_err(|e| {
                 anyhow::anyhow!("failed to set kokoro intra_op_num_threads={n}: {e}")
@@ -550,22 +533,6 @@ impl TtsProvider for KokoroTts {
             }
         }
         Ok(())
-    }
-
-    fn capabilities(&self) -> crate::inference::tts::TtsCapabilities {
-        // Kokoro int8 ONNX on CPU runs at roughly 0.3–0.5× realtime
-        // depending on the device — slower than realtime, so the
-        // filler-orchestrator should fire faster for it. Streams
-        // multiple frames per sentence (split internally on
-        // terminators). Mid-synth abort works because the
-        // synthesize_stream loop checks `emit()`'s return.
-        crate::inference::tts::TtsCapabilities {
-            native_sample_rate: KOKORO_SAMPLE_RATE,
-            native_channels: 1,
-            streaming: true,
-            realtime_factor: 0.4,
-            supports_mid_synth_abort: true,
-        }
     }
 }
 

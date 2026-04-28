@@ -68,7 +68,7 @@ pub(crate) fn build_choice(s: &TtsSettings, models: &ModelsSettings) -> Result<T
                     // the runtime allocator decides — leave `None`
                     // here so the settings layer doesn't lock in a
                     // value the runtime might want to override.
-                    intra_op_threads: None, use_gpu_ep: false,
+                    intra_op_threads: None,
                 })
             }
             #[cfg(not(feature = "tts-kokoro"))]

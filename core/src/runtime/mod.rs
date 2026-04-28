@@ -1,40 +1,27 @@
-//! Hardware-resource orchestration.
+//! Runtime layer — kept slim post-cleanup.
 //!
-//! Three concurrent ML workloads (STT, LLM, TTS) run inside one
-//! voixtin process. By default each one asks for `num_physical_cores`
-//! threads — they thrash each other's L1/L2/L3 cache and end up at
-//! roughly half their solo speed. This module is the coordination
-//! layer that hands each workload a **disjoint, pinned core set** (or
-//! a GPU stream, where supported) so they don't fight.
+//! What used to live here: a cross-vendor hardware orchestration
+//! abstraction with `HardwareProfile`, per-vendor `TargetRequest`
+//! variants (DirectML / CoreML / OpenVINO / CUDA / ROCm), profile-
+//! gated EP registration, dynamic shift across two Kokoro sessions,
+//! and a `ResourceAllocator` with disjoint CPU partitioning.
 //!
-//! See [[2026-04-27 Hardware Resource Orchestration]] for the full
-//! design. The high-level shape:
+//! Why it's gone: voixtin's accelerated paths are now CUDA-only on
+//! Windows/Linux + NVIDIA, and MLX-only on macOS Apple Silicon.
+//! Each lives in its own per-target source tree
+//! (`inference/{llm,stt,tts}/{cuda,mlx}/`) and uses the runtime each
+//! vendor actually optimises for. There's no shared abstraction
+//! between CUDA and MLX worth maintaining — they're entirely
+//! different runtimes, not different EPs to plug into a generic
+//! engine.
 //!
-//! ```text
-//! +-----------------+   probe   +----------------+
-//! |  HostInventory  | --------> |  CpuTopology   |
-//! +--------+--------+           |  CudaDevices   |
-//!          |                    |  RocmDevices   |
-//!          v                    |  ...           |
-//! +-----------------+           +----------------+
-//! | ResourceAlloc   |
-//! +--------+--------+
-//!          | per-backend
-//!          | default_preference()
-//!          v
-//! +-----------------+   allocate(pref)   +-------------+
-//! | WorkloadPref    | -----------------> | Allocation  |
-//! +-----------------+                    +-------------+
-//!                                              |
-//!                          apply_allocation()  v
-//!                                  (each ResourceAwareProvider)
-//! ```
-//!
-//! Phase II is the headline win: static CPU partition, four backends
-//! wired (Silero VAD, Whisper STT, llama.cpp LLM, Kokoro TTS). Phase
-//! III adds the shared ORT environment so two ORT sessions don't
-//! both spawn their own intra-op pool. Phase IV adds GPU paths;
-//! Phase V (dynamic shift) is its own design pass.
+//! What's left: the CPU thread-pool primitive (`PinnedThreadPool`)
+//! and host inventory (`HostInventory`), useful for capping
+//! `intra_op_num_threads` on either target so llama.cpp helper
+//! threads don't fight Whisper/Kokoro for cores. The allocator type
+//! survives in stripped form for back-compat with anything that
+//! still calls into it; new code should just use the inventory
+//! directly.
 
 pub mod allocation;
 pub mod allocator;
@@ -42,22 +29,12 @@ pub mod aware_provider;
 pub mod host;
 pub mod ort_shared;
 pub mod preference;
-pub mod profile;
-pub mod state;
 pub mod target;
 
 pub use allocation::{Allocation, PinnedThreadPool};
-pub use allocator::{ResourceAllocator, AllocationError};
+pub use allocator::{AllocationError, ResourceAllocator};
 pub use aware_provider::ResourceAwareProvider;
 pub use host::{CpuTopology, HostInventory};
 pub use ort_shared::OrtSharedEnv;
-pub use profile::{
-    detect as detect_profile, AppleSilicon, GenericCpu, HardwareProfile, NvidiaCudaDesktop,
-    SurfaceProIntelXe,
-};
-pub use state::RuntimeState;
-pub use preference::{
-    AppleComputeUnits, CoreMlOpts, CudaTargetOpts, DmlTargetOpts, OpenVinoOpts, QosClass,
-    RocmTargetOpts, TargetRequest, WorkloadKind, WorkloadPreference,
-};
+pub use preference::{QosClass, TargetRequest, WorkloadKind, WorkloadPreference};
 pub use target::ComputeTargetId;

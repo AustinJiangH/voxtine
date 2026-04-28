@@ -54,31 +54,11 @@ dirs = "5"
 window-vibrancy = "0.6"
 
 [features]
-# Default off. Building with `--features gpu` flips voixtin-core's
-# `gpu-directml` (Windows) and `gpu-coreml` (macOS) features so the
-# ORT-backed Whisper / Kokoro / Piper sessions register the matching
-# GPU execution provider. CoreML works out of the box on macOS;
-# DirectML on Windows additionally requires:
-#
-#   1. A DirectML-capable ORT runtime, e.g. Microsoft's
-#      `Microsoft.ML.OnnxRuntime.DirectML` NuGet, with
-#      `ORT_STRATEGY=system` + `ORT_LIB_LOCATION=…` pointing at the
-#      extracted `runtimes/win-x64/native/` subtree at build time.
-#   2. Shipping `DirectML.dll` + `onnxruntime.dll` next to the final
-#      binary at deploy time.
-#
-# OFF BY DEFAULT — see [[2026-04-26 GPU Crash Investigation]].
-# Empirically the DirectML EP segfaults during ORT session
-# initialisation (STATUS_ACCESS_VIOLATION) on at least one stock
-# Windows 11 box, after graph optimization completes and the EP
-# starts allocating GPU resources. ORT's own per-node "Force
-# fallback to CPU" partition logs ran to completion, but the
-# session commit crashed before any inference. Until we have a
-# reproducer + fix, the only safe default is CPU.
-#
-# Users who want acceleration build with `--features gpu`. CoreML
-# on macOS hasn't been reported as crashing — the same flag flips
-# both EPs because the pair share the umbrella, but the crash
-# evidence is Windows-only.
+# Default off. The accelerated paths are vendor-specific — pick one
+# at build time:
+#   cargo app                              CPU only (default)
+#   cargo build --features cuda ...        NVIDIA CUDA build
+#   cargo build --features mlx  ...        Apple Silicon MLX build
 default = []
-gpu = ["voixtin-core/gpu-directml", "voixtin-core/gpu-coreml"]
+cuda = ["voixtin-core/cuda"]
+mlx  = ["voixtin-core/mlx"]

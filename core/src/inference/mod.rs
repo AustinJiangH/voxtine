@@ -14,6 +14,5 @@
 pub mod brain;
 pub mod denoise;
 pub mod llm;
-pub mod ort_ep;
 pub mod stt;
 pub mod tts;

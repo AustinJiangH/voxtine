@@ -165,7 +165,7 @@ impl PiperTts {
             );
         }
 
-        let session = crate::inference::ort_ep::apply_execution_providers(Session::builder()?)?
+        let session = Session::builder()?
             .commit_from_file(&onnx_path)
             .with_context(|| format!("failed to load Piper ONNX {onnx_path:?}"))?;
 
@@ -338,20 +338,6 @@ impl TtsProvider for PiperTts {
             }
         }
         Ok(())
-    }
-
-    fn capabilities(&self) -> crate::inference::tts::TtsCapabilities {
-        // Piper on CPU runs near or above realtime for typical short
-        // sentences (1.5–3× RTF). Streams multiple frames per
-        // sentence (split internally + per-phoneme-batch). Mid-synth
-        // abort honored via the per-chunk emit() check.
-        crate::inference::tts::TtsCapabilities {
-            native_sample_rate: self.sample_rate,
-            native_channels: 1,
-            streaming: true,
-            realtime_factor: 2.0,
-            supports_mid_synth_abort: true,
-        }
     }
 }
 

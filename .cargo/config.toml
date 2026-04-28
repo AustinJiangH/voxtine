@@ -60,21 +60,16 @@ demo-dev  = "run -p voixtin-core --example talking_demo --features stt-whisper-o
 # THE Tauri-app commands. Use these — don't hand-type the cargo
 # invocation each time.
 #
-#   cargo app          → debug build with GPU EP enabled (DirectML on
-#                        Windows, CoreML on macOS). The runtime layer
-#                        gates per-workload eligibility via
-#                        `HardwareProfile`, so on Surface Pro 8 / Iris
-#                        Xe DirectML is auto-disabled and the engine
-#                        falls back to CPU cleanly.
-#   cargo app-cpu      → debug build, CPU only. Use this if the GPU
-#                        build crashes on a hardware combo we haven't
-#                        added a profile for yet.
-#   cargo app-release  → release build with GPU. Slower to compile,
-#                        ~2-3x faster at runtime. Use this for
-#                        latency-sensitive testing.
-app          = "run --manifest-path app/src-tauri/Cargo.toml --features gpu"
-app-cpu      = "run --manifest-path app/src-tauri/Cargo.toml"
-app-release  = "run --release --manifest-path app/src-tauri/Cargo.toml --features gpu"
+#   cargo app          → CPU-only debug build. Default. Works on
+#                        every machine.
+#   cargo app-cuda     → CUDA build. NVIDIA discrete GPU + Linux/Windows.
+#   cargo app-mlx      → MLX build. Apple Silicon macOS only.
+#   cargo app-release  → release build, CPU. Slower to compile,
+#                        ~2-3x faster at runtime.
+app          = "run --manifest-path app/src-tauri/Cargo.toml"
+app-cuda     = "run --manifest-path app/src-tauri/Cargo.toml --features cuda"
+app-mlx      = "run --manifest-path app/src-tauri/Cargo.toml --features mlx"
+app-release  = "run --release --manifest-path app/src-tauri/Cargo.toml"
 
 # DirectML variants — STUB. Uncomment after enabling the env vars
 # above + running `powershell -File scripts\install-ort-dlls.ps1`

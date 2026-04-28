@@ -57,7 +57,7 @@ pub(crate) fn build_choice(s: &SttSettings, models: &ModelsSettings) -> Result<S
                     sample_rate: 16_000,
                     use_gpu: false,
                     initial_prompt: None,
-                    intra_op_threads: None, use_gpu_ep: false, // runtime allocator fills this
+                    intra_op_threads: None, // runtime allocator fills this
                 })
             }
             #[cfg(not(feature = "stt-whisper-onnx"))]

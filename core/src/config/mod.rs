@@ -138,9 +138,7 @@ impl EngineConfig {
 
         let host = HostInventory::probe();
         log::info!("runtime: host inventory — {}", host.summary());
-        let profile = crate::runtime::detect_profile(&host);
-        log::info!("runtime: hardware profile — {}", profile.id());
-        let allocator = ResourceAllocator::with_profile(host.clone(), profile);
+        let allocator = ResourceAllocator::new(host.clone());
 
         // Allocate VAD first so the tiny but hot workload doesn't
         // get squeezed by the larger ones. Then STT (latency-
@@ -193,9 +191,7 @@ impl EngineConfig {
 
         let host = HostInventory::probe();
         log::info!("runtime: host inventory — {}", host.summary());
-        let profile = crate::runtime::detect_profile(&host);
-        log::info!("runtime: hardware profile — {}", profile.id());
-        let allocator = ResourceAllocator::with_profile(host.clone(), profile);
+        let allocator = ResourceAllocator::new(host.clone());
 
         let vad_alloc = allocator.allocate(&self.vad.default_preference(&host))?;
         let stt_alloc = allocator.allocate(&self.stt.default_preference(&host))?;
