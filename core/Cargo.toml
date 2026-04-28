@@ -73,7 +73,17 @@ llm-openvino = []
 # `cuda` and `mlx` are mutually exclusive at runtime — pick one per
 # build. CPU-only (default) stays available for laptops without
 # either acceleration target.
-cuda = []  # llama.cpp CUDA + future ORT-CUDA wiring; lands per-backend
+#
+# `cuda` flows into `llama-cpp-2`'s own `cuda` feature using the `?/`
+# weak-dep syntax: it only forwards when `arch-llama-cpp` is also on
+# (so `--features cuda` alone on a build without llama.cpp is a no-op
+# rather than a hard error). Future ORT-CUDA wiring will add a second
+# entry here once `runtimes/onnx/session.rs` is extracted.
+#
+# Pair with `n_gpu_layers = 99` on the LLM settings (handled in
+# `settings/llm.rs`'s default — bumps to 99 when the cuda feature is
+# on so layers actually offload).
+cuda = ["llama-cpp-2?/cuda"]
 mlx = []   # mlx-rs bridges; macOS-only, gated at use sites
 
 # MCP (Model Context Protocol) client. When on, the engine can connect

@@ -22,7 +22,9 @@ pub struct LlmSettings {
     /// Context window in tokens.
     pub n_ctx: u32,
 
-    /// GPU layers to offload (llama.cpp). 0 = CPU only.
+    /// GPU layers to offload (llama.cpp). 0 = CPU only. The default
+    /// is 99 when the `cuda` feature is on (full offload) and 0
+    /// otherwise; users can override either way.
     pub n_gpu_layers: u32,
 
     /// CPU threads (llama.cpp). 0 = let the runtime decide.
@@ -42,7 +44,12 @@ impl Default for LlmSettings {
                             Reply in one or two short sentences."
                 .to_string(),
             n_ctx: 4096,
-            n_gpu_layers: 0,
+            // CUDA build offloads every layer; CPU build keeps it at 0.
+            // The `cuda` Cargo feature also forwards to
+            // `llama-cpp-2/cuda` so the underlying llama.cpp is built
+            // with CUDA support — without that, setting n_gpu_layers
+            // > 0 silently does nothing.
+            n_gpu_layers: if cfg!(feature = "cuda") { 99 } else { 0 },
             threads: 0,
             max_tokens: 256,
         }
