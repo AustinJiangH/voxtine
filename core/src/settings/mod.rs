@@ -15,7 +15,6 @@
 //! ```text
 //! Settings
 //! ├── models     — cache dir, per-model relative paths
-//! ├── audio      — input/output device hints, gain, sample rate
 //! ├── vad        — Silero/Energy choice + thresholds
 //! ├── denoise    — backend choice (None today)
 //! ├── stt        — backend choice + tunables
@@ -25,6 +24,14 @@
 //! ├── system_prompt   — Optional engine-wide system prompt
 //! └── history_limit   — Optional cap on rolling conversation history
 //! ```
+//!
+//! Audio I/O (input device, gain, sample rate hints) is configured
+//! directly on the returned [`EngineBuilder`] via `cpal_defaults()` /
+//! `cpal_with_input(...)`. It's not part of `Settings` because today's
+//! callers either accept defaults or wire device-specific hints
+//! contextually (env-var driven in the demo, OS-default in tauri); a
+//! `Settings`-level audio section would be load-bearing dead code
+//! until either a UI or persistence layer actually drives it.
 //!
 //! Two-step lifecycle:
 //!
@@ -39,7 +46,6 @@
 //! // and returns a ready `EngineBuilder` / `BrainEngineBuilder`.
 //! ```
 
-pub mod audio;
 pub mod denoise;
 pub mod llm;
 pub mod mcp;
@@ -49,7 +55,6 @@ pub mod stt;
 pub mod tts;
 pub mod vad;
 
-pub use audio::AudioSettings;
 pub use denoise::{DenoiseBackend, DenoiseSettings};
 pub use llm::{default_llm_for_platform, LlmBackend, LlmSettings};
 pub use mcp::{McpServerSettings, McpSettings, McpTransportKind};
@@ -71,7 +76,6 @@ use anyhow::Result;
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub models: ModelsSettings,
-    pub audio: AudioSettings,
     pub vad: VadSettings,
     pub denoise: DenoiseSettings,
     pub stt: SttSettings,
@@ -117,10 +121,6 @@ impl Settings {
     }
     pub fn with_denoise(mut self, d: DenoiseSettings) -> Self {
         self.denoise = d;
-        self
-    }
-    pub fn with_audio(mut self, a: AudioSettings) -> Self {
-        self.audio = a;
         self
     }
     pub fn with_models(mut self, m: ModelsSettings) -> Self {
@@ -270,23 +270,19 @@ mod tests {
 
     #[test]
     fn default_settings_constructs_without_panic() {
-        let s = Settings::default();
-        // Each category should have a sensible default that doesn't
-        // require any model file to exist on disk yet — a frontend
-        // reading these into form widgets shouldn't fault.
-        assert!(s.audio.capture_gain > 0.0);
+        // Smoke: just ensure the aggregate Default impl walks every
+        // category and produces a value without panic. Per-category
+        // defaults are exercised in their own modules' tests.
+        let _ = Settings::default();
     }
 
     #[test]
     fn category_default_can_be_overridden_in_isolation() {
         let s = Settings {
-            audio: AudioSettings {
-                capture_gain: 4.0,
-                ..AudioSettings::default()
-            },
+            llm: LlmSettings::Mock { n_ctx: 8_192 },
             ..Settings::default()
         };
-        assert_eq!(s.audio.capture_gain, 4.0);
+        assert!(matches!(s.llm, LlmSettings::Mock { n_ctx: 8_192 }));
     }
 
     /// Smoke test: building a Direct-mode engine with all-mock
