@@ -121,6 +121,10 @@ pub enum SttChoice {
         /// Cap ORT's intra-op pool. `None` = library default. Wired
         /// by `runtime::ResourceAllocator` via `apply_allocation`.
         intra_op_threads: Option<usize>,
+        /// Whether to register GPU EPs for the Whisper sessions.
+        /// Wired by `apply_allocation`. `false` = pure-CPU even on
+        /// GPU-enabled builds.
+        use_gpu_ep: bool,
     },
 }
 
@@ -179,11 +183,19 @@ impl SttChoice {
             SttChoice::WhisperCpp { .. } => Ok(()),
             #[cfg(feature = "stt-whisper-onnx")]
             SttChoice::WhisperOnnx {
-                intra_op_threads, ..
+                intra_op_threads,
+                use_gpu_ep,
+                ..
             } => {
                 use crate::runtime::ComputeTargetId;
-                if let ComputeTargetId::CpuCores { ids, .. } = &alloc.target {
-                    *intra_op_threads = Some(ids.len().max(1));
+                match &alloc.target {
+                    ComputeTargetId::CpuCores { ids, .. } => {
+                        *intra_op_threads = Some(ids.len().max(1));
+                        *use_gpu_ep = false;
+                    }
+                    _ => {
+                        *use_gpu_ep = true;
+                    }
                 }
                 Ok(())
             }
@@ -221,6 +233,7 @@ impl SttChoice {
                 use_gpu,
                 initial_prompt,
                 intra_op_threads,
+                use_gpu_ep,
             } => {
                 let resolved = resolver.resolve(model)?;
                 let engine = WhisperOnnxEngine::new(SttConfig {
@@ -229,6 +242,7 @@ impl SttChoice {
                     use_gpu: *use_gpu,
                     initial_prompt: initial_prompt.clone(),
                     intra_op_threads: *intra_op_threads,
+                    use_gpu_ep: *use_gpu_ep,
                 })?;
                 Ok(SttBackend::WhisperOnnx(Box::new(engine)))
             }
@@ -262,7 +276,7 @@ mod tests {
         let choice = SttChoice::WhisperCpp {
             model: "nonexistent.bin".into(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, use_gpu_ep: false,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());
@@ -278,7 +292,7 @@ mod tests {
         let choice = SttChoice::WhisperOnnx {
             model: "nonexistent-onnx-dir".into(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, use_gpu_ep: false,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());
@@ -290,7 +304,7 @@ mod tests {
         let choice = SttChoice::WhisperOnnx {
             model: "any.onnx".into(),
             sample_rate: 0,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, use_gpu_ep: false,
             initial_prompt: None,
         };
         assert!(choice.build(&ModelResolver::empty()).is_err());

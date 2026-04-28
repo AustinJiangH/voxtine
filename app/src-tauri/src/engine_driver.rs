@@ -657,7 +657,7 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
         sample_rate: 16_000,
         use_gpu: false,
         initial_prompt: None,
-        intra_op_threads: None, // runtime allocator fills this
+        intra_op_threads: None, use_gpu_ep: false, // runtime allocator fills this
     };
     let llm = LlmChoice::LlamaCpp {
         model: paths.llm_file.to_string_lossy().into_owned(),
@@ -675,7 +675,7 @@ fn build_engine_config(paths: &ResolvedPaths) -> EngineConfig {
             speed: 1.0,
             british_english: false,
             max_phrase_chars: voixtin_core::inference::tts::kokoro::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None, // runtime allocator fills this
+            intra_op_threads: None, use_gpu_ep: false, // runtime allocator fills this
         }
     } else {
         TtsChoice::Piper {

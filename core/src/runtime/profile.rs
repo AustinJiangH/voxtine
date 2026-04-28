@@ -46,21 +46,31 @@ pub trait HardwareProfile: Send + Sync {
     /// Short identifier for logs / telemetry. Lowercase, dotted.
     fn id(&self) -> &'static str;
 
-    /// True when this profile thinks DirectML EP is safe to register.
-    /// Default: true on Windows when DirectML adapters are present.
-    /// Profiles override to refuse DML on known-bad driver versions.
+    /// True when this profile thinks DirectML EP is safe to register
+    /// in general. Default: true on Windows when DirectML adapters
+    /// are present. Profiles override to refuse DML on known-bad
+    /// driver versions or hardware. Per-workload gates
+    /// (`allow_directml_for_*`) ride on top of this.
     fn allow_directml_ep(&self, host: &HostInventory) -> bool {
         cfg!(target_os = "windows") && !host.directml_adapters.is_empty()
     }
 
-    /// Whether to register DirectML for the **TTS** workload. Some
-    /// profiles allow DML for STT but skip it for TTS — the QDQ-
-    /// quantised Kokoro graph is a known DML hazard, so the safe
-    /// default is "STT yes, TTS no" until the Kokoro variant proves
-    /// stable on the user's specific GPU.
+    /// Whether to register DirectML for the **STT** workload.
+    /// Defaults to `allow_directml_ep` — i.e. if DML is allowed at
+    /// all on this profile, STT can use it. Profiles override to
+    /// block specific workloads (e.g. SurfaceProIntelXe blocks both
+    /// STT and TTS today pending DML fixes).
+    fn allow_directml_for_stt(&self, host: &HostInventory) -> bool {
+        self.allow_directml_ep(host)
+    }
+
+    /// Whether to register DirectML for the **TTS** workload. Same
+    /// shape as `allow_directml_for_stt`. Default: enabled iff DML
+    /// is allowed on this profile at all. Conservative profiles
+    /// (Surface) block this until the QDQ-quantised Kokoro graph
+    /// is proven safe on the user's specific GPU + driver.
     fn allow_directml_for_tts(&self, host: &HostInventory) -> bool {
-        let _ = host;
-        false
+        self.allow_directml_ep(host)
     }
 
     /// Whether to register CoreML EP. Default: macOS only.
@@ -92,17 +102,36 @@ impl HardwareProfile for GenericCpu {
 }
 
 /// Surface Pro 8 / 9 / 10 with Tiger Lake (or later) Intel Iris Xe
-/// iGPU. DirectML EP is allowed but Whisper-only by default —
-/// Kokoro on DML hits known QDQ hazards. CPU thread count capped
-/// at physical cores (4 on Tiger Lake i7-1185G7).
+/// iGPU.
+///
+/// **DirectML EP is disabled by default** on this profile. Empirical
+/// finding: even with `with_memory_pattern(false)` (Microsoft's
+/// documented requirement for the DML EP), session commit on the
+/// int8 Whisper encoder still segfaults with `STATUS_ACCESS_VIOLATION`
+/// on Iris Xe Gen 12 LP. The QDQ-quantised graphs both Whisper and
+/// Kokoro use are documented as a DML hazard
+/// (microsoft/onnxruntime#10267), and this profile's hardware
+/// reproduces it reliably.
+///
+/// Override per workload by setting the env vars
+/// `VOIXTIN_FORCE_DML_STT=1` / `VOIXTIN_FORCE_DML_TTS=1` — useful
+/// for testing when a future ORT / driver / DML version might fix
+/// the underlying issue.
+///
+/// CPU thread count is capped at physical cores (4 on Tiger Lake
+/// i7-1185G7) so hyperthreading doesn't make ORT thrash.
 pub struct SurfaceProIntelXe;
 
 impl HardwareProfile for SurfaceProIntelXe {
     fn id(&self) -> &'static str {
         "surface-pro.intel-xe"
     }
+    fn allow_directml_for_stt(&self, _host: &HostInventory) -> bool {
+        // Disabled by default; opt in to test future fixes.
+        std::env::var("VOIXTIN_FORCE_DML_STT").ok().as_deref() == Some("1")
+    }
     fn allow_directml_for_tts(&self, _host: &HostInventory) -> bool {
-        false
+        std::env::var("VOIXTIN_FORCE_DML_TTS").ok().as_deref() == Some("1")
     }
 }
 

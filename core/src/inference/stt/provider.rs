@@ -27,6 +27,14 @@ pub struct SttConfig {
     /// allocator so STT doesn't fight LLM/TTS for cores. See
     /// [[2026-04-27 Hardware Resource Orchestration]].
     pub intra_op_threads: Option<usize>,
+    /// Whether to register GPU execution providers for the Whisper
+    /// sessions. Wired by the runtime layer based on the
+    /// allocation. `false` keeps the session pure-CPU even when
+    /// `gpu-directml` / `gpu-coreml` is built in — necessary on
+    /// hardware where the GPU EP crashes (Surface Pro 8 + Iris Xe
+    /// reproduces a `STATUS_ACCESS_VIOLATION` on int8 Whisper
+    /// session commit). Default: false.
+    pub use_gpu_ep: bool,
 }
 
 impl Default for SttConfig {
@@ -37,6 +45,7 @@ impl Default for SttConfig {
             use_gpu: false,
             initial_prompt: None,
             intra_op_threads: None,
+            use_gpu_ep: false,
         }
     }
 }

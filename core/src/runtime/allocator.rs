@@ -66,6 +66,11 @@ pub enum AllocationError {
 /// cores to the free pool.
 pub struct ResourceAllocator {
     inventory: HostInventory,
+    /// Per-machine profile that gates per-workload EP eligibility
+    /// (e.g. "this Surface Pro 8 is allergic to DirectML for both
+    /// STT and TTS, fall back to CPU"). Defaults to `GenericCpu`
+    /// when the constructor isn't given one.
+    profile: Box<dyn crate::runtime::HardwareProfile>,
     state: Arc<Mutex<AllocatorState>>,
 }
 
@@ -82,9 +87,20 @@ struct AllocatorState {
 
 impl ResourceAllocator {
     pub fn new(inventory: HostInventory) -> Self {
+        Self::with_profile(inventory, Box::new(crate::runtime::GenericCpu))
+    }
+
+    /// Construct with a specific `HardwareProfile`. Use this from
+    /// `EngineConfig::build_direct` so the profile detected at boot
+    /// gates per-workload EP eligibility.
+    pub fn with_profile(
+        inventory: HostInventory,
+        profile: Box<dyn crate::runtime::HardwareProfile>,
+    ) -> Self {
         let free_cores = inventory.cpu_topology.allocatable_ids.clone();
         Self {
             inventory,
+            profile,
             state: Arc::new(Mutex::new(AllocatorState {
                 free_cores,
                 ort_cpu_thread_total: 0,
@@ -153,7 +169,9 @@ impl ResourceAllocator {
             }
             // Vendor escape hatches — satisfied only when both the
             // matching feature is on AND the inventory enumerates
-            // a device. Otherwise we fall through (return None).
+            // a device AND the profile permits this workload to use
+            // it. Otherwise we fall through (return None) and the
+            // caller tries the next entry in the fallback chain.
             TargetRequest::Cuda { ordinal, .. } => {
                 Ok(self.alloc_specific_gpu_cuda(workload, qos, *ordinal))
             }
@@ -161,6 +179,14 @@ impl ResourceAllocator {
                 Ok(self.alloc_specific_gpu_rocm(workload, qos, *ordinal))
             }
             TargetRequest::DirectMl { ordinal, .. } => {
+                if !self.profile_allows_directml(workload) {
+                    log::info!(
+                        "runtime: DirectML refused for {} by profile {:?}",
+                        workload.name(),
+                        self.profile.id(),
+                    );
+                    return Ok(None);
+                }
                 Ok(self.alloc_specific_gpu_directml(workload, qos, *ordinal))
             }
             TargetRequest::AppleCoreML { units, .. } => {
@@ -294,7 +320,11 @@ impl ResourceAllocator {
     ) -> Option<Allocation> {
         // Priority order for AnyGpu: CoreML on macOS (best for
         // ANE-routable workloads), then CUDA, ROCm, DirectML.
-        if self.inventory.coreml_available {
+        // The profile gates DirectML per workload (see
+        // `profile_allows_directml`); CoreML / CUDA / ROCm aren't
+        // gated yet because we don't have known-bad-config
+        // evidence for those paths yet.
+        if self.inventory.coreml_available && self.profile.allow_coreml_ep(&self.inventory) {
             return Some(self.gpu_alloc(
                 workload,
                 qos,
@@ -318,13 +348,34 @@ impl ResourceAllocator {
             ));
         }
         if let Some(d) = self.inventory.directml_adapters.first() {
-            return Some(self.gpu_alloc(
-                workload,
-                qos,
-                ComputeTargetId::DirectMlAdapter { ordinal: d.ordinal },
-            ));
+            if self.profile_allows_directml(workload) {
+                return Some(self.gpu_alloc(
+                    workload,
+                    qos,
+                    ComputeTargetId::DirectMlAdapter { ordinal: d.ordinal },
+                ));
+            }
+            log::info!(
+                "runtime: DirectML adapter present but profile {:?} refuses it for {}; \
+                 trying next fallback",
+                self.profile.id(),
+                workload.name(),
+            );
         }
         None
+    }
+
+    fn profile_allows_directml(&self, workload: WorkloadKind) -> bool {
+        if !self.profile.allow_directml_ep(&self.inventory) {
+            return false;
+        }
+        match workload {
+            WorkloadKind::Stt => self.profile.allow_directml_for_stt(&self.inventory),
+            WorkloadKind::Tts => self.profile.allow_directml_for_tts(&self.inventory),
+            // VAD is hard-coded CPU. LLM uses llama.cpp, not ORT —
+            // its GPU path is its own n_gpu_layers config.
+            WorkloadKind::Vad | WorkloadKind::Llm | WorkloadKind::Denoise => true,
+        }
     }
 
     fn alloc_specific_gpu_cuda(

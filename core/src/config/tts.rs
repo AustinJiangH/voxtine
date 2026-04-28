@@ -126,6 +126,11 @@ pub enum TtsChoice {
         /// ORT `intra_op_num_threads`. `None` = library default.
         /// Wired by `runtime::ResourceAllocator` via `apply_allocation`.
         intra_op_threads: Option<usize>,
+        /// Whether to register GPU EPs for the Kokoro session.
+        /// Wired by `apply_allocation` based on whether the
+        /// allocator granted a GPU target. Defaults to `false` so
+        /// CPU paths stay pure-CPU even on GPU-enabled builds.
+        use_gpu_ep: bool,
     },
     /// Apple-MLX-backed Kokoro. Same fields as `Kokoro` (model and
     /// voice files share the on-disk layout); the runtime is the
@@ -222,11 +227,20 @@ impl TtsChoice {
             TtsChoice::Piper { .. } => Ok(()),
             #[cfg(feature = "tts-kokoro")]
             TtsChoice::Kokoro {
-                intra_op_threads, ..
+                intra_op_threads,
+                use_gpu_ep,
+                ..
             } => {
                 use crate::runtime::ComputeTargetId;
-                if let ComputeTargetId::CpuCores { ids, .. } = &alloc.target {
-                    *intra_op_threads = Some(ids.len().max(1));
+                match &alloc.target {
+                    ComputeTargetId::CpuCores { ids, .. } => {
+                        *intra_op_threads = Some(ids.len().max(1));
+                        *use_gpu_ep = false;
+                    }
+                    _ => {
+                        // GPU target — let ORT pick its intra-op pool.
+                        *use_gpu_ep = true;
+                    }
                 }
                 Ok(())
             }
@@ -270,6 +284,7 @@ impl TtsChoice {
                 british_english,
                 max_phrase_chars,
                 intra_op_threads,
+                use_gpu_ep,
             } => {
                 let model_path = resolver.resolve(model)?;
                 let voices_resolved = match voices_dir {
@@ -284,6 +299,7 @@ impl TtsChoice {
                     british_english: *british_english,
                     max_phrase_chars: *max_phrase_chars,
                     intra_op_threads: *intra_op_threads,
+                    use_gpu_ep: *use_gpu_ep,
                 };
                 let engine = KokoroTts::new(cfg)?;
                 Ok(TtsBackend::Kokoro(Box::new(engine)))
