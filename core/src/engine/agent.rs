@@ -12,13 +12,13 @@ use crate::audio::{
     PlaybackConfig, Resampler,
 };
 use crate::media::AudioFrame;
-use crate::brain_pipeline::BrainPipeline;
-use crate::engine::{AgentHandler, RunningEngine, RunningEngineCore};
+use crate::engine::direct::{AgentHandler, RunningEngine, RunningEngineCore};
+use crate::engine::pipeline::agent::BrainPipeline;
+use crate::engine::pipeline::direct::PipelineEvent;
 use crate::event::EngineEvent;
 use crate::inference::brain::Brain;
 use crate::inference::traits::SttProvider;
 use crate::inference::traits::TtsProvider;
-use crate::pipeline::PipelineEvent;
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
@@ -143,7 +143,7 @@ where
                 // Stateful rate-adaptation between TTS native rate
                 // (e.g. 22050 Hz for Piper) and the playback sink
                 // (e.g. 48000 Hz for the cpal default). See
-                // engine.rs::TTS task for the rationale.
+                // engine/direct.rs::TTS task for the rationale.
                 let sink_rate = sink_for_emit.sample_rate();
                 let mut resampler: Option<(u32, Resampler)> = None;
                 let synth_result = tts.synthesize_stream(&text, &mut |frame| {
@@ -309,7 +309,7 @@ mod tests {
     use super::*;
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
-    use crate::engine::NoOpHandler;
+    use crate::engine::direct::NoOpHandler;
     use crate::inference::traits::{SttProvider, Transcript};
     use crate::inference::traits::SineToneTts;
     use crate::media::AudioFrame;

@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use voixtin_core::brain_engine::BrainEngineBuilder;
+use voixtin_core::engine::agent::BrainEngineBuilder;
 use voixtin_core::config::{
     LlmBackend, LlmChoice, ModelResolver, SttBackend, SttChoice, TtsBackend, TtsChoice, VadBackend,
     VadChoice,

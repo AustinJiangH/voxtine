@@ -14,7 +14,7 @@ use voixtin_core::inference::traits::{LlmConfig, MistralEngine};
 use voixtin_core::inference::traits::{SttProvider, Transcript};
 use voixtin_core::inference::traits::SineToneTts;
 use voixtin_core::media::AudioFrame;
-use voixtin_core::pipeline::TurnMetrics;
+use voixtin_core::engine::pipeline::direct::TurnMetrics;
 
 /// Stub STT: returns a fixed response on every finalisation. Lets the
 /// demo run without a Whisper model.

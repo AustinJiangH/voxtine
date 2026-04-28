@@ -18,7 +18,7 @@ use crate::event::EngineEvent;
 use crate::inference::traits::LlmProvider;
 use crate::inference::traits::SttProvider;
 use crate::inference::traits::TtsProvider;
-use crate::pipeline::{
+use crate::engine::pipeline::direct::{
     ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, TurnMetrics,
 };
 use anyhow::{anyhow, Result};

@@ -20,7 +20,7 @@ use crate::inference::traits::FinishReason;
 use crate::inference::traits::SttProvider;
 use crate::inference::workers::stt::{self as stt_worker, SttCommand, SttResult};
 use crate::media::{AudioFrame, TokenFrame};
-use crate::pipeline::{PipelineEvent, TurnMetrics};
+use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

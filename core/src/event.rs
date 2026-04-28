@@ -12,7 +12,7 @@
 //! and so on.
 
 use crate::inference::traits::{FinishReason, ToolCall};
-use crate::pipeline::{PipelineEvent, TurnMetrics};
+use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
 use std::time::Instant;
 
 /// Monotonic event timestamp — a transparent `Instant` wrapper.
@@ -43,7 +43,7 @@ use std::time::Instant;
 ///   latency calculation or ordering assertions.
 ///
 /// For exact latency measurements, use the `Duration` fields on
-/// [`crate::pipeline::TurnMetrics`] — they're computed at the emit
+/// [`crate::engine::pipeline::direct::TurnMetrics`] — they're computed at the emit
 /// site from monotonic `Instant`s and serialize as exact millis.
 /// For ordering, use the `turn_id` field that most event variants
 /// carry, or sort by emit-site receive order.
@@ -429,7 +429,7 @@ mod timestamp_tests {
 mod serde_tests {
     use super::*;
     use crate::inference::traits::{FinishReason, ToolCall};
-    use crate::pipeline::TurnMetrics;
+    use crate::engine::pipeline::direct::TurnMetrics;
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
 

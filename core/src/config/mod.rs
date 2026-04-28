@@ -38,7 +38,7 @@ pub use tts::{default_tts_for_platform, TtsBackend, TtsChoice};
 pub use vad::{VadBackend, VadChoice};
 
 use crate::audio::{AudioDriverConfig, PlaybackConfig};
-use crate::brain_engine::BrainEngineBuilder;
+use crate::engine::agent::BrainEngineBuilder;
 use crate::engine::EngineBuilder;
 use crate::inference::brain::Brain;
 use anyhow::Result;
@@ -209,7 +209,7 @@ impl EngineConfig {
         // builder. For v1 we leak them (the engine owns them via
         // `Box<dyn Any>` once the builder lands a keep_alive
         // method, tracked alongside the unification noted in
-        // brain_engine.rs:290-294). Until then, the allocations
+        // engine/agent.rs:290-294). Until then, the allocations
         // outlive the engine via this Box leak — acceptable for
         // single-engine processes (the typical Tauri shape).
         let _alloc_keep_alive: Box<dyn std::any::Any + Send> =

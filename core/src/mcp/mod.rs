@@ -34,7 +34,7 @@
 //! turn launch and merges them into `GenerationRequest.tools`. When
 //! `LlmEvent::ToolCall` arrives, the pipeline calls
 //! `dispatcher.dispatch(call) -> Message::tool` (async), then submits
-//! that message via the existing [`crate::pipeline::ToolResultBus`].
+//! that message via the existing [`crate::engine::pipeline::direct::ToolResultBus`].
 //! The dispatcher emits [`McpEvent`]s along the way for observability.
 //!
 //! See `2026-04-23 MCP Client Architecture.md` for the full design.

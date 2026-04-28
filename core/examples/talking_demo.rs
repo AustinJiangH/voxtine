@@ -115,8 +115,8 @@ use voixtin_core::audio::{AudioDriverConfig, PlaybackConfig};
 use voixtin_core::config::{
     platform_cache_dir, EngineConfig, LlmChoice, ModelResolver, SttChoice, TtsChoice, VadChoice,
 };
+use voixtin_core::engine::pipeline::direct::TurnMetrics;
 use voixtin_core::engine::AgentHandler;
-use voixtin_core::pipeline::TurnMetrics;
 
 // ---------------------------------------------------------------------
 // Model-path resolution
