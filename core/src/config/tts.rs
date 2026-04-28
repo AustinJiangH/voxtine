@@ -123,12 +123,22 @@ pub enum TtsChoice {
         /// Force-split intra-clause inputs longer than this (chars).
         /// See `KokoroConfig::max_phrase_chars` for tuning notes.
         max_phrase_chars: usize,
-        /// ORT `intra_op_num_threads` for the Kokoro session.
-        /// `None` = library default (typically physical core count,
-        /// which is what gives us the contention we're trying to
-        /// fix). Wired from `runtime::Allocation` via
-        /// `apply_allocation`.
+        /// ORT `intra_op_num_threads` for the FAST Kokoro session.
+        /// `None` = library default (= max parallelism, all cores).
+        /// Used when the LLM is idle — the dominant case.
         intra_op_threads: Option<usize>,
+        /// ORT `intra_op_num_threads` for the optional QUIET
+        /// session, used when `runtime_state.llm_busy` is true.
+        /// `None` = single-session mode (no Phase V dynamic shift).
+        /// `Some(N)` = build a second Kokoro session sized to N
+        /// threads at engine boot. Memory: ~80 MB extra.
+        intra_op_threads_quiet: Option<usize>,
+        /// Live runtime state shared with the engine. The synth path
+        /// reads `runtime_state.llm_busy()` per clause to pick the
+        /// fast or quiet session. `None` = always-fast (no dynamic
+        /// behaviour). Wired from `EngineConfig::build_direct` via
+        /// `apply_allocation`.
+        runtime_state: Option<std::sync::Arc<crate::runtime::RuntimeState>>,
     },
     /// Apple-MLX-backed Kokoro. Same fields as `Kokoro` (model and
     /// voice files share the on-disk layout); the runtime is the
@@ -169,8 +179,15 @@ impl TtsChoice {
             },
             #[cfg(feature = "tts-kokoro")]
             TtsChoice::Kokoro { .. } => {
-                let total = host.cpu_topology.allocatable_ids.len();
-                let prefer_cpu = if total >= 8 { 2 } else { 1 };
+                // Phase V policy: maximise hardware whenever the
+                // workload is alone. Kokoro asks for ALL physical
+                // cores (the actual cap when the LLM is also active
+                // is set by the quiet session — see
+                // `apply_allocation`). The allocator's "exclusive
+                // partition" guarantee is relaxed here on purpose:
+                // we share cores with the LLM but pick a different
+                // ORT session per dispatch based on `llm_busy`.
+                let total = host.cpu_topology.physical_cores.max(1);
                 WorkloadPreference {
                     workload: WorkloadKind::Tts,
                     qos: QosClass::Latency,
@@ -182,10 +199,14 @@ impl TtsChoice {
                                 serialise_run: true,
                             },
                         },
-                        TargetRequest::DedicatedCpu {
-                            min: 1,
-                            prefer: prefer_cpu,
-                        },
+                        // Phase V: ask for ALL cores via SharedCpu.
+                        // The fast Kokoro session uses them when the
+                        // LLM is idle; the quiet session (1-2
+                        // threads) takes over when `llm_busy` flips.
+                        // No partition depletion — LLM also asks for
+                        // all cores; the dynamic-shift design is the
+                        // contention story.
+                        TargetRequest::SharedCpu { threads: total },
                     ],
                 }
             }
@@ -198,6 +219,27 @@ impl TtsChoice {
                     opts: crate::runtime::CoreMlOpts::default(),
                 }],
             },
+        }
+    }
+
+    /// Plumb the engine's shared `RuntimeState` into this choice
+    /// before allocation. Wired by `EngineConfig::build_direct`
+    /// once per build. No-op for choices that don't read runtime
+    /// state (sine, piper).
+    pub fn attach_runtime_state(
+        &mut self,
+        state: std::sync::Arc<crate::runtime::RuntimeState>,
+    ) {
+        match self {
+            TtsChoice::Sine { .. } => {}
+            #[cfg(feature = "tts-piper")]
+            TtsChoice::Piper { .. } => {}
+            #[cfg(feature = "tts-kokoro")]
+            TtsChoice::Kokoro { runtime_state, .. } => {
+                *runtime_state = Some(state);
+            }
+            #[cfg(all(feature = "tts-kokoro-mlx", target_os = "macos"))]
+            TtsChoice::KokoroMlx { .. } => {}
         }
     }
 
@@ -214,11 +256,24 @@ impl TtsChoice {
             TtsChoice::Piper { .. } => Ok(()),
             #[cfg(feature = "tts-kokoro")]
             TtsChoice::Kokoro {
-                intra_op_threads, ..
+                intra_op_threads,
+                intra_op_threads_quiet,
+                ..
             } => {
                 use crate::runtime::ComputeTargetId;
                 if let ComputeTargetId::CpuCores { ids, .. } = &alloc.target {
-                    *intra_op_threads = Some(ids.len().max(1));
+                    let total = ids.len().max(1);
+                    // Fast session: full thread count. This is what
+                    // Kokoro uses when the LLM is idle (the dominant
+                    // case after Phase F's clause flush — most
+                    // sentences synthesise after `LlmTurnFinished`).
+                    *intra_op_threads = Some(total);
+                    // Quiet session: small thread count, used during
+                    // active LLM generation so Kokoro doesn't fight
+                    // llama.cpp for L2/L3 cache. Sized to leave the
+                    // bulk of cores for the LLM during the brief
+                    // overlap.
+                    *intra_op_threads_quiet = Some(if total >= 6 { 2 } else { 1 });
                 }
                 Ok(())
             }
@@ -262,6 +317,8 @@ impl TtsChoice {
                 british_english,
                 max_phrase_chars,
                 intra_op_threads,
+                intra_op_threads_quiet,
+                runtime_state,
             } => {
                 let model_path = resolver.resolve(model)?;
                 let voices_resolved = match voices_dir {
@@ -276,6 +333,8 @@ impl TtsChoice {
                     british_english: *british_english,
                     max_phrase_chars: *max_phrase_chars,
                     intra_op_threads: *intra_op_threads,
+                    intra_op_threads_quiet: *intra_op_threads_quiet,
+                    runtime_state: runtime_state.clone(),
                 };
                 let engine = KokoroTts::new(cfg)?;
                 Ok(TtsBackend::Kokoro(Box::new(engine)))

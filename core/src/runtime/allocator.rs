@@ -139,6 +139,15 @@ impl ResourceAllocator {
                 self.alloc_cpu(workload, qos, *min, take, /*ort=*/ uses_ort(workload))
                     .map(Some)
             }
+            TargetRequest::SharedCpu { threads } => {
+                // Doesn't deplete the partition. Records the
+                // workload's intent (thread count) and returns a
+                // hint-only allocation — workload uses that as its
+                // intra_op / n_threads value but doesn't pin to
+                // specific cores. Designed for workloads that handle
+                // contention via dynamic switching (RuntimeState).
+                Ok(Some(self.alloc_shared_cpu(workload, qos, *threads)))
+            }
             TargetRequest::AnyGpu { min_vram_mb } => {
                 Ok(self.alloc_any_gpu(workload, qos, *min_vram_mb))
             }
@@ -236,6 +245,45 @@ impl ResourceAllocator {
             qos,
             release,
         ))
+    }
+
+    fn alloc_shared_cpu(
+        &self,
+        workload: WorkloadKind,
+        qos: QosClass,
+        threads: usize,
+    ) -> Allocation {
+        let n = threads.max(1);
+        log::info!(
+            "runtime: allocated shared cpu (threads={}) to {} qos={:?}",
+            n,
+            workload.name(),
+            qos,
+        );
+        // Hint-only target — `pinned_core_ids()` returns empty so
+        // backends know not to pin. The thread count travels via the
+        // `cpu_pool` len to match the existing `apply_allocation`
+        // path on Choice types.
+        let target = ComputeTargetId::CpuCores {
+            ids: (0..n).collect(),
+            hint_only: true,
+        };
+        let release = AllocationGuard::new(|| {});
+        // Build a no-op pool just to carry the thread count through
+        // the existing apply_allocation pipeline. Doesn't actually
+        // spawn pinned threads.
+        let pool = std::sync::Arc::new(
+            crate::runtime::PinnedThreadPool::new(Vec::new(), true)
+                .expect("empty pool always builds"),
+        );
+        // Register the workload as ORT-using if relevant, so the
+        // shared env tally is right. Doesn't deplete free_cores.
+        if uses_ort(workload) {
+            if let Ok(mut state) = self.state.lock() {
+                state.ort_cpu_thread_total = state.ort_cpu_thread_total.saturating_add(n);
+            }
+        }
+        Allocation::new(target, Some(pool), None, qos, release)
     }
 
     fn alloc_any_gpu(

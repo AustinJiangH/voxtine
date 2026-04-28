@@ -97,6 +97,14 @@ pub enum TargetRequest {
     /// the nice-to-have. Exclusive of other PinnedCpu /
     /// DedicatedCpu allocations."
     DedicatedCpu { min: usize, prefer: usize },
+    /// "Give me a thread count to use, no pinning, share with
+    /// other SharedCpu allocations." Phase V-friendly: workloads
+    /// like LLM and TTS that have a "quiet" execution mode (or
+    /// that natively serialise via the OS scheduler when only one
+    /// is active) ask for all cores without depleting the
+    /// disjoint-partition allocator. The contention story is
+    /// handled by the workloads themselves via `RuntimeState`.
+    SharedCpu { threads: usize },
     /// "I want the discrete GPU if there is one. Vendor doesn't
     /// matter to me." `min_vram_mb` is a coarse fitness check.
     AnyGpu { min_vram_mb: u32 },

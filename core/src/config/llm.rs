@@ -127,22 +127,14 @@ impl LlmChoice {
                         opts: RocmTargetOpts::default(),
                     });
                 }
-                // CPU partition. Reserve 4 cores when we have ≥8
-                // logical CPUs; 2 on smaller machines so VAD/STT/TTS
-                // still get something. The `min` is what we'll
-                // tolerate; `prefer` is the nice-to-have.
-                let total = host.cpu_topology.allocatable_ids.len();
-                let prefer = if total >= 8 {
-                    4
-                } else if total >= 4 {
-                    2
-                } else {
-                    1
-                };
-                fallbacks.push(TargetRequest::DedicatedCpu {
-                    min: 1,
-                    prefer,
-                });
+                // Phase V policy: max hardware when alone. The LLM
+                // asks for ALL physical cores via SharedCpu so the
+                // partition allocator doesn't deplete cores
+                // available to TTS. Contention with TTS is handled
+                // by Kokoro's dynamic two-session shift, not by
+                // exclusive CPU reservation.
+                let total = host.cpu_topology.physical_cores.max(1);
+                fallbacks.push(TargetRequest::SharedCpu { threads: total });
                 WorkloadPreference {
                     workload: WorkloadKind::Llm,
                     qos: QosClass::Throughput,

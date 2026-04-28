@@ -134,11 +134,18 @@ impl EngineConfig {
     pub fn build_direct(
         mut self,
     ) -> Result<EngineBuilder<VadBackend, SttBackend, LlmBackend, TtsBackend>> {
-        use crate::runtime::{HostInventory, ResourceAllocator};
+        use crate::runtime::{HostInventory, ResourceAllocator, RuntimeState};
 
         let host = HostInventory::probe();
         log::info!("runtime: host inventory — {}", host.summary());
         let allocator = ResourceAllocator::new(host.clone());
+
+        // Phase V dynamic shift: build the shared `RuntimeState`
+        // and seed it into the TTS choice BEFORE allocation. The
+        // engine's pipeline subscribes to this state on the LLM
+        // events to flip `llm_busy` per turn boundary.
+        let runtime_state = RuntimeState::new();
+        self.tts.attach_runtime_state(runtime_state.clone());
 
         // Allocate VAD first so the tiny but hot workload doesn't
         // get squeezed by the larger ones. Then STT (latency-
@@ -162,9 +169,13 @@ impl EngineConfig {
         let mut builder = EngineBuilder::new(vad, stt, llm, tts);
 
         // Hold the allocations + allocator + pools for the engine's
-        // lifetime. Drop on engine teardown returns the cores.
+        // lifetime. Drop on engine teardown returns the cores. The
+        // `runtime_state` clone here keeps the Arc alive on the
+        // builder; the engine's pipeline owns the writer-side via
+        // its event consumer.
         builder = builder.keep_alive(allocator);
         builder = builder.keep_alive((vad_alloc, stt_alloc, llm_alloc, tts_alloc));
+        builder = builder.with_runtime_state(runtime_state);
 
         if let Some(prompt) = self.system_prompt {
             builder = builder.with_system_prompt(prompt);
