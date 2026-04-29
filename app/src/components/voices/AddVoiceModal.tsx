@@ -30,6 +30,11 @@ const ENGINE_OPTIONS: Array<{ value: VoiceEngineKind; label: string; hint: strin
     hint: "Clones the speaker from a 5–15 s reference. Needs an accurate transcript.",
   },
   {
+    value: "qwen3_tts",
+    label: "Qwen3-TTS (cloning, multilingual)",
+    hint: "Clones the speaker from a 5–15 s reference. 10 languages supported. Transcript optional.",
+  },
+  {
     value: "kokoro",
     label: "Kokoro (preset)",
     hint: "Use the voice name as a Kokoro preset id (e.g. af_bella). Transcript optional.",

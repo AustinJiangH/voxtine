@@ -663,6 +663,11 @@ struct ActiveVoice {
     /// where `name` doubles as the preset voice id.
     #[allow(dead_code)]
     name: String,
+    /// BCP-47 language tag from the manifest (`"en"`, `"en-US"`, etc.)
+    /// or `None` when the user didn't pick one. Used by the Qwen3-TTS
+    /// arm — that engine is multilingual and needs an explicit
+    /// language at engine-build time. Other engines ignore it.
+    language: Option<String>,
 }
 
 /// Read the active voice id out of `AppSettings`, look it up in the
@@ -704,7 +709,8 @@ fn resolve_active_voice(
     // active voice's existence so the caller can short-circuit if it
     // wants to surface the choice in logs.
     let reference = match manifest.engine {
-        crate::voices::VoiceEngineKind::Chatterbox => {
+        crate::voices::VoiceEngineKind::Chatterbox
+        | crate::voices::VoiceEngineKind::Qwen3Tts => {
             let audio = crate::voices::audio_path(&voices_root, &manifest.id);
             match voixtin_core::inference::voice::VoiceReference::load_wav(
                 &audio,
@@ -712,7 +718,8 @@ fn resolve_active_voice(
             ) {
                 Ok(v) => {
                     log::info!(
-                        "active_voice: loaded Chatterbox reference {:?} ({} samples @ {} Hz)",
+                        "active_voice: loaded {:?} reference {:?} ({} samples @ {} Hz)",
+                        manifest.engine,
                         manifest.name,
                         v.samples.len(),
                         v.sample_rate,
@@ -735,6 +742,7 @@ fn resolve_active_voice(
         engine: manifest.engine,
         reference,
         name: manifest.name,
+        language: manifest.language,
     })
 }
 
@@ -784,6 +792,22 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
             repetition_penalty: 1.2,
             max_new_tokens: 1000,
             max_phrase_chars: voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+            intra_op_threads: None,
+        },
+        Some(ActiveVoice {
+            engine: crate::voices::VoiceEngineKind::Qwen3Tts,
+            reference: Some(vref),
+            language,
+            ..
+        }) => TtsSettings::Qwen3Tts {
+            // model_dir = None → resolver falls through to
+            // `ModelsSettings::tts_qwen3_tts` ("qwen3-tts-streaming-onnx").
+            model_dir: None,
+            voice_reference: Some(vref),
+            language: language.unwrap_or_else(|| "en".to_string()),
+            max_new_tokens: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+            repetition_penalty: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+            max_phrase_chars: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
         },
         Some(ActiveVoice {

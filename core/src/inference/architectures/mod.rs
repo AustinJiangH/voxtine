@@ -14,6 +14,10 @@
 //! * [`chatterbox`] — `arch-chatterbox`. Resemble AI Chatterbox-Turbo
 //!   voice-cloning TTS via four-ONNX-file split (embed/speech-encoder/
 //!   autoregressive LM/decoder).
+//! * [`qwen3_tts`]  — `arch-qwen3-tts`. Apache-2.0 multilingual cloning
+//!   TTS via the nine-ONNX-file `pltobing/Qwen3-TTS-Streaming-ONNX`
+//!   bundle (talker / local-talker / codec-decoder split + speaker
+//!   encoder + text/codec embedding projections).
 //!
 //! Adding a new architecture: drop a file or sub-module here, gate it
 //! behind an `arch-*` Cargo feature, and register it below.
@@ -26,6 +30,9 @@ pub mod kokoro;
 
 #[cfg(feature = "arch-piper")]
 pub mod piper;
+
+#[cfg(feature = "arch-qwen3-tts")]
+pub mod qwen3_tts;
 
 #[cfg(any(feature = "arch-whisper-onnx", feature = "arch-whisper-cpp"))]
 pub mod whisper;

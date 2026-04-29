@@ -19,6 +19,7 @@ voixtin-core = { path = "../../core", features = [
     "arch-kokoro",
     "arch-piper",
     "arch-chatterbox",
+    "arch-qwen3-tts",
     "voicebox-import",
     "mcp",
     "serde",

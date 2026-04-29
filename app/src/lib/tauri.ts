@@ -134,7 +134,7 @@ export async function listCachedModels(): Promise<CachedModel[]> {
 // alongside the reference WAV. The backend owns serialization; the
 // frontend just renders.
 
-export type VoiceEngineKind = "chatterbox" | "kokoro" | "sine";
+export type VoiceEngineKind = "chatterbox" | "qwen3_tts" | "kokoro" | "sine";
 
 export type VoiceSource =
   | { kind: "uploaded" }

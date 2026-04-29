@@ -352,6 +352,8 @@ function engineLabel(e: VoiceManifest["engine"]): string {
   switch (e) {
     case "chatterbox":
       return "Chatterbox";
+    case "qwen3_tts":
+      return "Qwen3-TTS";
     case "kokoro":
       return "Kokoro";
     case "sine":

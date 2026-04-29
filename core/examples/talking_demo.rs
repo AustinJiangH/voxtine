@@ -500,6 +500,12 @@ async fn main() -> Result<()> {
         TtsSettings::Chatterbox { model_dir, .. } => {
             eprintln!("  TTS:  Chatterbox @ {model_dir:?}");
         }
+        // Same story as Chatterbox: not produced by `choose_tts`
+        // today, but listed so the match stays exhaustive.
+        #[cfg(feature = "arch-qwen3-tts")]
+        TtsSettings::Qwen3Tts { model_dir, language, .. } => {
+            eprintln!("  TTS:  Qwen3-TTS @ {model_dir:?} (lang={language:?})");
+        }
     }
     eprintln!();
 

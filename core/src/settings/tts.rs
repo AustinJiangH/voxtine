@@ -8,7 +8,8 @@ use anyhow::Result;
 #[cfg(any(
     feature = "arch-piper",
     feature = "arch-kokoro",
-    feature = "arch-chatterbox"
+    feature = "arch-chatterbox",
+    feature = "arch-qwen3-tts"
 ))]
 use std::path::PathBuf;
 
@@ -18,7 +19,9 @@ use crate::inference::architectures::chatterbox::{ChatterboxConfig, ChatterboxTt
 use crate::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "arch-piper")]
 use crate::inference::architectures::piper::{PiperConfig, PiperTts};
-#[cfg(feature = "arch-chatterbox")]
+#[cfg(feature = "arch-qwen3-tts")]
+use crate::inference::architectures::qwen3_tts::{Qwen3TtsConfig, Qwen3TtsEngine};
+#[cfg(any(feature = "arch-chatterbox", feature = "arch-qwen3-tts"))]
 use crate::inference::voice::VoiceReference;
 
 pub enum TtsBackend {
@@ -29,6 +32,8 @@ pub enum TtsBackend {
     Kokoro(Box<KokoroTts>),
     #[cfg(feature = "arch-chatterbox")]
     Chatterbox(Box<ChatterboxTts>),
+    #[cfg(feature = "arch-qwen3-tts")]
+    Qwen3Tts(Box<Qwen3TtsEngine>),
 }
 
 impl TtsProvider for TtsBackend {
@@ -41,6 +46,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.sample_rate(),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.sample_rate(),
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsBackend::Qwen3Tts(t) => t.sample_rate(),
         }
     }
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
@@ -52,6 +59,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.synthesize(text),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.synthesize(text),
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsBackend::Qwen3Tts(t) => t.synthesize(text),
         }
     }
     fn synthesize_stream(
@@ -67,6 +76,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsBackend::Qwen3Tts(t) => t.synthesize_stream(text, emit),
         }
     }
 }
@@ -98,6 +109,38 @@ pub enum TtsSettings {
         speed: f32,
         british_english: bool,
         max_phrase_chars: usize,
+        intra_op_threads: Option<usize>,
+    },
+    /// Qwen3-TTS Streaming ONNX bundle (9-file split). `model_dir:
+    /// None` falls back to [`ModelsSettings::tts_qwen3_tts`]. The
+    /// `voice_reference` is required at build time — the Qwen3-TTS
+    /// engine refuses to construct without one (it's a cloning
+    /// architecture). v1 ships greedy decoding only, so
+    /// `repetition_penalty` defaults to 1.0 (no-op).
+    #[cfg(feature = "arch-qwen3-tts")]
+    Qwen3Tts {
+        /// Directory holding the nine ONNX files + `configs/`
+        /// (`vocab.json` + `merges.txt`).
+        model_dir: Option<PathBuf>,
+        /// Voice reference. Required — the speaker encoder runs at
+        /// engine construction.
+        voice_reference: Option<VoiceReference>,
+        /// Synthesis language. One of `en`, `zh`, `es`, `fr`, `de`,
+        /// `it`, `pt`, `ja`, `ko`, `ru` (or BCP-47 tags whose
+        /// primary subtag matches). Anything else falls back to
+        /// English.
+        language: String,
+        /// Cap on the Talker autoregressive loop. Safety net.
+        max_new_tokens: u32,
+        /// HF-style repetition penalty over the last 50 generated
+        /// tokens. `1.0` disables (the v1 default for greedy).
+        repetition_penalty: f32,
+        /// Phrase-split threshold for `synthesize_stream`. Same
+        /// knob as Kokoro / Chatterbox.
+        max_phrase_chars: usize,
+        /// Cap ORT's intra-op thread pool on each session. `None`
+        /// = library default; the resource allocator fills this
+        /// in via `apply_allocation`.
         intra_op_threads: Option<usize>,
     },
     /// Chatterbox-Turbo ONNX bundle (4-file split). `model_dir: None`
@@ -143,7 +186,8 @@ impl TtsSettings {
         #[cfg(any(
             feature = "arch-piper",
             feature = "arch-kokoro",
-            feature = "arch-chatterbox"
+            feature = "arch-chatterbox",
+            feature = "arch-qwen3-tts"
         ))]
         use crate::runtime::{QosClass, TargetRequest};
         use crate::runtime::{WorkloadKind, WorkloadPreference};
@@ -183,6 +227,20 @@ impl TtsSettings {
                     fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
                 }
             }
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsSettings::Qwen3Tts { .. } => {
+                // Qwen3-TTS runs *nine* ONNX sessions in series per
+                // synth call (the Talker LM step + the Local Talker
+                // depth pass dominate). Same shared-CPU policy as
+                // Chatterbox / Kokoro — soak the host while synth is
+                // in flight.
+                let total = host.cpu_topology.logical_cpus.max(1);
+                WorkloadPreference {
+                    workload: WorkloadKind::Tts,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
+                }
+            }
         }
     }
 
@@ -213,6 +271,15 @@ impl TtsSettings {
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
             }
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsSettings::Qwen3Tts {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
+                *intra_op_threads = Some(ids.len().max(1));
+                Ok(())
+            }
         }
     }
 
@@ -224,7 +291,8 @@ impl TtsSettings {
         #[cfg(not(any(
             feature = "arch-piper",
             feature = "arch-kokoro",
-            feature = "arch-chatterbox"
+            feature = "arch-chatterbox",
+            feature = "arch-qwen3-tts"
         )))]
         let _ = (resolver, models);
         match self {
@@ -306,6 +374,39 @@ impl TtsSettings {
                 let engine = ChatterboxTts::new(cfg)?;
                 Ok(TtsBackend::Chatterbox(Box::new(engine)))
             }
+            #[cfg(feature = "arch-qwen3-tts")]
+            TtsSettings::Qwen3Tts {
+                model_dir,
+                voice_reference,
+                language,
+                max_new_tokens,
+                repetition_penalty,
+                max_phrase_chars,
+                intra_op_threads,
+            } => {
+                let model_dir = resolve_model_path(
+                    resolver,
+                    model_dir.as_deref(),
+                    &models.tts_qwen3_tts,
+                )?;
+                let voice = voice_reference.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "TtsSettings::Qwen3Tts requires a voice_reference; \
+                         construct one via VoiceReference::load_wav(...)"
+                    )
+                })?;
+                let cfg = Qwen3TtsConfig {
+                    model_dir,
+                    voice_reference: voice,
+                    language: language.clone(),
+                    max_new_tokens: *max_new_tokens,
+                    repetition_penalty: *repetition_penalty,
+                    max_phrase_chars: *max_phrase_chars,
+                    intra_op_threads: *intra_op_threads,
+                };
+                let engine = Qwen3TtsEngine::new(cfg)?;
+                Ok(TtsBackend::Qwen3Tts(Box::new(engine)))
+            }
         }
     }
 }
@@ -323,7 +424,8 @@ impl Default for TtsSettings {
 #[cfg(any(
     feature = "arch-piper",
     feature = "arch-kokoro",
-    feature = "arch-chatterbox"
+    feature = "arch-chatterbox",
+    feature = "arch-qwen3-tts"
 ))]
 fn resolve_model_path(
     resolver: &ModelResolver,

@@ -59,6 +59,18 @@ arch-kokoro = ["dep:misaki-rs"]
 #   and `tokenizers` for GPT-2 BPE. No new C deps — runs entirely on
 #   the same `ort` runtime as Whisper / Kokoro / Piper.
 arch-chatterbox = ["voice-reference", "dep:tokenizers"]
+# * `arch-qwen3-tts` — opt-in. Qwen3-TTS Base streaming TTS via the
+#   `pltobing/Qwen3-TTS-Streaming-ONNX` bundle (Apache 2.0). Nine
+#   self-contained ONNX files: a 28-layer Talker LM (prefill + step),
+#   a 5-layer Local Talker depth transformer (prefill + step) + its
+#   `lm_head`, a streaming codec decoder, a speaker encoder, and two
+#   embedding projections (text + codec). Multilingual (10 langs out
+#   of the box) + voice cloning from a 5–15 s WAV reference. Pulls
+#   `voice-reference`, `tokenizers` (Qwen2 BPE built from
+#   vocab.json + merges.txt — no `tokenizer.json` ships in the
+#   bundle), and `rustfft` (already in tree for Whisper, used here
+#   for the speaker-encoder mel-spectrogram). No new C deps.
+arch-qwen3-tts = ["voice-reference", "dep:tokenizers", "dep:rustfft"]
 
 # Import voice profiles from a local Voicebox (https://github.com/jamiepine/voicebox)
 # install on the user's machine. Reads voicebox's SQLite DB (`voicebox.db`) +
