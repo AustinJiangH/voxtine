@@ -30,9 +30,9 @@ CXXFLAGS = "-utf-8"
 t         = "test -p voixtin-core"
 c         = "check -p voixtin-core"
 cl        = "clippy -p voixtin-core --all-targets"
-t-all     = "test -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-qwen3-tts,voicebox-import,mcp"
-c-all     = "check -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-qwen3-tts,voicebox-import,mcp"
-cl-all    = "clippy -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-qwen3-tts,voicebox-import,mcp --all-targets"
+t-all     = "test -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
+c-all     = "check -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
+cl-all    = "clippy -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp --all-targets"
 # The demo uses MCP in M1 so the full feature set is the default. Set
 # `VOIXTIN_MCP_FILESYSTEM_ROOT=<path>` before running to actually
 # connect to the filesystem server; leave unset for a pure chatbot.

@@ -30,6 +30,11 @@ const ENGINE_OPTIONS: Array<{ value: VoiceEngineKind; label: string; hint: strin
     hint: "Clones the speaker from a 5–15 s reference. Needs an accurate transcript.",
   },
   {
+    value: "chatterbox_multilingual",
+    label: "Chatterbox Multilingual (cloning, 23 languages)",
+    hint: "Clones the speaker from a 5–15 s reference. 23 languages supported. Transcript optional.",
+  },
+  {
     value: "qwen3_tts",
     label: "Qwen3-TTS (cloning, multilingual)",
     hint: "Clones the speaker from a 5–15 s reference. 10 languages supported. Transcript optional.",
@@ -46,6 +51,12 @@ const ENGINE_OPTIONS: Array<{ value: VoiceEngineKind; label: string; hint: strin
   },
 ];
 
+// Common-then-extra-Chatterbox-Multilingual languages. The 11
+// originally listed entries cover the Qwen3-TTS overlap (10 langs)
+// plus en-US / en-GB BCP-47 subtags. The next 14 cover
+// Chatterbox-Multilingual's 23-language set: ar / hi / sw / tr / pl /
+// nl / el / fi / he / id / ms / no / da. Engines that don't recognise
+// a tag fall back to English at engine-build time with a warning.
 const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "en", label: "English" },
   { value: "en-US", label: "English (US)" },
@@ -58,6 +69,20 @@ const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "ja", label: "Japanese" },
   { value: "ko", label: "Korean" },
   { value: "zh", label: "Chinese" },
+  // Chatterbox Multilingual additions:
+  { value: "ar", label: "Arabic" },
+  { value: "hi", label: "Hindi" },
+  { value: "sw", label: "Swahili" },
+  { value: "tr", label: "Turkish" },
+  { value: "pl", label: "Polish" },
+  { value: "nl", label: "Dutch" },
+  { value: "el", label: "Greek" },
+  { value: "fi", label: "Finnish" },
+  { value: "he", label: "Hebrew" },
+  { value: "id", label: "Indonesian" },
+  { value: "ms", label: "Malay" },
+  { value: "no", label: "Norwegian" },
+  { value: "da", label: "Danish" },
 ];
 
 export function AddVoiceModal({ onClose, onCreated }: Props) {

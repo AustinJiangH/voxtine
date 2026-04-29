@@ -9,19 +9,26 @@ use anyhow::Result;
     feature = "arch-piper",
     feature = "arch-kokoro",
     feature = "arch-chatterbox",
+    feature = "arch-chatterbox-mtl",
     feature = "arch-qwen3-tts"
 ))]
 use std::path::PathBuf;
 
 #[cfg(feature = "arch-chatterbox")]
 use crate::inference::architectures::chatterbox::{ChatterboxConfig, ChatterboxTts};
+#[cfg(feature = "arch-chatterbox-mtl")]
+use crate::inference::architectures::chatterbox_mtl::{ChatterboxMtlConfig, ChatterboxMtlTts};
 #[cfg(feature = "arch-kokoro")]
 use crate::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "arch-piper")]
 use crate::inference::architectures::piper::{PiperConfig, PiperTts};
 #[cfg(feature = "arch-qwen3-tts")]
 use crate::inference::architectures::qwen3_tts::{Qwen3TtsConfig, Qwen3TtsEngine};
-#[cfg(any(feature = "arch-chatterbox", feature = "arch-qwen3-tts"))]
+#[cfg(any(
+    feature = "arch-chatterbox",
+    feature = "arch-chatterbox-mtl",
+    feature = "arch-qwen3-tts"
+))]
 use crate::inference::voice::VoiceReference;
 
 pub enum TtsBackend {
@@ -32,6 +39,8 @@ pub enum TtsBackend {
     Kokoro(Box<KokoroTts>),
     #[cfg(feature = "arch-chatterbox")]
     Chatterbox(Box<ChatterboxTts>),
+    #[cfg(feature = "arch-chatterbox-mtl")]
+    ChatterboxMultilingual(Box<ChatterboxMtlTts>),
     #[cfg(feature = "arch-qwen3-tts")]
     Qwen3Tts(Box<Qwen3TtsEngine>),
 }
@@ -46,6 +55,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.sample_rate(),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.sample_rate(),
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsBackend::ChatterboxMultilingual(t) => t.sample_rate(),
             #[cfg(feature = "arch-qwen3-tts")]
             TtsBackend::Qwen3Tts(t) => t.sample_rate(),
         }
@@ -59,6 +70,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.synthesize(text),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.synthesize(text),
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsBackend::ChatterboxMultilingual(t) => t.synthesize(text),
             #[cfg(feature = "arch-qwen3-tts")]
             TtsBackend::Qwen3Tts(t) => t.synthesize(text),
         }
@@ -76,6 +89,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "arch-chatterbox")]
             TtsBackend::Chatterbox(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsBackend::ChatterboxMultilingual(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "arch-qwen3-tts")]
             TtsBackend::Qwen3Tts(t) => t.synthesize_stream(text, emit),
         }
@@ -146,6 +161,38 @@ pub enum TtsSettings {
         /// in via `apply_allocation`.
         intra_op_threads: Option<usize>,
     },
+    /// Chatterbox **Multilingual** ONNX bundle (4-file split with
+    /// ONNX files under `<model_dir>/onnx/`). `model_dir: None` falls
+    /// back to [`ModelsSettings::tts_chatterbox_mtl`]. The
+    /// `voice_reference` is required at build time. The `language`
+    /// field selects the synthesis language; one of the 23 supported
+    /// codes from the README (`en`, `zh`, `es`, `fr`, `de`, `it`,
+    /// `pt`, `ja`, `ko`, `ru`, `ar`, `hi`, `sw`, `tr`, `pl`, `nl`,
+    /// `el`, `fi`, `he`, `id`, `ms`, `no`, `da`) — see
+    /// `chatterbox_mtl::SUPPORTED_LANGUAGES`. Anything else falls
+    /// back to `en` at engine-build time with a one-line warning.
+    #[cfg(feature = "arch-chatterbox-mtl")]
+    ChatterboxMultilingual {
+        /// Bundle root directory holding `tokenizer.json` + `onnx/`.
+        model_dir: Option<PathBuf>,
+        /// Voice reference (the speech encoder runs at construction).
+        voice_reference: Option<VoiceReference>,
+        /// BCP-47-ish language tag. See variant doc.
+        language: String,
+        /// Cap on the autoregressive loop. Defaults to
+        /// `chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS` (256, NOT Turbo's
+        /// 1024 — see dev 8 in the module docs).
+        max_new_tokens: u32,
+        /// HF-style repetition penalty per step.
+        repetition_penalty: f32,
+        /// Phrase-split threshold for `synthesize_stream`. Same knob
+        /// as Kokoro / Chatterbox-Turbo.
+        max_phrase_chars: usize,
+        /// Cap ORT's intra-op thread pool. `None` = library default;
+        /// the resource allocator fills this in via
+        /// `apply_allocation`.
+        intra_op_threads: Option<usize>,
+    },
     /// Chatterbox-Turbo ONNX bundle (4-file split). `model_dir: None`
     /// falls back to [`ModelsSettings::tts_chatterbox`]. The
     /// `voice_reference` is required at build time — the Chatterbox
@@ -190,6 +237,7 @@ impl TtsSettings {
             feature = "arch-piper",
             feature = "arch-kokoro",
             feature = "arch-chatterbox",
+            feature = "arch-chatterbox-mtl",
             feature = "arch-qwen3-tts"
         ))]
         use crate::runtime::{QosClass, TargetRequest};
@@ -223,6 +271,18 @@ impl TtsSettings {
                 // synth call (the LM dominates wall-time). Same
                 // shared-CPU policy as Kokoro — soak the host while
                 // synth is in flight.
+                let total = host.cpu_topology.logical_cpus.max(1);
+                WorkloadPreference {
+                    workload: WorkloadKind::Tts,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
+                }
+            }
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsSettings::ChatterboxMultilingual { .. } => {
+                // Same four-ONNX-session shape as Turbo (just with a
+                // 30-layer LM instead of 24). Identical shared-CPU
+                // policy.
                 let total = host.cpu_topology.logical_cpus.max(1);
                 WorkloadPreference {
                     workload: WorkloadKind::Tts,
@@ -274,6 +334,15 @@ impl TtsSettings {
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
             }
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsSettings::ChatterboxMultilingual {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
+                *intra_op_threads = Some(ids.len().max(1));
+                Ok(())
+            }
             #[cfg(feature = "arch-qwen3-tts")]
             TtsSettings::Qwen3Tts {
                 intra_op_threads, ..
@@ -295,6 +364,7 @@ impl TtsSettings {
             feature = "arch-piper",
             feature = "arch-kokoro",
             feature = "arch-chatterbox",
+            feature = "arch-chatterbox-mtl",
             feature = "arch-qwen3-tts"
         )))]
         let _ = (resolver, models);
@@ -377,6 +447,41 @@ impl TtsSettings {
                 let engine = ChatterboxTts::new(cfg)?;
                 Ok(TtsBackend::Chatterbox(Box::new(engine)))
             }
+            #[cfg(feature = "arch-chatterbox-mtl")]
+            TtsSettings::ChatterboxMultilingual {
+                model_dir,
+                voice_reference,
+                language,
+                max_new_tokens,
+                repetition_penalty,
+                max_phrase_chars,
+                intra_op_threads,
+            } => {
+                let model_dir = resolve_model_path(
+                    resolver,
+                    model_dir.as_deref(),
+                    &models.tts_chatterbox_mtl,
+                )?;
+                let voice = voice_reference.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "TtsSettings::ChatterboxMultilingual requires a voice_reference; \
+                         construct one via VoiceReference::load_wav(...)"
+                    )
+                })?;
+                let cfg = ChatterboxMtlConfig {
+                    model_dir,
+                    voice_reference: voice,
+                    language: language.clone(),
+                    max_new_tokens: *max_new_tokens,
+                    repetition_penalty: *repetition_penalty,
+                    exaggeration:
+                        crate::inference::architectures::chatterbox_mtl::DEFAULT_EXAGGERATION,
+                    max_phrase_chars: *max_phrase_chars,
+                    intra_op_threads: *intra_op_threads,
+                };
+                let engine = ChatterboxMtlTts::new(cfg)?;
+                Ok(TtsBackend::ChatterboxMultilingual(Box::new(engine)))
+            }
             #[cfg(feature = "arch-qwen3-tts")]
             TtsSettings::Qwen3Tts {
                 model_dir,
@@ -428,6 +533,7 @@ impl Default for TtsSettings {
     feature = "arch-piper",
     feature = "arch-kokoro",
     feature = "arch-chatterbox",
+    feature = "arch-chatterbox-mtl",
     feature = "arch-qwen3-tts"
 ))]
 fn resolve_model_path(

@@ -710,6 +710,7 @@ fn resolve_active_voice(
     // wants to surface the choice in logs.
     let reference = match manifest.engine {
         crate::voices::VoiceEngineKind::Chatterbox
+        | crate::voices::VoiceEngineKind::ChatterboxMultilingual
         | crate::voices::VoiceEngineKind::Qwen3Tts => {
             let audio = crate::voices::audio_path(&voices_root, &manifest.id);
             match voixtin_core::inference::voice::VoiceReference::load_wav(
@@ -792,6 +793,22 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
             repetition_penalty: 1.2,
             max_new_tokens: 1000,
             max_phrase_chars: voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+            intra_op_threads: None,
+        },
+        Some(ActiveVoice {
+            engine: crate::voices::VoiceEngineKind::ChatterboxMultilingual,
+            reference: Some(vref),
+            language,
+            ..
+        }) => TtsSettings::ChatterboxMultilingual {
+            // model_dir = None → resolver falls through to
+            // `ModelsSettings::tts_chatterbox_mtl` ("chatterbox-multilingual-ONNX").
+            model_dir: None,
+            voice_reference: Some(vref),
+            language: language.unwrap_or_else(|| "en".to_string()),
+            max_new_tokens: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+            repetition_penalty: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+            max_phrase_chars: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
         },
         Some(ActiveVoice {

@@ -14,6 +14,14 @@
 //! * [`chatterbox`] — `arch-chatterbox`. Resemble AI Chatterbox-Turbo
 //!   voice-cloning TTS via four-ONNX-file split (embed/speech-encoder/
 //!   autoregressive LM/decoder).
+//! * [`chatterbox_mtl`] — `arch-chatterbox-mtl`. Resemble AI
+//!   Chatterbox **Multilingual** voice-cloning TTS — the 23-language
+//!   sibling of Turbo. Same four-file split *shape* but the wire
+//!   format differs in 8+ ways (ONNX in `onnx/` subfolder, 30 LM
+//!   layers, 4-output speech encoder, language-tag tokenizer, etc.),
+//!   so it lives in a separate parent module rather than under
+//!   `chatterbox`. Pure-Rust helpers (text-prep, repetition penalty,
+//!   sentence-split) are shared via `chatterbox::common`.
 //! * [`qwen3_tts`]  — `arch-qwen3-tts`. Apache-2.0 multilingual cloning
 //!   TTS via the nine-ONNX-file `pltobing/Qwen3-TTS-Streaming-ONNX`
 //!   bundle (talker / local-talker / codec-decoder split + speaker
@@ -22,8 +30,15 @@
 //! Adding a new architecture: drop a file or sub-module here, gate it
 //! behind an `arch-*` Cargo feature, and register it below.
 
-#[cfg(feature = "arch-chatterbox")]
+// The `chatterbox` parent module also hosts the shared `common.rs`
+// helpers used by the multilingual sibling, so it gates on either
+// feature being on. The Turbo engine itself remains
+// `arch-chatterbox`-only inside the module.
+#[cfg(any(feature = "arch-chatterbox", feature = "arch-chatterbox-mtl"))]
 pub mod chatterbox;
+
+#[cfg(feature = "arch-chatterbox-mtl")]
+pub mod chatterbox_mtl;
 
 #[cfg(feature = "arch-kokoro")]
 pub mod kokoro;

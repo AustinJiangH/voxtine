@@ -502,6 +502,12 @@ async fn main() -> Result<()> {
         }
         // Same story as Chatterbox: not produced by `choose_tts`
         // today, but listed so the match stays exhaustive.
+        #[cfg(feature = "arch-chatterbox-mtl")]
+        TtsSettings::ChatterboxMultilingual { model_dir, language, .. } => {
+            eprintln!("  TTS:  Chatterbox-Multilingual @ {model_dir:?} (lang={language:?})");
+        }
+        // Same story as Chatterbox: not produced by `choose_tts`
+        // today, but listed so the match stays exhaustive.
         #[cfg(feature = "arch-qwen3-tts")]
         TtsSettings::Qwen3Tts { model_dir, language, .. } => {
             eprintln!("  TTS:  Qwen3-TTS @ {model_dir:?} (lang={language:?})");

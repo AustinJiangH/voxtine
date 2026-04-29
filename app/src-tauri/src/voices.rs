@@ -63,6 +63,11 @@ pub enum VoiceEngineKind {
     /// Chatterbox-Turbo voice cloning. Uses the WAV directly via
     /// `VoiceReference::load_wav`.
     Chatterbox,
+    /// Chatterbox **Multilingual** voice cloning — the 23-language
+    /// sibling of Turbo. Uses the WAV directly via
+    /// `VoiceReference::load_wav`; the `language` field on the
+    /// manifest selects the synthesis language.
+    ChatterboxMultilingual,
     /// Qwen3-TTS multilingual voice cloning. Uses the WAV directly
     /// via `VoiceReference::load_wav`; the `language` field on the
     /// manifest selects the synthesis language.

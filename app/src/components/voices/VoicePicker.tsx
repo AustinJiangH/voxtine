@@ -120,6 +120,8 @@ function engineShortLabel(e: VoiceManifest["engine"]): string {
   switch (e) {
     case "chatterbox":
       return "Chatterbox";
+    case "chatterbox_multilingual":
+      return "Chatterbox-MTL";
     case "qwen3_tts":
       return "Qwen3-TTS";
     case "kokoro":

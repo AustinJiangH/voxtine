@@ -59,6 +59,19 @@ arch-kokoro = ["dep:misaki-rs"]
 #   and `tokenizers` for GPT-2 BPE. No new C deps — runs entirely on
 #   the same `ort` runtime as Whisper / Kokoro / Piper.
 arch-chatterbox = ["voice-reference", "dep:tokenizers"]
+# * `arch-chatterbox-mtl` — opt-in. Resemble AI's Chatterbox
+#   **Multilingual** voice-cloning TTS — the 23-language sibling of
+#   Turbo. Same four-file ONNX split *shape* (`embed_tokens`,
+#   `speech_encoder`, `language_model`, `conditional_decoder` +
+#   `tokenizer.json`) but the wire format differs in 8+ ways: ONNX
+#   files live under `<model_dir>/onnx/`, the LM has 30 layers (not
+#   24), the speech encoder emits 4 outputs (not 3), the tokenizer
+#   carries language-tag specials (`[en]`, `[zh]`, …) and so on.
+#   We share pure-Rust helpers (`punc_norm`, repetition penalty,
+#   sentence-split) with Turbo via `chatterbox/common.rs`. Same dep
+#   footprint as Turbo — `voice-reference` for the WAV loader,
+#   `tokenizers` for the HF tokenizer.json, no new C deps.
+arch-chatterbox-mtl = ["voice-reference", "dep:tokenizers"]
 # * `arch-qwen3-tts` — opt-in. Qwen3-TTS Base streaming TTS via the
 #   `pltobing/Qwen3-TTS-Streaming-ONNX` bundle (Apache 2.0). Nine
 #   self-contained ONNX files: a 28-layer Talker LM (prefill + step),

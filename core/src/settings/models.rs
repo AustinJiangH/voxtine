@@ -30,6 +30,13 @@ pub struct ModelsSettings {
     /// `language_model.onnx`, `conditional_decoder.onnx`) plus the
     /// HF tokenizer artefacts (`tokenizer.json`, ...).
     pub tts_chatterbox: String,
+    /// Default directory name for the Chatterbox **Multilingual** ONNX
+    /// bundle (`onnx-community/chatterbox-multilingual-ONNX`). Joined
+    /// under `cache_dir`; expected to contain `tokenizer.json` plus
+    /// an `onnx/` subfolder with the four ONNX files
+    /// (`embed_tokens.onnx`, `speech_encoder.onnx`,
+    /// `language_model.onnx`, `conditional_decoder.onnx`).
+    pub tts_chatterbox_mtl: String,
     /// Default directory name for the Qwen3-TTS streaming ONNX
     /// bundle (`pltobing/Qwen3-TTS-Streaming-ONNX`). Joined under
     /// `cache_dir`; expected to contain the nine ONNX files
@@ -52,6 +59,7 @@ impl Default for ModelsSettings {
             tts_kokoro: "kokoro/model_quantized.onnx".to_string(),
             tts_piper_voice: "piper/uk_UA-ukrainian_tts-medium/voice.onnx".to_string(),
             tts_chatterbox: "chatterbox-turbo-ONNX".to_string(),
+            tts_chatterbox_mtl: "chatterbox-multilingual-ONNX".to_string(),
             tts_qwen3_tts: "qwen3-tts-streaming-onnx".to_string(),
         }
     }
