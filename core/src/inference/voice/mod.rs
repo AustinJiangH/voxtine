@@ -1,10 +1,17 @@
 //! Voice reference — `(reference_audio, transcript)` for cloning archs.
 //!
-//! Every voice-cloning TTS architecture (Chatterbox, Qwen3-TTS,
-//! XTTS, Bark, …) needs the same shape: a short PCM clip plus the
-//! text spoken in that clip. The clip conditions the model to produce
-//! a voice that resembles the speaker; the transcript lets the model
-//! separate "voice" from "content".
+//! Every voice-cloning TTS architecture (Chatterbox-Turbo,
+//! Chatterbox-Multilingual, Qwen3-TTS, future XTTS / Bark, …) takes
+//! a short PCM clip that conditions the model to produce a voice
+//! resembling the speaker. **The transcript is required only by
+//! Chatterbox-Turbo today** — its T3 LM cross-attends to reference
+//! text + reference audio jointly. Chatterbox-Multilingual and
+//! Qwen3-TTS condition on the audio-derived embedding alone and
+//! ignore the transcript at synth time. Future architectures may
+//! reintroduce a transcript dependency (XTTS-v2 does), so the field
+//! stays on the type — `import` from a voicebox profile or
+//! `add_voice_from_upload` from the UI populate it when known and
+//! leave it empty otherwise.
 //!
 //! This module owns the **generic** loader. It does NOT touch any
 //! architecture-specific encoding — turning the PCM into model-

@@ -132,14 +132,16 @@ export function VoiceboxImportModal({ onClose, onImported }: Props) {
         <div className="flex flex-col gap-4">
           <Field
             label="Engine"
-            hint="Applied to every imported voice. Chatterbox is the standard target — Voicebox already stores reference WAVs + transcripts in the shape Chatterbox needs."
+            hint="Applied to every imported voice. Chatterbox / Chatterbox-Multilingual / Qwen3-TTS clone from the imported reference WAV; Kokoro is preset-only (the imported WAV is stored but the engine uses one of its baked voices)."
           >
             <select
               value={engine}
               onChange={(e) => setEngine(e.target.value as VoiceEngineKind)}
               className="w-full px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)]"
             >
-              <option value="chatterbox">Chatterbox (cloning)</option>
+              <option value="chatterbox">Chatterbox (English cloning)</option>
+              <option value="chatterbox_multilingual">Chatterbox-Multilingual (23 lang cloning)</option>
+              <option value="qwen3_tts">Qwen3-TTS (10 lang cloning)</option>
               <option value="kokoro">Kokoro (preset)</option>
             </select>
           </Field>
