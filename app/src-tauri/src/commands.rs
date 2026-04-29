@@ -9,6 +9,7 @@
 
 use crate::engine_state::{EngineCommand, EngineStatus, SharedController};
 use crate::settings::{self, AppSettings, CachedModel};
+use crate::voices::{self, VoiceEngineKind, VoiceManifest, VoiceboxProfileSummary};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
@@ -131,4 +132,102 @@ pub fn update_settings(settings: AppSettings) -> Result<(), String> {
 #[tauri::command]
 pub fn list_cached_models() -> Vec<CachedModel> {
     settings::list_cached_models()
+}
+
+// ---- Voice library commands ------------------------------------
+//
+// All of these operate on `<voixtin_data_dir>/voices/`. The path is
+// resolved per-call so we don't have to thread it through Tauri's
+// State — it's cheap (a few `dirs::config_dir` lookups) and keeps the
+// command bodies small.
+
+/// List every voice in the local library, newest-first.
+#[tauri::command]
+pub fn list_voices() -> Result<Vec<VoiceManifest>, String> {
+    let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    voices::list_voices(&root).map_err(|e| format!("{e:#}"))
+}
+
+/// Add a voice from in-memory WAV bytes the frontend has already
+/// read off disk. We take bytes (not a path) because the webview's
+/// `<input type=file>` API surfaces a `File` object, not a real
+/// filesystem path — Tauri 2's plugin-dialog would give us a path,
+/// but pulling that plugin in is more weight than the alternative
+/// of just shipping the bytes through IPC. WAV files are small
+/// (~100 KB-1 MB for a typical 5-15 s reference) so the IPC round
+/// trip is fine.
+#[tauri::command]
+pub fn add_voice_from_upload(
+    name: String,
+    audio_bytes: Vec<u8>,
+    transcript: String,
+    engine: VoiceEngineKind,
+    language: Option<String>,
+) -> Result<VoiceManifest, String> {
+    let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    voices::add_voice_from_bytes(&root, &name, &audio_bytes, &transcript, engine, language)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Delete a voice. Idempotent — returns `Ok` even if the voice was
+/// already gone (the UI may race a double-click on the trash icon).
+/// If the deleted voice is currently active, also clears
+/// `active_voice_id` so the next engine reinit falls back to the
+/// engine's built-in default voice.
+#[tauri::command]
+pub fn delete_voice(id: String) -> Result<(), String> {
+    let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    voices::delete_voice(&root, &id).map_err(|e| format!("{e:#}"))?;
+    let mut s = settings::load();
+    if s.active_voice_id.as_deref() == Some(id.as_str()) {
+        s.active_voice_id = None;
+        if let Err(e) = settings::save(&s) {
+            log::warn!("voices: failed to clear active_voice_id after delete: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+/// Look at the local Voicebox install (if any) and return a friendly
+/// summary of every profile it knows about. Empty `Vec` when no
+/// Voicebox install is detected — the UI uses that as the
+/// "show install hint" signal.
+#[tauri::command]
+pub fn import_from_voicebox() -> Result<Vec<VoiceboxProfileSummary>, String> {
+    voices::list_voicebox_profiles().map_err(|e| format!("{e:#}"))
+}
+
+/// Materialise N Voicebox profiles into the local voice library.
+/// Skips profile ids that fail to import (e.g. preset / designed
+/// profiles, or samples missing on disk) — the UI surfaces the count
+/// of successful imports vs. requested.
+#[tauri::command]
+pub fn import_voicebox_profiles(
+    profile_ids: Vec<String>,
+    engine: VoiceEngineKind,
+) -> Result<Vec<VoiceManifest>, String> {
+    let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    Ok(voices::import_voicebox_profiles(&root, &profile_ids, engine))
+}
+
+/// Set (or clear) the active voice id. Persists through `AppSettings`
+/// so it survives an app restart. Engine reinit picks it up on the
+/// next call — this command does NOT trigger reinit on its own;
+/// the frontend chains a `engine_reinitialize` after when the user
+/// wants the change applied immediately.
+#[tauri::command]
+pub fn set_active_voice(id: Option<String>) -> Result<(), String> {
+    let mut s = settings::load();
+    s.active_voice_id = id;
+    settings::save(&s).map_err(|e| format!("{e:#}"))
+}
+
+/// Convenience getter — `get_settings()` already exposes the field,
+/// but the frontend's voice-picker only needs this single value, so
+/// shipping a dedicated command is friendlier than fetching the
+/// whole settings struct. Mirrors `get_settings` shape (sync, no
+/// engine state needed).
+#[tauri::command]
+pub fn get_active_voice() -> Option<String> {
+    settings::load().active_voice_id
 }

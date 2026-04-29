@@ -18,6 +18,7 @@ import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
+import { VoicesPage } from "./components/voices/VoicesPage";
 import { AutoInit } from "./hooks/AutoInit";
 import { EngineProvider } from "./hooks/EngineProvider";
 import { useSidebar } from "./hooks/useSidebar";
@@ -79,6 +80,7 @@ function Shell() {
         <main className="glass-1 flex-1 min-w-0 flex flex-col overflow-hidden rounded-[12px] relative">
           {view === "talk" && <TalkPage />}
           {view === "history" && <HistoryPage />}
+          {view === "voices" && <VoicesPage />}
           {view === "settings" && <SettingsPage />}
         </main>
       </div>

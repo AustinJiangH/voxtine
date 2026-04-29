@@ -18,6 +18,8 @@ voixtin-core = { path = "../../core", features = [
     "arch-llama-cpp",
     "arch-kokoro",
     "arch-piper",
+    "arch-chatterbox",
+    "voicebox-import",
     "mcp",
     "serde",
 ] }
@@ -29,6 +31,12 @@ anyhow.workspace = true
 log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Voice library: stable IDs (uuid v4) and ISO-8601 timestamps in
+# voice manifests. Both are already in the Cargo.lock via transitive
+# deps, so adding them as direct deps doesn't grow the binary —
+# just gives us a clean public API to use.
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 # File output for tracing logs. Critical on Windows release
 # builds: `windows_subsystem = "windows"` detaches the process
 # from any console, so stderr writes go nowhere visible. Without
@@ -62,6 +70,11 @@ window-vibrancy = "0.6"
 # during contention. Tiny dep — only enabled on Windows.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }
+
+[dev-dependencies]
+# Used by `voices.rs` unit tests to build a throwaway voice library
+# under a per-test temp dir without touching the user's app data.
+tempfile = "3"
 
 [features]
 # Default off. The accelerated paths are vendor-specific — pick one

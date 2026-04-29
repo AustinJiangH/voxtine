@@ -127,6 +127,62 @@ export function MaximizeIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+// Voice library — speech-bubble + person silhouette so it reads as
+// "voices / personas" rather than "microphone" (already taken by the
+// Talk tab) or "speaker output" (which would imply playback). Same
+// 24×24 line-art style as the rest.
+export function VoicesIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z" />
+      <path d="M5.5 21a6.5 6.5 0 0 1 13 0" />
+    </svg>
+  );
+}
+
+// Trash icon for the voice "delete" action. Compact rounded-corner
+// outline, matches the rest of the line-art set.
+export function TrashIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M3 6h18" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+      <path d="M10 11v6M14 11v6" />
+      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+    </svg>
+  );
+}
+
+// Plus icon for "Add voice" buttons. Same square-line family.
+export function PlusIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+// Cloud-arrow-down for "Import from Voicebox" — communicates "pull
+// from external app" without depending on a Voicebox brandmark.
+export function ImportIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M7 10l5 5 5-5" />
+      <path d="M12 15V3" />
+    </svg>
+  );
+}
+
+// Checkmark for the "Use" / active-voice indicator.
+export function CheckIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M5 12l5 5L20 7" />
+    </svg>
+  );
+}
+
 export function CloseIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...base} width={10} height={10} viewBox="0 0 10 10" {...props}>

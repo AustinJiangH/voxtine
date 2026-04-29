@@ -6,6 +6,7 @@ mod engine_driver;
 mod engine_state;
 mod events;
 mod settings;
+mod voices;
 
 use crate::engine_state::EngineCommand;
 use std::path::PathBuf;
@@ -213,6 +214,14 @@ fn main() {
             commands::get_settings,
             commands::update_settings,
             commands::list_cached_models,
+            // Voice library (PR5).
+            commands::list_voices,
+            commands::add_voice_from_upload,
+            commands::delete_voice,
+            commands::import_from_voicebox,
+            commands::import_voicebox_profiles,
+            commands::set_active_voice,
+            commands::get_active_voice,
         ])
         .on_window_event(|window, event| {
             use tauri::Manager;

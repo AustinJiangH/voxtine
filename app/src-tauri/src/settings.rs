@@ -38,6 +38,18 @@ pub struct AppSettings {
     pub models: ModelSettings,
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Currently-selected voice library entry. Set via the
+    /// `set_active_voice` Tauri command. The engine driver looks the
+    /// id up under `<app_data>/voixtin/voices/<id>/` and feeds the
+    /// reference WAV into `TtsSettings::Chatterbox` at engine build
+    /// time. `None` = use the engine's built-in default voice.
+    ///
+    /// `#[serde(default)]` so old `settings.toml` files without the
+    /// field still parse cleanly. Persisted at the top level (rather
+    /// than under `[engine]`) because it logically scopes the entire
+    /// TTS choice, not just the engine's verbal-affordance knobs.
+    #[serde(default)]
+    pub active_voice_id: Option<String>,
 }
 
 /// Pre-2026-04-25 flat schema. Read-only — used by the migration
@@ -166,6 +178,7 @@ impl Default for AppSettings {
             engine: EngineSettings::default(),
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            active_voice_id: None,
         }
     }
 }
@@ -174,12 +187,34 @@ impl Default for AppSettings {
 /// directory on demand so a clean install doesn't fail at first
 /// save.
 pub fn settings_path() -> Result<PathBuf> {
+    Ok(voixtin_data_dir()?.join("settings.toml"))
+}
+
+/// Per-platform application-data root for voixtin. Single source of
+/// truth for both `settings.toml` and the voice library — both live
+/// directly under `<config_dir>/voixtin/`. Creates the directory on
+/// demand.
+///
+/// Why `dirs::config_dir()` and not Tauri's `app.path().app_data_dir()`:
+/// settings.toml has lived under `dirs::config_dir()` since the
+/// settings module landed; switching now would orphan every existing
+/// install's settings file. The voice library tags along under the
+/// same root so users see one "voixtin" directory in the platform
+/// app-data location, not two.
+pub fn voixtin_data_dir() -> Result<PathBuf> {
     let base = dirs::config_dir()
         .ok_or_else(|| anyhow::anyhow!("no platform config dir available"))?;
     let dir = base.join("voixtin");
     std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating settings dir {dir:?}"))?;
-    Ok(dir.join("settings.toml"))
+        .with_context(|| format!("creating voixtin data dir {dir:?}"))?;
+    Ok(dir)
+}
+
+/// `<voixtin_data_dir>/voices/`. Doesn't create the subdirectory —
+/// the voice-library code will when it writes; an empty library
+/// shouldn't leave an empty `voices/` dir behind on a clean install.
+pub fn voices_dir() -> Result<PathBuf> {
+    Ok(voixtin_data_dir()?.join(crate::voices::VOICES_SUBDIR))
 }
 
 /// Load settings from disk. Returns defaults on any error
@@ -228,6 +263,7 @@ pub fn load() -> AppSettings {
             },
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            active_voice_id: None,
         };
         // Persist immediately so the next load takes the fast
         // path. Best-effort — write failure isn't fatal.

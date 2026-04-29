@@ -314,8 +314,16 @@ async fn build_and_install<R: tauri::Runtime>(
     // (which themselves win over the built-in defaults).
     let paths = resolve_paths(&settings.models).map_err(|e| format!("{e:#}"))?;
 
+    // Resolve the active voice (if any) to a `VoiceReference` so the
+    // TTS settings builder can wire it into Chatterbox. Failures here
+    // are logged + ignored: a bad voice id (e.g. file deleted out of
+    // band) shouldn't prevent the engine from booting — we fall back
+    // to the engine's built-in voice and the user sees a warning in
+    // the log.
+    let active_voice = resolve_active_voice(&settings);
+
     push!("Configuring backends", 15);
-    let core_settings = build_engine_settings(&paths);
+    let core_settings = build_engine_settings(&paths, active_voice);
 
     push!("Loading models (5–15s on cold cache)", 30);
     let mut builder = core_settings
@@ -641,7 +649,96 @@ fn npx_command() -> String {
     }
 }
 
-fn build_engine_settings(paths: &ResolvedPaths) -> Settings {
+/// Resolved active voice — either a concrete cloning reference (with
+/// the engine kind it targets) or `None` to fall back to the built-in
+/// voice. We do this resolution once at engine-build time rather than
+/// inline in `build_engine_settings` so the failure path (missing
+/// WAV, unreadable manifest, etc.) is centralised + always logs.
+struct ActiveVoice {
+    engine: crate::voices::VoiceEngineKind,
+    /// `None` for non-cloning engines (Kokoro / Sine) — the WAV
+    /// exists on disk but isn't fed into TTS construction.
+    reference: Option<voixtin_core::inference::voice::VoiceReference>,
+    /// Carried through for diagnostics + the (eventual) Kokoro path
+    /// where `name` doubles as the preset voice id.
+    #[allow(dead_code)]
+    name: String,
+}
+
+/// Read the active voice id out of `AppSettings`, look it up in the
+/// voice library, and load the WAV. Failures (no active voice, voice
+/// id no longer exists, audio file missing on disk, manifest
+/// unreadable) all collapse to `None` with a `warn!` so engine boot
+/// continues without it.
+fn resolve_active_voice(
+    settings: &crate::settings::AppSettings,
+) -> Option<ActiveVoice> {
+    let id = settings.active_voice_id.as_deref()?;
+    let voices_root = match crate::settings::voices_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("active_voice: cannot resolve voices dir: {e:#}");
+            return None;
+        }
+    };
+    let manifest = match crate::voices::get_voice(&voices_root, id) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            log::warn!(
+                "active_voice: id={id} has no manifest on disk — \
+                 falling back to engine default voice"
+            );
+            return None;
+        }
+        Err(e) => {
+            log::warn!(
+                "active_voice: failed to read manifest for {id}: {e:#}; \
+                 falling back to engine default"
+            );
+            return None;
+        }
+    };
+    // Cloning architectures need a (audio, transcript) pair. Non-
+    // cloning engines (Kokoro / Sine) don't load anything from the
+    // voice library at engine-build time today — we still report the
+    // active voice's existence so the caller can short-circuit if it
+    // wants to surface the choice in logs.
+    let reference = match manifest.engine {
+        crate::voices::VoiceEngineKind::Chatterbox => {
+            let audio = crate::voices::audio_path(&voices_root, &manifest.id);
+            match voixtin_core::inference::voice::VoiceReference::load_wav(
+                &audio,
+                manifest.transcript.clone(),
+            ) {
+                Ok(v) => {
+                    log::info!(
+                        "active_voice: loaded Chatterbox reference {:?} ({} samples @ {} Hz)",
+                        manifest.name,
+                        v.samples.len(),
+                        v.sample_rate,
+                    );
+                    Some(v)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "active_voice: failed to load WAV for {id}: {e:#}; \
+                         falling back to engine default"
+                    );
+                    return None;
+                }
+            }
+        }
+        crate::voices::VoiceEngineKind::Kokoro
+        | crate::voices::VoiceEngineKind::Sine => None,
+    };
+    Some(ActiveVoice {
+        engine: manifest.engine,
+        reference,
+        name: manifest.name,
+    })
+}
+
+fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice>) -> Settings {
     let vad = VadSettings::Silero {
         model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
@@ -664,24 +761,71 @@ fn build_engine_settings(paths: &ResolvedPaths) -> Settings {
         seed: 0xFFFF_FFFF,
         threads: 0,
     };
-    // Prefer Kokoro when its model exists; fall back to Piper.
-    let tts = if paths.kokoro_model.exists() {
-        TtsSettings::Kokoro {
+    // TTS choice precedence:
+    //   1. Active voice with a Chatterbox reference  → Chatterbox
+    //   2. Active voice that's Kokoro / Sine         → that engine
+    //   3. Kokoro model exists in cache              → Kokoro
+    //   4. Otherwise                                 → Piper
+    //
+    // The caller handles the "voice failed to load" case by passing
+    // `active_voice = None`, so we don't need fallback branches here
+    // for missing reference WAVs — by the time we see Some(active)
+    // with `engine = Chatterbox`, the reference is loaded.
+    let tts = match active_voice {
+        Some(ActiveVoice {
+            engine: crate::voices::VoiceEngineKind::Chatterbox,
+            reference: Some(vref),
+            ..
+        }) => TtsSettings::Chatterbox {
+            // model_dir = None → resolver falls through to
+            // `ModelsSettings::tts_chatterbox` ("chatterbox-turbo-ONNX").
+            model_dir: None,
+            voice_reference: Some(vref),
+            repetition_penalty: 1.2,
+            max_new_tokens: 1000,
+            max_phrase_chars: voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+            intra_op_threads: None,
+        },
+        Some(ActiveVoice {
+            engine: crate::voices::VoiceEngineKind::Kokoro,
+            ..
+        }) => TtsSettings::Kokoro {
             model: Some(paths.kokoro_model.clone()),
             voices_dir: None,
             voice: None,
             speed: 1.0,
             british_english: false,
             max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None, // runtime allocator fills this
-        }
-    } else {
-        TtsSettings::Piper {
-            model: Some(paths.piper_voice.clone()),
-            voice: None,
-            length_scale: 1.0,
-            noise_scale: 0.667,
-            noise_w: 0.8,
+            intra_op_threads: None,
+        },
+        Some(ActiveVoice {
+            engine: crate::voices::VoiceEngineKind::Sine,
+            ..
+        }) => TtsSettings::Sine { sample_rate: 48_000 },
+        // Chatterbox engine selected but reference failed to load —
+        // shouldn't happen because `resolve_active_voice` returns
+        // None in that case, but the type system can't prove it; fall
+        // through to the default ladder.
+        Some(_) | None => {
+            if paths.kokoro_model.exists() {
+                TtsSettings::Kokoro {
+                    model: Some(paths.kokoro_model.clone()),
+                    voices_dir: None,
+                    voice: None,
+                    speed: 1.0,
+                    british_english: false,
+                    max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+                    intra_op_threads: None,
+                }
+            } else {
+                TtsSettings::Piper {
+                    model: Some(paths.piper_voice.clone()),
+                    voice: None,
+                    length_scale: 1.0,
+                    noise_scale: 0.667,
+                    noise_w: 0.8,
+                }
+            }
         }
     };
 

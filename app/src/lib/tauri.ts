@@ -98,6 +98,8 @@ export type AppSettings = {
   engine: EngineSettings;
   models: ModelSettings;
   mcp: McpSettings;
+  /** Currently-selected voice id (a key from the voice library). */
+  active_voice_id: string | null;
 };
 
 export type ModelKind =
@@ -124,4 +126,92 @@ export async function updateSettings(settings: AppSettings): Promise<void> {
 
 export async function listCachedModels(): Promise<CachedModel[]> {
   return invoke("list_cached_models");
+}
+
+// ---- Voice library ---------------------------------------------
+//
+// All voice manifests live under `<voixtin_data_dir>/voices/<id>/`
+// alongside the reference WAV. The backend owns serialization; the
+// frontend just renders.
+
+export type VoiceEngineKind = "chatterbox" | "kokoro" | "sine";
+
+export type VoiceSource =
+  | { kind: "uploaded" }
+  | { kind: "imported_voicebox"; profile_id: string };
+
+export type VoiceManifest = {
+  id: string;
+  name: string;
+  transcript: string;
+  engine: VoiceEngineKind;
+  language: string | null;
+  source: VoiceSource;
+  /** RFC-3339 / ISO-8601 UTC. */
+  created_at: string;
+};
+
+export type VoiceboxProfileSummary = {
+  id: string;
+  name: string;
+  language: string | null;
+  sample_count: number;
+  /** False = preset / designed / unknown profile (UI should disable). */
+  can_import: boolean;
+};
+
+export async function listVoices(): Promise<VoiceManifest[]> {
+  return invoke("list_voices");
+}
+
+export async function addVoiceFromUpload(args: {
+  name: string;
+  audioBytes: Uint8Array;
+  transcript: string;
+  engine: VoiceEngineKind;
+  language: string | null;
+}): Promise<VoiceManifest> {
+  // Tauri's IPC layer can't ship `Uint8Array` directly through
+  // `invoke` — it serialises args as JSON. Convert to a plain
+  // `number[]` here; backend takes `Vec<u8>`. ~1 MB per upload is
+  // fine over IPC; if uploads ever grow we'd switch to a streaming
+  // command, but voice references are small by definition.
+  return invoke("add_voice_from_upload", {
+    name: args.name,
+    audioBytes: Array.from(args.audioBytes),
+    transcript: args.transcript,
+    engine: args.engine,
+    language: args.language,
+  });
+}
+
+export async function deleteVoice(id: string): Promise<void> {
+  return invoke("delete_voice", { id });
+}
+
+export async function importFromVoicebox(): Promise<VoiceboxProfileSummary[]> {
+  return invoke("import_from_voicebox");
+}
+
+export async function importVoiceboxProfiles(args: {
+  profileIds: string[];
+  engine: VoiceEngineKind;
+}): Promise<VoiceManifest[]> {
+  return invoke("import_voicebox_profiles", {
+    profileIds: args.profileIds,
+    engine: args.engine,
+  });
+}
+
+export async function setActiveVoice(id: string | null): Promise<void> {
+  return invoke("set_active_voice", { id });
+}
+
+export async function getActiveVoice(): Promise<string | null> {
+  return invoke("get_active_voice");
+}
+
+/** Reinitialize the engine (re-builds with the latest persisted settings). */
+export async function reinitializeEngine(): Promise<void> {
+  return invoke("engine_reinitialize", { config: {} });
 }
