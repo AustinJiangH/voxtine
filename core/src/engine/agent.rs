@@ -9,12 +9,12 @@
 use crate::audio::vad::VadProvider;
 use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, CpalAudioSource, CpalPlaybackSink, Flushable,
-    PlaybackConfig, Resampler,
+    PlaybackConfig,
 };
-use crate::media::AudioFrame;
 use crate::engine::direct::{AgentHandler, RunningEngine, RunningEngineCore};
 use crate::engine::pipeline::agent::BrainPipeline;
 use crate::engine::pipeline::direct::PipelineEvent;
+use crate::engine::synth_worker::{self, SynthRequest};
 use crate::event::EngineEvent;
 use crate::inference::brain::Brain;
 use crate::inference::traits::SttProvider;
@@ -120,98 +120,16 @@ where
 
         let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
-        // TTS worker — identical to Direct mode.
-        let (synth_tx, mut synth_rx) = mpsc::channel::<(String, u64)>(32);
-        let synth_sink = Arc::clone(&sink);
-        let synth_barge = barge.clone();
-        let synth_broadcast = broadcast_tx.clone();
-        let mut tts = self.tts;
-        let tts_task = tokio::spawn(async move {
-            while let Some((text, turn_id)) = synth_rx.recv().await {
-                if synth_barge.generation() != turn_id {
-                    continue;
-                }
-                let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
-                    turn_id,
-                    sentence: text.clone(),
-                    at: Instant::now().into(),
-                });
-                let barge_for_emit = synth_barge.clone();
-                let sink_for_emit = Arc::clone(&synth_sink);
-                let broadcast_for_emit = synth_broadcast.clone();
-                let mut chunks = 0usize;
-                // Stateful rate-adaptation between TTS native rate
-                // (e.g. 22050 Hz for Piper) and the playback sink
-                // (e.g. 48000 Hz for the cpal default). See
-                // engine/direct.rs::TTS task for the rationale.
-                let sink_rate = sink_for_emit.sample_rate();
-                let mut resampler: Option<(u32, Resampler)> = None;
-                let synth_result = tts.synthesize_stream(&text, &mut |frame| {
-                    if barge_for_emit.generation() != turn_id {
-                        return false;
-                    }
-
-                    let out_frame = if frame.sample_rate == sink_rate {
-                        frame
-                    } else {
-                        let src_rate = frame.sample_rate;
-                        let need_rebuild = resampler
-                            .as_ref()
-                            .map_or(true, |(r, _)| *r != src_rate);
-                        if need_rebuild {
-                            match Resampler::new(src_rate, sink_rate) {
-                                Ok(r) => resampler = Some((src_rate, r)),
-                                Err(e) => {
-                                    log::warn!(
-                                        "tts resampler init failed ({src_rate}→{sink_rate}): {e}"
-                                    );
-                                    return false;
-                                }
-                            }
-                        }
-                        let (_, rs) = resampler.as_mut().unwrap();
-                        let samples = rs.process(&frame.samples);
-                        if samples.is_empty() {
-                            return true;
-                        }
-                        AudioFrame::new_mono(samples, sink_rate)
-                    };
-
-                    let pushed_samples = out_frame.samples.len();
-                    let pushed_duration_ms = out_frame.duration().as_millis() as u32;
-                    if let Err(e) = sink_for_emit.push_frame(&out_frame) {
-                        log::warn!("tts frame rejected: {e}");
-                        return false;
-                    }
-                    chunks += 1;
-                    let _ = broadcast_for_emit.send(EngineEvent::TtsChunkReady {
-                        turn_id,
-                        samples: pushed_samples,
-                        duration_ms: pushed_duration_ms,
-                        at: Instant::now().into(),
-                    });
-                    true
-                });
-                // Drain the filter delay line at EOS.
-                if let Some((_, mut rs)) = resampler {
-                    let tail = rs.flush();
-                    if !tail.is_empty() && barge_for_emit.generation() == turn_id {
-                        let tail_frame = AudioFrame::new_mono(tail, sink_rate);
-                        let _ = sink_for_emit.push_frame(&tail_frame);
-                    }
-                }
-                match synth_result {
-                    Ok(()) if chunks > 0 => {
-                        let _ = synth_broadcast.send(EngineEvent::TtsSentenceCompleted {
-                            turn_id,
-                            at: Instant::now().into(),
-                        });
-                    }
-                    Ok(()) => {}
-                    Err(e) => log::warn!("tts synth failed: {e}"),
-                }
-            }
-        });
+        // TTS worker — shared with Direct mode via `engine::synth_worker`.
+        // Both engines now use the same pipelined synth + playback split
+        // (Phase A of the engine unification refactor); the worker
+        // returns `synth_tx` for the event consumer to forward
+        // `LlmSentence`s into.
+        let synth_worker::SynthWorkerHandle {
+            synth_tx,
+            synth_task,
+            playback_task,
+        } = synth_worker::spawn(self.tts, Arc::clone(&sink), barge.clone(), broadcast_tx.clone());
 
         // Event consumer: broadcast + handler dispatch. Brain mode has
         // no AgentContext/tool-dispatch path, so on_tool_call is
@@ -226,7 +144,14 @@ where
                     ref text, turn_id, ..
                 } = ev
                 {
-                    if synth_tx.send((text.clone(), turn_id)).await.is_err() {
+                    if synth_tx
+                        .send(SynthRequest::Synthesize {
+                            text: text.clone(),
+                            turn_id,
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -266,11 +191,8 @@ where
             keep_alive: self.keep_alive,
             pipeline_task,
             event_task,
-            tts_task,
-            // Brain mode keeps the legacy single-task TTS path
-            // (sync synthesis directly to sink). Pipelined
-            // synth/playback split lives in Direct mode only for now.
-            tts_synth_task: None,
+            synth_task,
+            playback_task,
             barge,
             event_broadcast: broadcast_tx,
             // Agent mode doesn't wire the conversation control channel
@@ -287,18 +209,16 @@ where
             mcp_registry: None,
             #[cfg(feature = "mcp")]
             mcp_forwarder_task: None,
-            // Greeting isn't wired for Agent mode in M1. The brain
-            // TTS channel has a different shape (`(String, u64)`)
-            // than Direct mode's `SynthRequest`; unifying is a
-            // small follow-up once the filler-audio orchestrator
-            // lands in Agent mode too.
+            // Greeting / filler / thinking-sound aren't wired for
+            // Agent mode yet. Phase A of the engine unification
+            // refactor brought TTS plumbing to parity (both modes
+            // share `synth_worker`, so the channel shape and
+            // `SynthRequest` enum match Direct's now); wiring the
+            // remaining voice-UX surfaces is Phases C/D.
             greeting: None,
             greeting_audio: Vec::new(),
             synth_tx: None,
-            // Filler ships Direct-mode-only in this pass; Agent-mode
-            // parity lands alongside the greeting unification above.
             filler_task: None,
-            // Same Direct-mode-only story as the filler / greeting.
             thinking_sound_task: None,
         }))
     }

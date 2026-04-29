@@ -18,6 +18,7 @@
 pub mod agent;
 pub mod direct;
 pub mod pipeline;
+pub(crate) mod synth_worker;
 
 // Direct-mode is the canonical "engine" surface — re-export its public
 // API at the module root so existing `crate::engine::EngineBuilder`
