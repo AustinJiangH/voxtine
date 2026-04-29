@@ -60,6 +60,16 @@ arch-kokoro = ["dep:misaki-rs"]
 #   the same `ort` runtime as Whisper / Kokoro / Piper.
 arch-chatterbox = ["voice-reference", "dep:tokenizers"]
 
+# Import voice profiles from a local Voicebox (https://github.com/jamiepine/voicebox)
+# install on the user's machine. Reads voicebox's SQLite DB (`voicebox.db`) +
+# its on-disk WAV samples directly — no HTTP, no MCP, no IPC. Pulls in
+# `rusqlite` with the `bundled` feature (compiles SQLite's C source in,
+# adds ~1 MB to the binary, zero system deps); we deliberately ship the
+# bundled SQLite to dodge libsqlite3.dll discovery on Windows the same
+# way `arch-piper` dodges espeak-ng. Pulls `voice-reference` because the
+# importer's output is a `VoiceReference`.
+voicebox-import = ["voice-reference", "dep:rusqlite"]
+
 # Generic capability: load + hold a `(reference_audio, transcript)` pair
 # for any voice-cloning architecture. Pulled in transitively by future
 # `arch-*` cloning architectures (Chatterbox, Qwen3-TTS, …). Owns the
@@ -208,6 +218,12 @@ misaki-rs = { version = "0.3", default-features = false, optional = true }
 # the `voice-reference` capability so default builds without a cloning
 # arch don't pay for it.
 hound = { version = "3.5", optional = true }
+# SQLite reader for the `voicebox-import` feature. `bundled` compiles
+# SQLite's amalgamation in directly so we don't depend on a system
+# libsqlite3 / sqlite3.dll being present (zero runtime deps, ~1 MB in
+# the binary). Optional — pure-CPU builds without voicebox-import don't
+# pay for SQLite.
+rusqlite = { version = "0.31", optional = true, features = ["bundled"] }
 
 # Model Context Protocol (MCP) client SDK. Pinned at 1.5 — the 1.x line
 # is the first stable major; 0.x had a different request-param naming

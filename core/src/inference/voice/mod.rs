@@ -23,6 +23,9 @@
 
 pub mod wav;
 
+#[cfg(feature = "voicebox-import")]
+pub mod voicebox;
+
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
