@@ -52,6 +52,13 @@ arch-whisper-cpp = ["dep:whisper-rs"]
 arch-piper = ["dep:serde_json"]
 arch-kokoro = ["dep:misaki-rs"]
 
+# Generic capability: load + hold a `(reference_audio, transcript)` pair
+# for any voice-cloning architecture. Pulled in transitively by future
+# `arch-*` cloning architectures (Chatterbox, Qwen3-TTS, …). Owns the
+# WAV loader + linear resampler in `inference/voice/`. Pure Rust;
+# `hound` adds ~3 kLOC of WAV parsing with no native deps.
+voice-reference = ["dep:hound"]
+
 # Placeholder features kept so downstream consumers can start depending on
 # the names. `llm-mlx` will gate the future MLX-backed LLM; `llm-openvino`
 # is reserved (cross-vendor abstraction was dropped per cleanup PR — kept
@@ -188,6 +195,11 @@ rustfft = { version = "6", optional = true }
 # elsewhere. OOV words will be spelled letter-by-letter instead, which
 # is an acceptable tradeoff for common English.
 misaki-rs = { version = "0.3", default-features = false, optional = true }
+# WAV loading for voice-cloning architectures (Chatterbox, Qwen3-TTS,
+# future Bark/XTTS). Pure Rust, ~3kLOC, no native deps. Gated behind
+# the `voice-reference` capability so default builds without a cloning
+# arch don't pay for it.
+hound = { version = "3.5", optional = true }
 
 # Model Context Protocol (MCP) client SDK. Pinned at 1.5 — the 1.x line
 # is the first stable major; 0.x had a different request-param naming
@@ -223,3 +235,6 @@ serial_test = "3"
 # for deterministic time-based tests (filler orchestrator state
 # machine, etc.). Dev-only — no effect on production timing.
 tokio = { workspace = true, features = ["test-util"] }
+# Used by the voice-reference WAV-loader tests to round-trip in-memory
+# WAVs without shipping binary fixtures.
+tempfile = "3"

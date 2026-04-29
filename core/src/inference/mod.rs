@@ -28,4 +28,6 @@ pub mod brain;
 pub mod denoise;
 pub mod runtimes;
 pub mod traits;
+#[cfg(feature = "voice-reference")]
+pub mod voice;
 pub mod workers;
