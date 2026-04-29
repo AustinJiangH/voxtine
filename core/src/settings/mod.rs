@@ -155,7 +155,7 @@ impl Settings {
     pub fn build_direct(
         mut self,
     ) -> Result<EngineBuilder<VadBackend, SttBackend, LlmBackend, TtsBackend>> {
-        use crate::runtime::{HostInventory, ResourceAllocator};
+        use crate::host::{HostInventory, ResourceAllocator};
 
         let resolver = build_resolver(&self.models);
         let host = HostInventory::probe();
@@ -209,7 +209,7 @@ impl Settings {
     where
         B: Brain + Send + 'static,
     {
-        use crate::runtime::{HostInventory, ResourceAllocator};
+        use crate::host::{HostInventory, ResourceAllocator};
 
         let resolver = build_resolver(&self.models);
         let host = HostInventory::probe();

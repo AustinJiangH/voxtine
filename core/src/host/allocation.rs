@@ -8,8 +8,8 @@
 //! at startup so kernels dispatched on it stay on a fixed CPU.
 //! Dropping the pool joins all threads.
 
-use crate::runtime::preference::QosClass;
-use crate::runtime::target::ComputeTargetId;
+use crate::host::preference::QosClass;
+use crate::host::target::ComputeTargetId;
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn pool_runs_jobs_on_workers() {
-        let inv = crate::runtime::host::HostInventory::probe();
+        let inv = crate::host::HostInventory::probe();
         // Use whatever cores the host actually exposes. CI may
         // restrict to a subset; that's fine — we just need ≥1.
         let ids = inv.cpu_topology.allocatable_ids;
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn pool_len_matches_core_count() {
-        let inv = crate::runtime::host::HostInventory::probe();
+        let inv = crate::host::HostInventory::probe();
         let ids = inv.cpu_topology.allocatable_ids;
         if ids.is_empty() {
             return;

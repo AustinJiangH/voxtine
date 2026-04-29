@@ -22,8 +22,8 @@ pub mod event_wire;
 pub mod inference;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod host;
 pub mod media;
-pub mod runtime;
 pub mod settings;
 pub mod transport;
 

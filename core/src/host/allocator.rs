@@ -9,12 +9,12 @@
 //! abstraction did. CUDA / MLX backends manage their own resources
 //! through their respective runtimes.
 
-use crate::runtime::allocation::{Allocation, AllocationGuard, PinnedThreadPool};
-use crate::runtime::host::HostInventory;
-use crate::runtime::preference::{
+use crate::host::allocation::{Allocation, AllocationGuard, PinnedThreadPool};
+use crate::host::preference::{
     QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
 };
-use crate::runtime::target::ComputeTargetId;
+use crate::host::target::ComputeTargetId;
+use crate::host::HostInventory;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, thiserror::Error)]
@@ -179,7 +179,7 @@ mod tests {
 
     fn test_inventory(cpu_count: usize) -> HostInventory {
         HostInventory {
-            cpu_topology: crate::runtime::host::CpuTopology {
+            cpu_topology: crate::host::CpuTopology {
                 physical_cores: cpu_count,
                 logical_cpus: cpu_count,
                 allocatable_ids: (0..cpu_count).collect(),

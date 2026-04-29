@@ -60,10 +60,10 @@ impl VadSettings {
     /// Energy VAD is even cheaper.
     pub fn default_preference(
         &self,
-        _host: &crate::runtime::HostInventory,
-    ) -> crate::runtime::WorkloadPreference {
-        crate::runtime::WorkloadPreference::pinned_cpu(
-            crate::runtime::WorkloadKind::Vad,
+        _host: &crate::host::HostInventory,
+    ) -> crate::host::WorkloadPreference {
+        crate::host::WorkloadPreference::pinned_cpu(
+            crate::host::WorkloadKind::Vad,
             1,
         )
     }
@@ -72,7 +72,7 @@ impl VadSettings {
     /// built with library defaults).
     pub fn apply_allocation(
         &mut self,
-        _alloc: &crate::runtime::Allocation,
+        _alloc: &crate::host::Allocation,
     ) -> Result<()> {
         Ok(())
     }

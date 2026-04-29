@@ -203,7 +203,7 @@ cpal = "0.15"
 # counts (cross-platform, no_std-friendly, ~zero compile cost).
 # `core_affinity` for thread pinning on Linux/Windows/macOS — Apple
 # Silicon ignores the call (documented), so the abstraction degrades
-# to QoS hint there. See `core/src/runtime/`.
+# to QoS hint there. See `core/src/host/`.
 num_cpus = "1.16"
 core_affinity = "0.8"
 # `thiserror` for the `AllocationError` enum's Display + Error impls.

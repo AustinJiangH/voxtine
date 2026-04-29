@@ -110,11 +110,11 @@ impl LlmSettings {
     /// canned token loop.
     pub fn default_preference(
         &self,
-        #[allow(unused_variables)] host: &crate::runtime::HostInventory,
-    ) -> crate::runtime::WorkloadPreference {
+        #[allow(unused_variables)] host: &crate::host::HostInventory,
+    ) -> crate::host::WorkloadPreference {
         #[cfg(feature = "arch-llama-cpp")]
-        use crate::runtime::{QosClass, TargetRequest};
-        use crate::runtime::{WorkloadKind, WorkloadPreference};
+        use crate::host::{QosClass, TargetRequest};
+        use crate::host::{WorkloadKind, WorkloadPreference};
         match self {
             LlmSettings::Mock { .. } => {
                 WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1)
@@ -157,13 +157,13 @@ impl LlmSettings {
     /// allotted thread count / GPU device. No-op for the mock.
     pub fn apply_allocation(
         &mut self,
-        #[allow(unused_variables)] alloc: &crate::runtime::Allocation,
+        #[allow(unused_variables)] alloc: &crate::host::Allocation,
     ) -> Result<()> {
         match self {
             LlmSettings::Mock { .. } => Ok(()),
             #[cfg(feature = "arch-llama-cpp")]
             LlmSettings::LlamaCpp { threads, .. } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *threads = ids.len() as i32;
                 Ok(())

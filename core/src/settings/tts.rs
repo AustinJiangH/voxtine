@@ -231,8 +231,8 @@ impl TtsSettings {
     /// future `runtime_mlx.rs` sibling to the ONNX one), not here.
     pub fn default_preference(
         &self,
-        #[allow(unused_variables)] host: &crate::runtime::HostInventory,
-    ) -> crate::runtime::WorkloadPreference {
+        #[allow(unused_variables)] host: &crate::host::HostInventory,
+    ) -> crate::host::WorkloadPreference {
         #[cfg(any(
             feature = "arch-piper",
             feature = "arch-kokoro",
@@ -240,8 +240,8 @@ impl TtsSettings {
             feature = "arch-chatterbox-mtl",
             feature = "arch-qwen3-tts"
         ))]
-        use crate::runtime::{QosClass, TargetRequest};
-        use crate::runtime::{WorkloadKind, WorkloadPreference};
+        use crate::host::{QosClass, TargetRequest};
+        use crate::host::{WorkloadKind, WorkloadPreference};
         match self {
             TtsSettings::Sine { .. } => {
                 WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1)
@@ -310,7 +310,7 @@ impl TtsSettings {
     /// Mutate this choice's config to honour the granted allocation.
     pub fn apply_allocation(
         &mut self,
-        #[allow(unused_variables)] alloc: &crate::runtime::Allocation,
+        #[allow(unused_variables)] alloc: &crate::host::Allocation,
     ) -> Result<()> {
         match self {
             TtsSettings::Sine { .. } => Ok(()),
@@ -320,7 +320,7 @@ impl TtsSettings {
             TtsSettings::Kokoro {
                 intra_op_threads, ..
             } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
@@ -329,7 +329,7 @@ impl TtsSettings {
             TtsSettings::Chatterbox {
                 intra_op_threads, ..
             } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
@@ -338,7 +338,7 @@ impl TtsSettings {
             TtsSettings::ChatterboxMultilingual {
                 intra_op_threads, ..
             } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
@@ -347,7 +347,7 @@ impl TtsSettings {
             TtsSettings::Qwen3Tts {
                 intra_op_threads, ..
             } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())

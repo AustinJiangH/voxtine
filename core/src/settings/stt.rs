@@ -130,9 +130,9 @@ impl SttSettings {
     /// op parallelism without GPU dispatch overhead.
     pub fn default_preference(
         &self,
-        host: &crate::runtime::HostInventory,
-    ) -> crate::runtime::WorkloadPreference {
-        use crate::runtime::{
+        host: &crate::host::HostInventory,
+    ) -> crate::host::WorkloadPreference {
+        use crate::host::{
             QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
         };
         match self {
@@ -164,7 +164,7 @@ impl SttSettings {
 
     pub fn apply_allocation(
         &mut self,
-        alloc: &crate::runtime::Allocation,
+        alloc: &crate::host::Allocation,
     ) -> Result<()> {
         match self {
             SttSettings::Mock { .. } => Ok(()),
@@ -174,7 +174,7 @@ impl SttSettings {
             SttSettings::WhisperOnnx {
                 intra_op_threads, ..
             } => {
-                use crate::runtime::ComputeTargetId;
+                use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())

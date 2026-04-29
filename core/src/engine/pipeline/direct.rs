@@ -1089,6 +1089,21 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         // structurally what happened in this turn.
         let mut turn_segments: Vec<Message> = Vec::new();
 
+        // The outer loop is exercised by `continue 'turn` deep in
+        // the LlmEvent::Finished arm — but ONLY under
+        // `#[cfg(feature = "mcp")]`. With MCP off (the default
+        // build) the continue site is compiled out, so the label
+        // is genuinely unused and the loop genuinely never iterates.
+        // With MCP on, every multi-tool-call turn iterates the
+        // outer loop once per dispatch round. Both diagnostics fire
+        // on the default build; both are correct in their narrow
+        // sense and both miss the cross-feature picture. Suppress
+        // both with explicit explanation rather than restructuring
+        // — the alternative (extracting a per-turn helper that
+        // returns Option<continuation>) costs more clarity than it
+        // gains.
+        #[allow(unused_labels)] // unused on default features (no MCP)
+        #[allow(clippy::never_loop)] // false positive when MCP is off
         'turn: loop {
             while let Some(event) = llm_rx.recv().await {
                 if controller.generation() != turn_id {
