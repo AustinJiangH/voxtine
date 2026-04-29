@@ -115,8 +115,10 @@ pub enum TtsSettings {
     /// None` falls back to [`ModelsSettings::tts_qwen3_tts`]. The
     /// `voice_reference` is required at build time — the Qwen3-TTS
     /// engine refuses to construct without one (it's a cloning
-    /// architecture). v1 ships greedy decoding only, so
-    /// `repetition_penalty` defaults to 1.0 (no-op).
+    /// architecture). v1 ships greedy decoding (the upstream
+    /// stochastic sampler isn't ported); `repetition_penalty` defaults
+    /// to `DEFAULT_REPETITION_PENALTY` (1.5) to compensate for greedy
+    /// monotony — set to `1.0` to disable entirely.
     #[cfg(feature = "arch-qwen3-tts")]
     Qwen3Tts {
         /// Directory holding the nine ONNX files + `configs/`
@@ -133,7 +135,8 @@ pub enum TtsSettings {
         /// Cap on the Talker autoregressive loop. Safety net.
         max_new_tokens: u32,
         /// HF-style repetition penalty over the last 50 generated
-        /// tokens. `1.0` disables (the v1 default for greedy).
+        /// tokens. Defaults to `1.5` (greedy-monotony mitigation);
+        /// `1.0` disables.
         repetition_penalty: f32,
         /// Phrase-split threshold for `synthesize_stream`. Same
         /// knob as Kokoro / Chatterbox.
