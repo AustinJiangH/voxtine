@@ -24,3 +24,9 @@ Thumbs.db
 # Downloaded model weights. Never tracked — the core library just
 # resolves paths; model distribution is an app-level concern.
 /models/
+
+# Claude Code internal state (agent worktrees, session bookkeeping).
+# Never tracked — these are ephemeral per-session files; an accidental
+# commit can result in a gitlink (submodule) entry pointing at a
+# disposable path.
+/.claude/
