@@ -504,63 +504,28 @@ where
         // still observes the right state via the subsequent events.
         let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
-        // --- Filler pre-render --------------------------------------
-        // If the caller wired a TTS-phrase filler source, synthesise
-        // every phrase NOW, before `self.tts` moves into the worker
-        // task. One-shot boot cost (a couple of seconds on a warm
-        // model for 5 short phrases); zero per-fire cost afterwards,
-        // and the orchestrator never contends with the TTS worker for
-        // the provider. AudioFile / Custom / Adaptive-without-phrases
-        // are left to future work; today those sources don't fire.
-        let filler_bank = {
-            let sink_rate = sink.sample_rate();
-            if self.filler.is_enabled() {
-                if let Some(phrases) = self.filler.phrase_pool() {
-                    log::info!(
-                        "engine: pre-rendering {} filler phrase(s) at {} Hz",
-                        phrases.len(),
-                        sink_rate
-                    );
-                    let started = Instant::now();
-                    let bank = crate::audio::voice_ux::prerender_phrases(
-                        &mut self.tts,
-                        &phrases,
-                        sink_rate,
-                    );
-                    log::info!(
-                        "engine: filler prerender done in {:.1}s ({} phrase(s))",
-                        started.elapsed().as_secs_f32(),
-                        bank.phrases.len()
-                    );
-                    if bank.is_empty() {
-                        log::warn!(
-                            "engine: filler enabled but prerender produced no audio \
-                             — orchestrator will not fire"
-                        );
-                    }
-                    Some(bank)
-                } else {
-                    log::warn!(
-                        "engine: filler source {:?} is not yet supported by the \
-                         orchestrator (AudioFile / Custom decode lands in a \
-                         follow-up); filler disabled for this session",
-                        self.filler.source
-                    );
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        // --- Greeting prerender ----------------------------------
-        // Lifted into `engine::voice_ux::greeting` so Direct + Agent
-        // share one prerender path (Phase C of the engine unification
-        // refactor). The runtime side (the cache lookup +
-        // `SynthRequest::Prerendered` push in
-        // `play_greeting_if_configured`) already lives on the shared
-        // `RunningEngineCore` — only this builder-time prerender was
-        // Direct-only before the lift.
+        // --- Voice-UX wiring ---------------------------------------
+        // Filler pre-render + greeting pre-render BOTH need `&mut
+        // self.tts`, so they MUST run before the synth worker spawn
+        // below (which moves `self.tts`). Mutual-exclusivity check
+        // runs first so a misconfigured pair fails before any TTS
+        // synthesis cost is paid.
+        //
+        // All three helpers were lifted out of this file in Phases C
+        // (greeting) and D (filler + thinking-sound) of the engine
+        // unification refactor; Direct + Agent now share one wiring
+        // path through `engine::voice_ux`.
+        crate::engine::voice_ux::thinking_sound::ensure_not_dual_enabled(
+            &self.filler,
+            &self.thinking_sound,
+        )?;
+        let filler_task = crate::engine::voice_ux::filler::setup(
+            &self.filler,
+            &mut self.tts,
+            &sink,
+            &barge,
+            &broadcast_tx,
+        );
         let greeting_audio = crate::engine::voice_ux::greeting::prerender_if_enabled(
             &self.greeting,
             &mut self.tts,
@@ -595,74 +560,20 @@ where
             handler,
         });
 
-        // --- Filler orchestrator task -------------------------------
-        // Subscribes to the broadcast and runs a tiny state machine:
-        // SpeechEnded arms a grace timer; if the timer expires before
-        // TtsChunkReady or SpeechStarted cancels, we push one
-        // pre-rendered phrase through the sink at real-time frame
-        // pacing. See `filler_orchestrator.rs` for the full picture.
-        let filler_task = match filler_bank {
-            Some(bank) if !bank.is_empty() => {
-                let orch = crate::audio::voice_ux::FillerOrchestrator {
-                    bank,
-                    sink: Arc::clone(&sink),
-                    barge: barge.clone(),
-                    events: broadcast_tx.subscribe(),
-                    grace_window: self.filler.grace_window,
-                    max_play_duration: self.filler.max_play_duration,
-                };
-                Some(tokio::spawn(orch.run()))
-            }
-            _ => None,
-        };
-
         // --- Thinking-sound orchestrator ---------------------------
         // Sibling to filler: loops a soft ambient sound until the
-        // first real TTS frame lands. Builds the playback buffer
-        // up-front (gain pre-applied) so the orchestrator's hot loop
-        // is just sink pushes. See `thinking_sound_orchestrator.rs`.
-        //
-        // Mutual exclusivity with filler: both subscribe to
-        // `SpeechEnded` and both push to the same sink, but the sink
-        // doesn't mix — it concatenates. Enabling both produces
-        // audible interleaving rather than layered sound. Bail at
-        // build time so this fails loud, not in the wild.
-        if self.thinking_sound.is_enabled() && self.filler.is_enabled() {
-            anyhow::bail!(
-                "engine: filler and thinking-sound are mutually exclusive — \
-                 both push to the same sink, which would interleave their \
-                 frames audibly. Pick one and disable the other."
-            );
-        }
-        let thinking_sound_task = if self.thinking_sound.is_enabled() {
-            use crate::audio::voice_ux::ThinkingSoundBuildOutcome::*;
-            let sink_rate = sink.sample_rate();
-            match crate::audio::voice_ux::ThinkingSoundBuffer::build(
-                &self.thinking_sound,
-                sink_rate,
-            ) {
-                Buffer(buffer) => {
-                    log::info!(
-                        "engine: thinking sound enabled ({} frame(s) at {} Hz, gain={:.2})",
-                        buffer.frames.len(),
-                        sink_rate,
-                        self.thinking_sound.gain.clamp(0.0, 1.0),
-                    );
-                    let orch = crate::audio::voice_ux::ThinkingSoundOrchestrator {
-                        buffer,
-                        sink: Arc::clone(&sink),
-                        barge: barge.clone(),
-                        events: broadcast_tx.subscribe(),
-                        grace_window: self.thinking_sound.grace_window,
-                    };
-                    Some(tokio::spawn(orch.run()))
-                }
-                Disabled | Unsupported => None,
-                Error(e) => return Err(e.context("thinking-sound build failed")),
-            }
-        } else {
-            None
-        };
+        // first real TTS frame lands. The setup helper builds the
+        // playback buffer (gain pre-applied) and spawns the
+        // orchestrator. Lifted into `engine::voice_ux::thinking_sound`
+        // in Phase D of the engine unification refactor so Direct +
+        // Agent share one wiring path; the mutual-exclusivity check
+        // with filler ran above before the TTS-spending prerenders.
+        let thinking_sound_task = crate::engine::voice_ux::thinking_sound::setup(
+            &self.thinking_sound,
+            &sink,
+            &barge,
+            &broadcast_tx,
+        )?;
 
         // MCP event forwarder: drain the dispatcher's McpEvent channel
         // onto the engine's broadcast surface. Cheap task — it wakes

@@ -48,6 +48,16 @@ where
     /// shape — symmetric with Direct mode (Phase C of the engine
     /// unification refactor).
     greeting: crate::audio::GreetingConfig,
+    /// Filler-audio config. Default disabled. Symmetric with
+    /// `EngineBuilder::filler` in Direct mode — Phase D of the engine
+    /// unification refactor wires both engines through the shared
+    /// `engine::voice_ux::filler::setup` helper.
+    filler: crate::audio::FillerConfig,
+    /// Thinking-sound config. Default disabled. Symmetric with
+    /// `EngineBuilder::thinking_sound` in Direct mode — Phase D of
+    /// the engine unification refactor wires both engines through the
+    /// shared `engine::voice_ux::thinking_sound::setup` helper.
+    thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
 }
 
 impl<V, S, B, T> BrainEngineBuilder<V, S, B, T>
@@ -67,6 +77,8 @@ where
             sink: None,
             keep_alive: Vec::new(),
             greeting: crate::audio::GreetingConfig::default(),
+            filler: crate::audio::FillerConfig::default(),
+            thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
         }
     }
 
@@ -95,6 +107,37 @@ where
     /// Direct mode.
     pub fn with_greeting(mut self, greeting: crate::audio::GreetingConfig) -> Self {
         self.greeting = greeting;
+        self
+    }
+
+    /// Enable filler audio: a short "thinking" sound played during
+    /// long silences between user speech end and bot response start.
+    /// See [`crate::audio::FillerConfig`]. Default is disabled. When
+    /// the config specifies TTS phrases, they're synthesised once at
+    /// `run()` through the configured TTS backend and cached —
+    /// zero-cost per fire thereafter. Audio-file and custom sources
+    /// bypass pre-rendering. Symmetric with
+    /// `EngineBuilder::with_filler` in Direct mode (Phase D of the
+    /// engine unification refactor).
+    pub fn with_filler(mut self, filler: crate::audio::FillerConfig) -> Self {
+        self.filler = filler;
+        self
+    }
+
+    /// Enable a looping thinking sound that plays during the gap
+    /// between `SpeechEnded` and the first real TTS frame. Distinct
+    /// from [`Self::with_filler`] — the filler plays one short phrase
+    /// then stops, the thinking sound loops continuously until first
+    /// audio actually lands. Use this to mask multi-second synthesis
+    /// waits on slow-CPU paths. Default
+    /// [`crate::audio::voice_ux::ThinkingSoundSource::Disabled`].
+    /// Symmetric with `EngineBuilder::with_thinking_sound` in Direct
+    /// mode (Phase D of the engine unification refactor).
+    pub fn with_thinking_sound(
+        mut self,
+        thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
+    ) -> Self {
+        self.thinking_sound = thinking_sound;
         self
     }
 
@@ -140,11 +183,28 @@ where
 
         let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
-        // --- Greeting prerender ----------------------------------
-        // Lifted from Direct via `engine::voice_ux::greeting` so both
-        // engines warm the greeting cache the same way (Phase C of
-        // the engine unification refactor). MUST happen before
-        // `self.tts` moves into the synth worker below.
+        // --- Voice-UX wiring ---------------------------------------
+        // Filler pre-render + greeting pre-render BOTH need `&mut
+        // self.tts`, so they MUST run before the synth worker spawn
+        // below (which moves `self.tts`). Mutual-exclusivity check
+        // runs first so a misconfigured pair fails before any TTS
+        // synthesis cost is paid.
+        //
+        // All three helpers live in `engine::voice_ux`; Direct + Agent
+        // share one wiring path through them — Phases C (greeting) and
+        // D (filler + thinking-sound) of the engine unification
+        // refactor.
+        crate::engine::voice_ux::thinking_sound::ensure_not_dual_enabled(
+            &self.filler,
+            &self.thinking_sound,
+        )?;
+        let filler_task = crate::engine::voice_ux::filler::setup(
+            &self.filler,
+            &mut self.tts,
+            &sink,
+            &barge,
+            &broadcast_tx,
+        );
         let greeting_audio = crate::engine::voice_ux::greeting::prerender_if_enabled(
             &self.greeting,
             &mut self.tts,
@@ -183,6 +243,19 @@ where
             handler,
         });
 
+        // --- Thinking-sound orchestrator ---------------------------
+        // Sibling to filler. Lifted into
+        // `engine::voice_ux::thinking_sound` so Direct + Agent share
+        // one wiring path (Phase D). The setup helper builds the
+        // playback buffer (gain pre-applied) and spawns the
+        // orchestrator task.
+        let thinking_sound_task = crate::engine::voice_ux::thinking_sound::setup(
+            &self.thinking_sound,
+            &sink,
+            &barge,
+            &broadcast_tx,
+        )?;
+
         let (audio_tx, audio_rx) = mpsc::channel(64);
         source.start(audio_tx)?;
 
@@ -212,15 +285,10 @@ where
             mcp_registry: None,
             #[cfg(feature = "mcp")]
             mcp_forwarder_task: None,
-            // Greeting wired in Phase C of the engine unification
-            // refactor — both engines share the prerender helper in
-            // `engine::voice_ux::greeting` and the runtime-side
-            // playback in `RunningEngine::play_greeting_if_configured`
-            // already lives on the shared `RunningEngineCore`.
-            // `synth_tx` is plumbed so the greeting can route through
-            // the same TTS worker that handles assistant sentences.
-            //
-            // Filler + thinking-sound for Agent mode are Phase D.
+            // Greeting / filler / thinking-sound all wired through
+            // the shared `engine::voice_ux` helpers — Direct + Agent
+            // are now feature-symmetric for the voice-UX surfaces
+            // (Phases C and D of the engine unification refactor).
             greeting: if self.greeting.is_enabled() {
                 Some(self.greeting)
             } else {
@@ -228,8 +296,8 @@ where
             },
             greeting_audio,
             synth_tx: Some(synth_tx_for_core),
-            filler_task: None,
-            thinking_sound_task: None,
+            filler_task,
+            thinking_sound_task,
         }))
     }
 }

@@ -14,4 +14,6 @@
 //! the prerender / wiring code stays in one place — Phase C of the
 //! engine unification refactor.
 
+pub(crate) mod filler;
 pub(crate) mod greeting;
+pub(crate) mod thinking_sound;
