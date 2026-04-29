@@ -32,7 +32,7 @@
 //! no handler hook fires, broadcast still goes out via the tail
 //! `broadcast_tx.send`. No engine-specific hook is needed here.
 
-use crate::engine::direct::AgentHandler;
+use crate::engine::handler::AgentHandler;
 use crate::engine::pipeline::direct::PipelineEvent;
 use crate::engine::synth_worker::SynthRequest;
 use crate::event::EngineEvent;

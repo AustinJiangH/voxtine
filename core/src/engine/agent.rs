@@ -307,7 +307,7 @@ mod tests {
     use super::*;
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
-    use crate::engine::direct::NoOpHandler;
+    use crate::engine::handler::NoOpHandler;
     use crate::inference::traits::{SttProvider, Transcript};
     use crate::inference::traits::SineToneTts;
     use crate::media::AudioFrame;

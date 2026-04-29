@@ -19,7 +19,7 @@ use crate::inference::traits::LlmProvider;
 use crate::inference::traits::SttProvider;
 use crate::inference::traits::TtsProvider;
 use crate::engine::pipeline::direct::{
-    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, TurnMetrics,
+    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent,
 };
 use crate::engine::event_router;
 use crate::engine::synth_worker::{self, SynthRequest};
@@ -37,24 +37,10 @@ use tokio::task::JoinHandle;
 /// up or use a dedicated mpsc bridge.
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
-/// Observational hooks fired as the pipeline processes a conversation.
-/// Tool dispatch is NOT a handler hook — it's handled exclusively by
-/// the MCP dispatcher (when the `mcp` feature is on and a registry is
-/// configured). See `2026-04-23 MCP Client Architecture.md` for the
-/// rationale and the in-process MCP server adapter as the escape hatch
-/// for app-internal tools.
-pub trait AgentHandler: Send + 'static {
-    fn on_speech_started(&mut self) {}
-    fn on_speech_ended(&mut self) {}
-    fn on_partial_transcript(&mut self, _text: &str) {}
-    fn on_final_transcript(&mut self, _text: &str) {}
-    fn on_token(&mut self, _text: &str) {}
-    fn on_sentence(&mut self, _text: &str) {}
-    fn on_turn_metrics(&mut self, _metrics: &TurnMetrics) {}
-}
-
-pub struct NoOpHandler;
-impl AgentHandler for NoOpHandler {}
+// AgentHandler + NoOpHandler moved to `engine::handler` (Phase-B
+// follow-up). Re-exported at `engine::*` so external imports of
+// `crate::engine::AgentHandler` keep resolving.
+pub use crate::engine::handler::{AgentHandler, NoOpHandler};
 
 /// Guidance appended to the user's system prompt when MCP is wired
 /// and at least one tool is exposed. Tells the model that tool results
@@ -917,6 +903,7 @@ mod tests {
     use super::*;
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
+    use crate::engine::pipeline::direct::TurnMetrics;
     use crate::inference::traits::{LlmEvent, LlmProvider};
     use crate::inference::traits::{SttProvider, Transcript};
     use crate::inference::traits::{ChunkedSineTts, SineToneTts};

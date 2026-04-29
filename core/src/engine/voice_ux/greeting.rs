@@ -42,26 +42,49 @@ pub(crate) fn prerender_if_enabled<T: TtsProvider>(
         // AudioFile + Custom fall through to live synth at start_conversation.
         _ => Vec::new(),
     };
-    if texts.is_empty() {
+    let texts_filtered: Vec<String> = texts
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    if texts_filtered.is_empty() {
         return Vec::new();
     }
     log::info!(
         "engine: pre-rendering {} greeting phrase(s) at {} Hz",
-        texts.len(),
+        texts_filtered.len(),
         sink_rate
     );
     let started = std::time::Instant::now();
-    let bank = crate::audio::voice_ux::prerender_phrases(tts, &texts, sink_rate);
+    // Per-phrase loop instead of one batched `prerender_phrases` call:
+    // the batched helper drops phrases that synthesise to zero samples
+    // or error, but doesn't tell the caller WHICH phrases were dropped.
+    // Pairing input text → output frames via `texts.zip(bank)` is
+    // therefore unsafe — a single dropped phrase misaligns every
+    // subsequent (text, frames) pair, and `play_greeting_if_configured`
+    // looks up by exact text. Running the prerender per phrase keeps
+    // the (text, frames) pairing atomic; for greetings (typically 1–3
+    // variants) the per-call overhead is negligible.
+    let mut out: Vec<(String, Arc<[AudioFrame]>)> = Vec::with_capacity(texts_filtered.len());
+    for text in texts_filtered {
+        let bank = crate::audio::voice_ux::prerender_phrases(
+            tts,
+            std::slice::from_ref(&text),
+            sink_rate,
+        );
+        match bank.phrases.into_iter().next() {
+            Some(frames) => out.push((text, frames)),
+            None => log::warn!(
+                "engine: greeting phrase {text:?} produced no audio; \
+                 falling through to live synth at start_conversation"
+            ),
+        }
+    }
     log::info!(
-        "engine: greeting prerender done in {:.1}s ({} phrase(s))",
+        "engine: greeting prerender done in {:.1}s ({} phrase(s) cached)",
         started.elapsed().as_secs_f32(),
-        bank.phrases.len(),
+        out.len(),
     );
-    texts
-        .into_iter()
-        .filter(|t| !t.trim().is_empty())
-        .zip(bank.phrases.into_iter())
-        .collect()
+    out
 }
 
 #[cfg(test)]
