@@ -554,62 +554,18 @@ where
         };
 
         // --- Greeting prerender ----------------------------------
-        // Synthesise the configured text greeting NOW, before
-        // `self.tts` moves into the synth task. Cached as
-        // `Arc<[AudioFrame]>` per phrase, looked up by text on
-        // every `start_conversation` and replayed via the
-        // `SynthRequest::Prerendered` variant — first audio
-        // reaches the sink with zero synthesis latency (vs ~3-4s
-        // with on-demand Kokoro). Mirrors voixful's pattern of
-        // warming the greeting at session init
-        // (`voixful/session.py:105`).
-        //
-        // Text + TextVariants prerender (both are static at boot).
-        // AudioFile greetings need a WAV decoder we haven't
-        // shipped yet; Custom (closure) greetings can change per
-        // call so they can't be cached — both fall back to the
-        // live `Synthesize` path.
-        let greeting_audio: Vec<(String, std::sync::Arc<[AudioFrame]>)> = {
-            let sink_rate = sink.sample_rate();
-            let texts: Vec<String> = match &self.greeting.source {
-                crate::audio::voice_ux::greeting::GreetingSource::Text(t)
-                    if !t.trim().is_empty() =>
-                {
-                    vec![t.clone()]
-                }
-                crate::audio::voice_ux::greeting::GreetingSource::TextVariants(v) => v
-                    .iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if texts.is_empty() {
-                Vec::new()
-            } else {
-                log::info!(
-                    "engine: pre-rendering {} greeting phrase(s) at {} Hz",
-                    texts.len(),
-                    sink_rate
-                );
-                let started = Instant::now();
-                let bank = crate::audio::voice_ux::prerender_phrases(
-                    &mut self.tts,
-                    &texts,
-                    sink_rate,
-                );
-                log::info!(
-                    "engine: greeting prerender done in {:.1}s ({} phrase(s))",
-                    started.elapsed().as_secs_f32(),
-                    bank.phrases.len(),
-                );
-                texts
-                    .into_iter()
-                    .filter(|t| !t.trim().is_empty())
-                    .zip(bank.phrases.into_iter())
-                    .collect()
-            }
-        };
+        // Lifted into `engine::voice_ux::greeting` so Direct + Agent
+        // share one prerender path (Phase C of the engine unification
+        // refactor). The runtime side (the cache lookup +
+        // `SynthRequest::Prerendered` push in
+        // `play_greeting_if_configured`) already lives on the shared
+        // `RunningEngineCore` — only this builder-time prerender was
+        // Direct-only before the lift.
+        let greeting_audio = crate::engine::voice_ux::greeting::prerender_if_enabled(
+            &self.greeting,
+            &mut self.tts,
+            sink.sample_rate(),
+        );
 
         // --- TTS pipeline (synth + playback) -------------------------
         //

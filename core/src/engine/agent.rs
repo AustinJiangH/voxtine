@@ -43,6 +43,11 @@ where
     source: Option<Box<dyn AudioSource>>,
     sink: Option<Arc<dyn AudioSink>>,
     keep_alive: Vec<Box<dyn Any>>,
+    /// Greeting to speak on every `start_conversation` call. Default
+    /// disabled. See `crate::audio::voice_ux::greeting` for the config
+    /// shape — symmetric with Direct mode (Phase C of the engine
+    /// unification refactor).
+    greeting: crate::audio::GreetingConfig,
 }
 
 impl<V, S, B, T> BrainEngineBuilder<V, S, B, T>
@@ -61,6 +66,7 @@ where
             source: None,
             sink: None,
             keep_alive: Vec::new(),
+            greeting: crate::audio::GreetingConfig::default(),
         }
     }
 
@@ -79,6 +85,19 @@ where
         self
     }
 
+    /// Set a greeting to play at every `start_conversation` call.
+    /// Routes through the same TTS worker + sink as any other
+    /// assistant audio, so barge-in cancels it cleanly. See
+    /// [`crate::audio::GreetingConfig`] for the shape — text / text
+    /// variants / pre-recorded audio file / programmatic custom.
+    /// Default is [`crate::audio::GreetingSource::Disabled`] (silent
+    /// startup). Symmetric with `EngineBuilder::with_greeting` in
+    /// Direct mode.
+    pub fn with_greeting(mut self, greeting: crate::audio::GreetingConfig) -> Self {
+        self.greeting = greeting;
+        self
+    }
+
     pub fn cpal_defaults(self) -> Result<Self> {
         self.cpal(AudioDriverConfig::default(), PlaybackConfig::default())
     }
@@ -93,7 +112,7 @@ where
         Ok(self)
     }
 
-    pub fn run<H: AgentHandler>(self, handler: H) -> Result<RunningEngine> {
+    pub fn run<H: AgentHandler>(mut self, handler: H) -> Result<RunningEngine> {
         let mut source = self.source.ok_or_else(|| {
             anyhow!(
                 "BrainEngineBuilder requires an audio source — call cpal_defaults() or with_source()"
@@ -121,6 +140,17 @@ where
 
         let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
 
+        // --- Greeting prerender ----------------------------------
+        // Lifted from Direct via `engine::voice_ux::greeting` so both
+        // engines warm the greeting cache the same way (Phase C of
+        // the engine unification refactor). MUST happen before
+        // `self.tts` moves into the synth worker below.
+        let greeting_audio = crate::engine::voice_ux::greeting::prerender_if_enabled(
+            &self.greeting,
+            &mut self.tts,
+            sink.sample_rate(),
+        );
+
         // TTS worker — shared with Direct mode via `engine::synth_worker`.
         // Both engines now use the same pipelined synth + playback split
         // (Phase A of the engine unification refactor); the worker
@@ -131,6 +161,7 @@ where
             synth_task,
             playback_task,
         } = synth_worker::spawn(self.tts, Arc::clone(&sink), barge.clone(), broadcast_tx.clone());
+        let synth_tx_for_core = synth_tx.clone();
 
         // Event consumer: broadcast + handler dispatch. Lifted into
         // `engine::event_router` so Direct + Agent share a single
@@ -181,15 +212,22 @@ where
             mcp_registry: None,
             #[cfg(feature = "mcp")]
             mcp_forwarder_task: None,
-            // Greeting / filler / thinking-sound aren't wired for
-            // Agent mode yet. Phase A of the engine unification
-            // refactor brought TTS plumbing to parity (both modes
-            // share `synth_worker`, so the channel shape and
-            // `SynthRequest` enum match Direct's now); wiring the
-            // remaining voice-UX surfaces is Phases C/D.
-            greeting: None,
-            greeting_audio: Vec::new(),
-            synth_tx: None,
+            // Greeting wired in Phase C of the engine unification
+            // refactor — both engines share the prerender helper in
+            // `engine::voice_ux::greeting` and the runtime-side
+            // playback in `RunningEngine::play_greeting_if_configured`
+            // already lives on the shared `RunningEngineCore`.
+            // `synth_tx` is plumbed so the greeting can route through
+            // the same TTS worker that handles assistant sentences.
+            //
+            // Filler + thinking-sound for Agent mode are Phase D.
+            greeting: if self.greeting.is_enabled() {
+                Some(self.greeting)
+            } else {
+                None
+            },
+            greeting_audio,
+            synth_tx: Some(synth_tx_for_core),
             filler_task: None,
             thinking_sound_task: None,
         }))

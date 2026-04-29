@@ -20,6 +20,7 @@ pub mod direct;
 pub(crate) mod event_router;
 pub mod pipeline;
 pub(crate) mod synth_worker;
+pub(crate) mod voice_ux;
 
 // Direct-mode is the canonical "engine" surface — re-export its public
 // API at the module root so existing `crate::engine::EngineBuilder`
