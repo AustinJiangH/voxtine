@@ -598,20 +598,10 @@ impl WhisperOnnxEngine {
             tokenizer_path
         );
 
-        let intra = config.intra_op_threads;
-        let mk_session = |path: &std::path::Path| -> Result<Session> {
-            let mut sb = Session::builder()?;
-            if let Some(n) = intra {
-                sb = sb
-                    .with_intra_threads(n.max(1))
-                    .map_err(|e| anyhow::anyhow!("failed to set whisper intra_op_num_threads={n}: {e}"))?;
-            }
-            sb.commit_from_file(path)
-                .with_context(|| format!("failed to load whisper session {path:?}"))
-        };
-        if let Some(n) = intra {
-            log::info!("WhisperOnnxEngine: session intra_op_num_threads={}", n.max(1));
-        }
+        let mk_session = crate::inference::runtimes::onnx::session_factory(
+            config.intra_op_threads,
+            "WhisperOnnxEngine",
+        );
         let encoder = mk_session(&encoder_path)?;
         let decoder = mk_session(&decoder_path)?;
         let tokenizer = Tokenizer::from_file(&tokenizer_path)

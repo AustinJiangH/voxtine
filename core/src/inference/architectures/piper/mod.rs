@@ -165,9 +165,11 @@ impl PiperTts {
             );
         }
 
-        let session = Session::builder()?
-            .commit_from_file(&onnx_path)
-            .with_context(|| format!("failed to load Piper ONNX {onnx_path:?}"))?;
+        let session = crate::inference::runtimes::onnx::build_session(
+            &onnx_path,
+            None,
+            "PiperTts",
+        )?;
 
         let has_sid_input = session.inputs().iter().any(|o| o.name() == "sid");
         if config.speaker_id.is_some() && !has_sid_input {

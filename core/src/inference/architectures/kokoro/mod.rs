@@ -326,30 +326,17 @@ impl KokoroTts {
             voice_path
         );
 
-        let mut sb = Session::builder()?;
-        if let Some(n) = config.intra_op_threads {
-            sb = sb.with_intra_threads(n.max(1)).map_err(|e| {
-                anyhow::anyhow!("failed to set kokoro intra_op_num_threads={n}: {e}")
-            })?;
-            log::info!("KokoroTts: session intra_op_num_threads={}", n.max(1));
-        } else {
-            log::info!("KokoroTts: session intra_op_num_threads=<library default>");
-        }
-        let session = sb
-            .commit_from_file(&onnx_path)
-            .with_context(|| format!("failed to load Kokoro ONNX {onnx_path:?}"))?;
-
-        let input_names: Vec<_> = session.inputs().iter().map(|i| i.name().to_string()).collect();
-        for want in ["input_ids", "style", "speed"] {
-            if !input_names.iter().any(|n| n == want) {
-                anyhow::bail!(
-                    "KokoroTts: ONNX model at {:?} is missing expected input `{}` (have {:?})",
-                    onnx_path,
-                    want,
-                    input_names
-                );
-            }
-        }
+        let session = crate::inference::runtimes::onnx::build_session(
+            &onnx_path,
+            config.intra_op_threads,
+            "KokoroTts",
+        )?;
+        crate::inference::runtimes::onnx::validate_inputs(
+            &session,
+            &["input_ids", "style", "speed"],
+            &onnx_path,
+            "KokoroTts",
+        )?;
 
         let style = VoiceStyle::load(&voice_path)?;
         let lang = if config.british_english {
