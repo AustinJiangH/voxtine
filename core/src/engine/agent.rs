@@ -12,9 +12,10 @@ use crate::audio::{
     PlaybackConfig,
 };
 use crate::engine::direct::{AgentHandler, RunningEngine, RunningEngineCore};
+use crate::engine::event_router;
 use crate::engine::pipeline::agent::BrainPipeline;
 use crate::engine::pipeline::direct::PipelineEvent;
-use crate::engine::synth_worker::{self, SynthRequest};
+use crate::engine::synth_worker;
 use crate::event::EngineEvent;
 use crate::inference::brain::Brain;
 use crate::inference::traits::SttProvider;
@@ -131,53 +132,24 @@ where
             playback_task,
         } = synth_worker::spawn(self.tts, Arc::clone(&sink), barge.clone(), broadcast_tx.clone());
 
-        // Event consumer: broadcast + handler dispatch. Brain mode has
-        // no AgentContext/tool-dispatch path, so on_tool_call is
-        // dispatched but without a context (handlers that need one
-        // should be in Direct mode).
-        let mut handler = handler;
-        let event_broadcast = broadcast_tx.clone();
-        let event_task = tokio::spawn(async move {
-            let mut rx = event_rx;
-            while let Some(ev) = rx.recv().await {
-                if let PipelineEvent::LlmSentence {
-                    ref text, turn_id, ..
-                } = ev
-                {
-                    if synth_tx
-                        .send(SynthRequest::Synthesize {
-                            text: text.clone(),
-                            turn_id,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                #[allow(clippy::match_same_arms)]
-                match &ev {
-                    PipelineEvent::SpeechProbability { .. } => {}
-                    PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),
-                    PipelineEvent::SpeechEnded { .. } => handler.on_speech_ended(),
-                    PipelineEvent::PartialTranscript { text, .. } => {
-                        handler.on_partial_transcript(text);
-                    }
-                    PipelineEvent::FinalTranscript { text, .. } => {
-                        handler.on_final_transcript(text);
-                    }
-                    PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
-                    PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
-                    PipelineEvent::LlmToolCall { .. } => {
-                        // Brain mode: brains handle tools inline.
-                        // Event still fires on the broadcast for
-                        // observability.
-                    }
-                    PipelineEvent::LlmFinished { .. } => {}
-                    PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
-                }
-                let _ = event_broadcast.send(EngineEvent::from(ev));
-            }
+        // Event consumer: broadcast + handler dispatch. Lifted into
+        // `engine::event_router` so Direct + Agent share a single
+        // implementation (Phase B of the engine unification refactor).
+        // Brain mode has no AgentContext/tool-dispatch path; the
+        // shared router treats `LlmToolCall` as observability-only,
+        // which matches both engines' behaviour.
+        //
+        // NOTE: this also flips Agent's TTS forwarding from
+        // `synth_tx.send().await` (the old inline implementation) to
+        // the router's `try_send` — matching Direct's backpressure
+        // semantics. A full TTS queue now drops the sentence with a
+        // warn instead of wedging the event loop. See
+        // `event_router::spawn` for the full rationale.
+        let event_task = event_router::spawn(event_router::EventRouterConfig {
+            event_rx,
+            broadcast_tx: broadcast_tx.clone(),
+            synth_tx,
+            handler,
         });
 
         let (audio_tx, audio_rx) = mpsc::channel(64);

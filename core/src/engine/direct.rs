@@ -21,6 +21,7 @@ use crate::inference::traits::TtsProvider;
 use crate::engine::pipeline::direct::{
     ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent, TurnMetrics,
 };
+use crate::engine::event_router;
 use crate::engine::synth_worker::{self, SynthRequest};
 use anyhow::{anyhow, Result};
 use std::any::Any;
@@ -624,90 +625,18 @@ where
         let synth_tx_for_core = synth_tx.clone();
 
         // --- Event consumer task ------------------------------------
-        // Receives PipelineEvents from the pipeline, fans them out two
-        // ways: (a) broadcast to all subscribers as EngineEvent, and
-        // (b) dispatch to the in-process AgentHandler. The TTS sentence
-        // path additionally forwards a SynthRequest to the worker.
-        let mut handler = handler;
-        let event_broadcast = broadcast_tx.clone();
-        let event_task = tokio::spawn(async move {
-            let mut rx = event_rx;
-            while let Some(ev) = rx.recv().await {
-                // Mirror the LlmSentence text into a SynthRequest before
-                // we move `text` into broadcast/handler dispatch below.
-                //
-                // `try_send` is deliberate. The TTS worker synthesises
-                // each request on its own thread and can spend 5-14 s
-                // per long sentence; during that window the 32-deep
-                // synth_rx backs up. If we awaited here, the event
-                // consumer would stop draining event_rx, event_rx
-                // would fill, and pipeline.handle_audio_frame would
-                // eventually block on its event_tx.send().await — the
-                // exact chain that was wedging the audio loop for
-                // multi-second gaps during long bot responses.
-                //
-                // Dropping a SynthRequest on a full synth_rx means a
-                // sentence won't be synthesised, which is visible to
-                // the user. That's still strictly better than freezing
-                // mic ingress (which makes barge-in impossible and
-                // kills every observability stream). With the current
-                // 32-deep buffer the drop case only fires on truly
-                // pathological backlog — normal dialogue fits.
-                if let PipelineEvent::LlmSentence {
-                    ref text, turn_id, ..
-                } = ev
-                {
-                    use tokio::sync::mpsc::error::TrySendError;
-                    match synth_tx.try_send(SynthRequest::Synthesize {
-                        text: text.clone(),
-                        turn_id,
-                    }) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(req)) => {
-                            log::warn!(
-                                "synth_rx full; dropping LlmSentence for turn {} ({} chars)",
-                                req.turn_id(),
-                                text.len()
-                            );
-                        }
-                        Err(TrySendError::Closed(_)) => break,
-                    }
-                }
-
-                // Handler dispatch. Runs against the live PipelineEvent
-                // before it's converted, so handler hooks see the same
-                // shape they always did. Probability stream isn't
-                // surfaced through AgentHandler — frontends that want
-                // it should subscribe to the broadcast.
-                #[allow(clippy::match_same_arms)]
-                match &ev {
-                    PipelineEvent::SpeechProbability { .. } => {}
-                    PipelineEvent::SpeechStarted { .. } => handler.on_speech_started(),
-                    PipelineEvent::SpeechEnded { .. } => handler.on_speech_ended(),
-                    PipelineEvent::PartialTranscript { text, .. } => {
-                        handler.on_partial_transcript(text);
-                    }
-                    PipelineEvent::FinalTranscript { text, .. } => {
-                        handler.on_final_transcript(text);
-                    }
-                    PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
-                    PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
-                    PipelineEvent::LlmToolCall { .. } => {
-                        // Tool calls are dispatched by the MCP layer
-                        // (see `crate::mcp::McpToolDispatcher`). No
-                        // handler hook fires for them — the broadcast
-                        // still surfaces `EngineEvent::LlmToolCall` so
-                        // UI / metrics can observe.
-                    }
-                    PipelineEvent::LlmFinished { .. } => {}
-                    PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),
-                }
-
-                // Broadcast — `send` errors only when there are zero
-                // subscribers, which is fine; events without listeners
-                // are silently dropped.
-                let _ = event_broadcast.send(EngineEvent::from(ev));
-            }
+        // Lifted into `engine::event_router` so Direct + Agent share a
+        // single implementation. See that module for the full design
+        // (try_send-based backpressure, handler dispatch, broadcast
+        // fan-out). Direct mode dispatches MCP tool calls inside the
+        // LLM event drain (`pipeline::direct::Pipeline::run`), not
+        // here — `LlmToolCall` events that reach the router are
+        // observability only, identical to Agent mode.
+        let event_task = event_router::spawn(event_router::EventRouterConfig {
+            event_rx,
+            broadcast_tx: broadcast_tx.clone(),
+            synth_tx,
+            handler,
         });
 
         // --- Filler orchestrator task -------------------------------

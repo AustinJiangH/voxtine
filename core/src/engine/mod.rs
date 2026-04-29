@@ -17,6 +17,7 @@
 
 pub mod agent;
 pub mod direct;
+pub(crate) mod event_router;
 pub mod pipeline;
 pub(crate) mod synth_worker;
 
