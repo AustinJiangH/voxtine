@@ -5,13 +5,21 @@ use crate::media::AudioFrame;
 use crate::settings::resolver::ModelResolver;
 use crate::settings::ModelsSettings;
 use anyhow::Result;
-#[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+#[cfg(any(
+    feature = "arch-piper",
+    feature = "arch-kokoro",
+    feature = "arch-chatterbox"
+))]
 use std::path::PathBuf;
 
+#[cfg(feature = "arch-chatterbox")]
+use crate::inference::architectures::chatterbox::{ChatterboxConfig, ChatterboxTts};
 #[cfg(feature = "arch-kokoro")]
 use crate::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "arch-piper")]
 use crate::inference::architectures::piper::{PiperConfig, PiperTts};
+#[cfg(feature = "arch-chatterbox")]
+use crate::inference::voice::VoiceReference;
 
 pub enum TtsBackend {
     Sine(SineToneTts),
@@ -19,6 +27,8 @@ pub enum TtsBackend {
     Piper(Box<PiperTts>),
     #[cfg(feature = "arch-kokoro")]
     Kokoro(Box<KokoroTts>),
+    #[cfg(feature = "arch-chatterbox")]
+    Chatterbox(Box<ChatterboxTts>),
 }
 
 impl TtsProvider for TtsBackend {
@@ -29,6 +39,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.sample_rate(),
             #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.sample_rate(),
+            #[cfg(feature = "arch-chatterbox")]
+            TtsBackend::Chatterbox(t) => t.sample_rate(),
         }
     }
     fn synthesize(&mut self, text: &str) -> Result<AudioFrame> {
@@ -38,6 +50,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.synthesize(text),
             #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize(text),
+            #[cfg(feature = "arch-chatterbox")]
+            TtsBackend::Chatterbox(t) => t.synthesize(text),
         }
     }
     fn synthesize_stream(
@@ -51,6 +65,8 @@ impl TtsProvider for TtsBackend {
             TtsBackend::Piper(t) => t.synthesize_stream(text, emit),
             #[cfg(feature = "arch-kokoro")]
             TtsBackend::Kokoro(t) => t.synthesize_stream(text, emit),
+            #[cfg(feature = "arch-chatterbox")]
+            TtsBackend::Chatterbox(t) => t.synthesize_stream(text, emit),
         }
     }
 }
@@ -84,6 +100,35 @@ pub enum TtsSettings {
         max_phrase_chars: usize,
         intra_op_threads: Option<usize>,
     },
+    /// Chatterbox-Turbo ONNX bundle (4-file split). `model_dir: None`
+    /// falls back to [`ModelsSettings::tts_chatterbox`]. The
+    /// `voice_reference` is required at build time — the Chatterbox
+    /// engine refuses to construct without one. Generation defaults
+    /// match the Resemble README (greedy + repetition_penalty=1.2).
+    #[cfg(feature = "arch-chatterbox")]
+    Chatterbox {
+        /// Directory holding the four ONNX files + `tokenizer.json`.
+        model_dir: Option<PathBuf>,
+        /// Voice reference. The transcript is unused by Chatterbox
+        /// itself — the speech encoder learns the voice from the
+        /// audio alone — but the cloning-architecture contract
+        /// (see `VoiceReference`) keeps it in the type for parity
+        /// with future architectures (Qwen3-TTS, NeuCodec) that do
+        /// need it.
+        voice_reference: Option<VoiceReference>,
+        /// HF-style repetition penalty. `1.0` disables.
+        repetition_penalty: f32,
+        /// Cap on the autoregressive loop. Safety net; the model
+        /// normally stops on `SPEECH_STOP` well before this.
+        max_new_tokens: u32,
+        /// Phrase-split threshold for `synthesize_stream`. Chatterbox
+        /// can't stream within a synth call (the decoder is
+        /// single-shot), so the only first-frame-latency lever is
+        /// shorter inputs at clause boundaries.
+        max_phrase_chars: usize,
+        /// Cap ORT's intra-op thread pool. `None` = library default.
+        intra_op_threads: Option<usize>,
+    },
 }
 
 impl TtsSettings {
@@ -95,7 +140,11 @@ impl TtsSettings {
         &self,
         #[allow(unused_variables)] host: &crate::runtime::HostInventory,
     ) -> crate::runtime::WorkloadPreference {
-        #[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+        #[cfg(any(
+            feature = "arch-piper",
+            feature = "arch-kokoro",
+            feature = "arch-chatterbox"
+        ))]
         use crate::runtime::{QosClass, TargetRequest};
         use crate::runtime::{WorkloadKind, WorkloadPreference};
         match self {
@@ -114,6 +163,19 @@ impl TtsSettings {
                 // LLM: max out hardware while synthesis is running,
                 // accept any HT cache-thrash as the lesser evil vs
                 // leaving cores idle.
+                let total = host.cpu_topology.logical_cpus.max(1);
+                WorkloadPreference {
+                    workload: WorkloadKind::Tts,
+                    qos: QosClass::Latency,
+                    fallbacks: vec![TargetRequest::SharedCpu { threads: total }],
+                }
+            }
+            #[cfg(feature = "arch-chatterbox")]
+            TtsSettings::Chatterbox { .. } => {
+                // Chatterbox runs four ONNX sessions in series per
+                // synth call (the LM dominates wall-time). Same
+                // shared-CPU policy as Kokoro — soak the host while
+                // synth is in flight.
                 let total = host.cpu_topology.logical_cpus.max(1);
                 WorkloadPreference {
                     workload: WorkloadKind::Tts,
@@ -142,6 +204,15 @@ impl TtsSettings {
                 *intra_op_threads = Some(ids.len().max(1));
                 Ok(())
             }
+            #[cfg(feature = "arch-chatterbox")]
+            TtsSettings::Chatterbox {
+                intra_op_threads, ..
+            } => {
+                use crate::runtime::ComputeTargetId;
+                let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
+                *intra_op_threads = Some(ids.len().max(1));
+                Ok(())
+            }
         }
     }
 
@@ -150,7 +221,11 @@ impl TtsSettings {
         resolver: &ModelResolver,
         models: &ModelsSettings,
     ) -> Result<TtsBackend> {
-        #[cfg(not(any(feature = "arch-piper", feature = "arch-kokoro")))]
+        #[cfg(not(any(
+            feature = "arch-piper",
+            feature = "arch-kokoro",
+            feature = "arch-chatterbox"
+        )))]
         let _ = (resolver, models);
         match self {
             TtsSettings::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
@@ -200,6 +275,37 @@ impl TtsSettings {
                 let engine = KokoroTts::new(cfg)?;
                 Ok(TtsBackend::Kokoro(Box::new(engine)))
             }
+            #[cfg(feature = "arch-chatterbox")]
+            TtsSettings::Chatterbox {
+                model_dir,
+                voice_reference,
+                repetition_penalty,
+                max_new_tokens,
+                max_phrase_chars,
+                intra_op_threads,
+            } => {
+                let model_dir = resolve_model_path(
+                    resolver,
+                    model_dir.as_deref(),
+                    &models.tts_chatterbox,
+                )?;
+                let voice = voice_reference.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "TtsSettings::Chatterbox requires a voice_reference; \
+                         construct one via VoiceReference::load_wav(...)"
+                    )
+                })?;
+                let cfg = ChatterboxConfig {
+                    model_dir,
+                    voice_reference: voice,
+                    repetition_penalty: *repetition_penalty,
+                    max_new_tokens: *max_new_tokens,
+                    intra_op_threads: *intra_op_threads,
+                    max_phrase_chars: *max_phrase_chars,
+                };
+                let engine = ChatterboxTts::new(cfg)?;
+                Ok(TtsBackend::Chatterbox(Box::new(engine)))
+            }
         }
     }
 }
@@ -214,7 +320,11 @@ impl Default for TtsSettings {
 
 /// Resolve an optional explicit model path; fall back to the
 /// `ModelsSettings` default when `None`.
-#[cfg(any(feature = "arch-piper", feature = "arch-kokoro"))]
+#[cfg(any(
+    feature = "arch-piper",
+    feature = "arch-kokoro",
+    feature = "arch-chatterbox"
+))]
 fn resolve_model_path(
     resolver: &ModelResolver,
     explicit: Option<&std::path::Path>,

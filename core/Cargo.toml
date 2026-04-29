@@ -51,6 +51,14 @@ arch-whisper-onnx = ["dep:tokenizers", "dep:rustfft", "dep:serde_json"]
 arch-whisper-cpp = ["dep:whisper-rs"]
 arch-piper = ["dep:serde_json"]
 arch-kokoro = ["dep:misaki-rs"]
+# * `arch-chatterbox` — opt-in. Resemble AI's Chatterbox-Turbo voice-
+#   cloning TTS via `ort`. Ships as four ONNX files (`embed_tokens`,
+#   `speech_encoder`, `language_model`, `conditional_decoder`) plus a
+#   `tokenizer.json`; we run the autoregressive LM with KV-cache reuse
+#   and one-shot decoder. Pulls `voice-reference` for the WAV loader
+#   and `tokenizers` for GPT-2 BPE. No new C deps — runs entirely on
+#   the same `ort` runtime as Whisper / Kokoro / Piper.
+arch-chatterbox = ["voice-reference", "dep:tokenizers"]
 
 # Generic capability: load + hold a `(reference_audio, transcript)` pair
 # for any voice-cloning architecture. Pulled in transitively by future

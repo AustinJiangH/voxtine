@@ -24,6 +24,12 @@ pub struct ModelsSettings {
     pub llm_gguf: String,
     pub tts_kokoro: String,
     pub tts_piper_voice: String,
+    /// Default directory name for the Chatterbox-Turbo ONNX bundle.
+    /// Joined under `cache_dir`; expected to contain the four ONNX
+    /// files (`embed_tokens.onnx`, `speech_encoder.onnx`,
+    /// `language_model.onnx`, `conditional_decoder.onnx`) plus the
+    /// HF tokenizer artefacts (`tokenizer.json`, ...).
+    pub tts_chatterbox: String,
 }
 
 impl Default for ModelsSettings {
@@ -35,6 +41,7 @@ impl Default for ModelsSettings {
             llm_gguf: "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf".to_string(),
             tts_kokoro: "kokoro/model_quantized.onnx".to_string(),
             tts_piper_voice: "piper/uk_UA-ukrainian_tts-medium/voice.onnx".to_string(),
+            tts_chatterbox: "chatterbox-turbo-ONNX".to_string(),
         }
     }
 }

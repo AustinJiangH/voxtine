@@ -7,13 +7,19 @@
 //!
 //! Today:
 //!
-//! * [`kokoro`]  — `arch-kokoro`. ONNX VITS-family English voice TTS.
-//! * [`piper`]   — `arch-piper`. ONNX Piper voices TTS.
-//! * [`whisper`] — `arch-whisper-onnx` / `arch-whisper-cpp`. Whisper
+//! * [`kokoro`]     — `arch-kokoro`. ONNX VITS-family English voice TTS.
+//! * [`piper`]      — `arch-piper`. ONNX Piper voices TTS.
+//! * [`whisper`]    — `arch-whisper-onnx` / `arch-whisper-cpp`. Whisper
 //!   STT with two runtime variants (ORT and whisper.cpp).
+//! * [`chatterbox`] — `arch-chatterbox`. Resemble AI Chatterbox-Turbo
+//!   voice-cloning TTS via four-ONNX-file split (embed/speech-encoder/
+//!   autoregressive LM/decoder).
 //!
 //! Adding a new architecture: drop a file or sub-module here, gate it
 //! behind an `arch-*` Cargo feature, and register it below.
+
+#[cfg(feature = "arch-chatterbox")]
+pub mod chatterbox;
 
 #[cfg(feature = "arch-kokoro")]
 pub mod kokoro;

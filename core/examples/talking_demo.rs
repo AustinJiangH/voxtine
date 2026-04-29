@@ -491,6 +491,15 @@ async fn main() -> Result<()> {
         TtsSettings::Sine { sample_rate } => {
             eprintln!("  TTS:  sine tone ({sample_rate} Hz, fallback)");
         }
+        // The demo's `choose_tts` only ever returns Sine / Piper /
+        // Kokoro, so this arm is unreachable in practice. We list it
+        // anyway so adding `arch-chatterbox` to the demo's required
+        // features in the future is a one-line change rather than a
+        // compile error here.
+        #[cfg(feature = "arch-chatterbox")]
+        TtsSettings::Chatterbox { model_dir, .. } => {
+            eprintln!("  TTS:  Chatterbox @ {model_dir:?}");
+        }
     }
     eprintln!();
 
