@@ -13,3 +13,4 @@
 
 pub mod agent;
 pub mod direct;
+pub(crate) mod transcription;

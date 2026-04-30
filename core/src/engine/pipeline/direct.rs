@@ -1,10 +1,11 @@
 use crate::audio::core::barge_in::BargeInController;
-use crate::audio::vad::{VadProvider, VadState};
+use crate::audio::vad::VadProvider;
+use crate::engine::pipeline::transcription::{AudioOutcome, Transcription, SttOutcome};
 use crate::inference::traits::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams, ToolCall,
 };
 use crate::inference::traits::SttProvider;
-use crate::inference::workers::stt::{self as stt_worker, SttCommand, SttResult};
+use crate::inference::workers::stt::{SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,9 +38,6 @@ pub enum ConversationCommand {
 /// so start/end can fire from the application without touching the
 /// Pipeline directly.
 pub type ConversationCommandSender = mpsc::Sender<ConversationCommand>;
-
-/// Minimum interval between partial-transcript runs (design doc cadence).
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// How long a partial transcript must stay unchanged before the pipeline
 /// kicks off a speculative LLM run on it.
@@ -165,11 +163,6 @@ pub enum PipelineEvent {
     TurnMetrics(TurnMetrics),
 }
 
-struct TurnTimer {
-    turn_id: u64,
-    speech_started_at: Instant,
-}
-
 /// In-flight speculative LLM run, kicked off once a partial transcript
 /// stabilises. Tokens accumulate in `buffered` until the pipeline calls
 /// `commit` (final transcript matches the speculation's input) or
@@ -187,38 +180,31 @@ struct Speculation {
     decision: Arc<Notify>,
 }
 
-/// Speech-end context that the pipeline holds while it waits for the
-/// worker to finish the matching `Transcribe { is_final: true }` call.
-/// At VAD-silence we already know `speech_started_at` / `speech_ended_at`
-/// and the request id, but we don't have the transcript text yet —
-/// once the result lands we plug those values into the LLM-launch path.
-struct PendingFinal {
-    request_id: u64,
-    speech_started_at: Instant,
-    speech_ended_at: Instant,
-}
-
 pub struct Pipeline<V, S, L>
 where
     V: VadProvider + Send + 'static,
     S: SttProvider + Send + 'static,
     L: LlmProvider + Send + 'static,
 {
-    vad: Arc<Mutex<V>>,
+    /// Shared audio/VAD/STT scaffolding lifted in Phase E. Owns the
+    /// VAD provider, the speech state machine, the BargeInController,
+    /// and the bot_response_in_flight flag. The Pipeline reacts to
+    /// `AudioOutcome` / `SttOutcome` to drive its speculation /
+    /// LLM-launch / history flow.
+    transcription: Transcription<V>,
     /// Held by `Pipeline` until `run_loop` moves it into the dedicated
     /// `SttWorker` task. After that the pipeline only ever talks to
     /// the provider via `SttCommand`s on the worker's channel.
     stt: Option<S>,
     llm: Arc<Mutex<L>>,
     event_tx: mpsc::Sender<PipelineEvent>,
-    is_user_speaking: bool,
-    last_partial_at: Option<Instant>,
+    /// Last partial transcript text — used to detect whether a new
+    /// partial introduced new content (kicks the speculation
+    /// stability timer) or just confirmed the previous text.
     last_partial_text: Option<String>,
     last_partial_changed_at: Option<Instant>,
     speculation_enabled: bool,
     speculation: Option<Speculation>,
-    barge_in: BargeInController,
-    current_turn: Option<TurnTimer>,
     /// MCP tool dispatcher. When set, the pipeline routes every
     /// `LlmEvent::ToolCall` through it, awaits the result, and builds
     /// a continuation request — all in-process, no external handler.
@@ -227,19 +213,6 @@ where
     /// event stream without execution).
     #[cfg(feature = "mcp")]
     mcp_dispatcher: Option<Arc<crate::mcp::McpToolDispatcher>>,
-    /// Monotonic id stamped onto every `SttCommand::Transcribe` so the
-    /// pipeline can correlate late-arriving `SttResult`s with the
-    /// request that triggered them. (Rolls over after 2^64; you'll
-    /// notice another bug first.)
-    next_stt_request_id: u64,
-    /// True from the moment we send a `Transcribe { is_final: false }`
-    /// to the worker until the matching `SttResult` lands. While this
-    /// is set, additional partial-due triggers are dropped — keeps the
-    /// worker from queueing a backlog of stale partials.
-    partial_in_flight: bool,
-    /// Speech-end context awaiting its matching final `SttResult`.
-    /// `None` outside of a turn.
-    pending_final: Option<PendingFinal>,
     /// Optional system prompt prepended to every LLM request.
     system_prompt: Option<String>,
     /// Sampling params applied to every LLM request.
@@ -266,13 +239,6 @@ where
     /// channel. Drained inside `run_loop` so `Start` / `End` commands
     /// arrive promptly regardless of audio flow.
     conv_rx: Option<mpsc::Receiver<ConversationCommand>>,
-    /// Set true when an LLM turn launches; cleared on natural finish.
-    /// Read in `Decision::SpeechStarted` so the barge-in log only fires
-    /// when there's actually something to interrupt — the first user
-    /// utterance of a fresh conversation shouldn't be flagged as an
-    /// interruption. Shared with the spawned LLM task so it can clear
-    /// the flag from anywhere.
-    bot_response_in_flight: Arc<AtomicBool>,
 }
 
 impl<V, S, L> Pipeline<V, S, L>
@@ -283,30 +249,22 @@ where
 {
     pub fn new(vad: V, stt: S, llm: L, event_tx: mpsc::Sender<PipelineEvent>) -> Self {
         Self {
-            vad: Arc::new(Mutex::new(vad)),
+            transcription: Transcription::new(vad, event_tx.clone()),
             stt: Some(stt),
             llm: Arc::new(Mutex::new(llm)),
             event_tx,
-            is_user_speaking: false,
-            last_partial_at: None,
             last_partial_text: None,
             last_partial_changed_at: None,
             speculation_enabled: true,
             speculation: None,
-            barge_in: BargeInController::new(),
-            current_turn: None,
             #[cfg(feature = "mcp")]
             mcp_dispatcher: None,
-            next_stt_request_id: 0,
-            partial_in_flight: false,
-            pending_final: None,
             system_prompt: None,
             sampling: SamplingParams::default(),
             history: Arc::new(StdMutex::new(Vec::new())),
             history_limit: None,
             conversation_active: true,
             conv_rx: None,
-            bot_response_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -406,7 +364,7 @@ where
     }
 
     pub fn barge_in(&self) -> BargeInController {
-        self.barge_in.clone()
+        self.transcription.barge_in()
     }
 
     /// Run the pipeline until `audio_rx` closes. Spawns the dedicated
@@ -424,7 +382,7 @@ where
             .stt
             .take()
             .expect("Pipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = Transcription::<V>::spawn_stt(stt, 256, 16);
 
         // Take the conversation-command receiver out of self so we can
         // select on it without holding a mutable borrow. If the pipeline
@@ -505,19 +463,15 @@ where
 
         // 1. Trigger barge-in so any in-flight LLM / TTS turn drops work
         //    and downstream sinks flush.
-        self.barge_in.trigger();
+        self.transcription.barge_in().trigger();
         self.abort_speculation();
 
         // 2. Reset per-turn transient state. Without this, stale
         //    `pending_final` / `partial_in_flight` could corrupt the
         //    next conversation's first turn.
-        self.is_user_speaking = false;
-        self.last_partial_at = None;
+        self.transcription.reset_per_turn_state();
         self.last_partial_text = None;
         self.last_partial_changed_at = None;
-        self.partial_in_flight = false;
-        self.pending_final = None;
-        self.current_turn = None;
 
         // 3. Drop every message in rolling history — the next
         //    conversation starts from system-prompt + first user turn.
@@ -532,8 +486,11 @@ where
         self.conversation_active = false;
     }
 
-    /// Audio-side handler: VAD + state machine + command emission.
-    /// MUST stay cheap; everything expensive runs on the worker.
+    /// Audio-side handler — Direct mode. Delegates the VAD / STT-command
+    /// scaffolding to the shared `Transcription` and reacts to the resulting
+    /// `AudioOutcome` for direct-mode-specific behaviour: speculation
+    /// state reset on SpeechStarted, the barge-in log, and the
+    /// conversation-inactive drop.
     async fn handle_audio_frame(
         &mut self,
         frame: AudioFrame,
@@ -545,361 +502,147 @@ where
         // do, and we MUST keep reading from `audio_rx` or the cpal
         // source's bounded channel would backpressure the OS callback.
         if !self.conversation_active {
-            // Track for observability: if the audio loop is "running"
-            // but we're silently dropping, the trace tells us that at
-            // the TRACE level without spamming INFO-level logs.
-            tracing::trace!(
-                "pipeline: dropping audio frame — conversation inactive"
-            );
+            tracing::trace!("pipeline: dropping audio frame — conversation inactive");
             let _ = frame;
             let _ = stt_cmd_tx;
             return Ok(());
         }
-        // Decision is computed under the VAD lock, then the guard is
-        // dropped before any self-mutating work runs. This keeps the
-        // borrow checker happy when calling `&mut self` helpers like
-        // abort_speculation / start_speculation.
-        enum Decision {
-            None,
-            SpeechStarted,
-            SpeechEnded {
-                speech_ended_at: Instant,
-            },
-            PartialDue,
-        }
 
-        // Forward the audio to the worker for buffering. `try_send` is
-        // deliberate: the worker drains commands serially, so an
-        // in-flight Transcribe (which runs to completion on the
-        // blocking pool) will hold up PushAudio drains for the duration
-        // of the inference. Under `.send(…).await` that backpressure
-        // propagates straight into the audio loop — `vad.process()`
-        // stops being called, heartbeats stop, and barge-in cannot
-        // fire. Field-observed symptom: 30+ seconds of wedged audio
-        // ingress while the bot is speaking over a long response.
-        //
-        // Dropping frames here is safe:
-        //   * The STT engine's audio_buffer will be missing ~10 ms of
-        //     samples per drop, but speech is highly redundant at that
-        //     scale — Whisper's transcripts remain stable.
-        //   * The 200 ms pre-roll cushion in `set_start_offset` gives
-        //     the next utterance plenty of runway even if a handful of
-        //     frames were dropped right before SpeechStarted.
-        //   * A `Closed` error (the other try_send failure) still
-        //     propagates and tears down the pipeline the same as the
-        //     previous `.await` behaviour.
-        use tokio::sync::mpsc::error::TrySendError;
-        match stt_cmd_tx.try_send(SttCommand::PushAudio(frame.clone())) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                // Use trace so the usual dialogue flow doesn't spam,
-                // but the drops are inspectable when debugging.
-                tracing::trace!("stt worker cmd channel full; dropping audio frame");
-            }
-            Err(TrySendError::Closed(_)) => {
-                return Err(anyhow::anyhow!("stt worker channel closed"));
-            }
-        }
-
-        let (decision, vad_probability) = {
-            let mut vad = self.vad.lock().await;
-            let vad_decision = vad.process(&frame)?;
-            let vad_state = vad_decision.state;
-
-            let d = match (self.is_user_speaking, vad_state) {
-                (false, VadState::Speech) => Decision::SpeechStarted,
-                (true, VadState::Silence) => Decision::SpeechEnded {
-                    speech_ended_at: Instant::now(),
-                },
-                (true, VadState::Speech) => {
-                    let now = Instant::now();
-                    let due = self
-                        .last_partial_at
-                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_INTERVAL);
-                    if due && !self.partial_in_flight {
-                        self.last_partial_at = Some(now);
-                        Decision::PartialDue
-                    } else {
-                        Decision::None
-                    }
-                }
-                _ => Decision::None,
-            };
-            (d, vad_decision.probability)
-        };
-
-        // Emit the per-frame probability. `try_send` is deliberate:
-        // this fires at the audio cadence (~50 Hz for 30 ms mono frames,
-        // higher for shorter cpal callbacks) and only feeds observers —
-        // VAD state is held inside the VAD itself, so losing a
-        // SpeechProbability event has no correctness impact.
-        //
-        // If we used `.send(…).await` here instead, a slow downstream
-        // consumer (TTS task spending 5-14 s synthesising a long
-        // sentence → synth_rx fills → event_task blocks draining
-        // event_rx → event_rx fills) propagates backpressure directly
-        // into this loop. The observed symptom was heartbeats going
-        // silent for 5-7 s during long bot responses, with barge-in
-        // impossible across that window.
-        let _ = self.event_tx.try_send(PipelineEvent::SpeechProbability {
-            value: vad_probability,
-            at: Instant::now(),
-        });
-
-        match decision {
-            Decision::None => {}
-            Decision::SpeechStarted => {
-                let now = Instant::now();
-                self.is_user_speaking = true;
-                self.last_partial_at = None;
+        match self.transcription.handle_audio_frame(frame, stt_cmd_tx).await? {
+            AudioOutcome::None | AudioOutcome::SpeechEnded { .. } => Ok(()),
+            AudioOutcome::SpeechStarted { was_responding } => {
+                // Direct-mode-specific state reset on a fresh speech
+                // turn: clear partial-stability tracking and abort any
+                // in-flight speculation. (`io.handle_audio_frame` has
+                // already triggered barge-in, so the LLM/TTS workers
+                // know to drop.)
                 self.last_partial_text = None;
                 self.last_partial_changed_at = None;
-                self.partial_in_flight = false;
-                // Read BEFORE trigger so we know whether this transition
-                // actually interrupted something. Use Acquire to pair
-                // with the Release-store the LLM forwarder makes when it
-                // sets the flag at turn launch.
-                let was_responding =
-                    self.bot_response_in_flight.swap(false, Ordering::AcqRel);
-                self.barge_in.trigger();
                 self.abort_speculation();
                 if was_responding {
                     // The bot was mid-response (LLM still streaming or
                     // TTS still playing) when the user spoke — that's a
                     // real interruption. Aborted turns don't reach the
                     // metrics-emit point, so without this log the turn
-                    // simply vanishes from the log timeline. Keep the
-                    // emoji distinct from `🎙 speech started` so it's
-                    // scannable in a long session.
-                    tracing::info!(target: "pipeline", "🛑 barge-in — user interrupted bot response");
+                    // simply vanishes from the log timeline.
+                    tracing::info!(
+                        target: "pipeline",
+                        "🛑 barge-in — user interrupted bot response"
+                    );
                 }
-                self.current_turn = Some(TurnTimer {
-                    turn_id: 0,
-                    speech_started_at: now,
-                });
-                // Tell the worker the active utterance starts here.
-                let _ = stt_cmd_tx.send(SttCommand::SetStartOffset).await;
-                self.event_tx
-                    .send(PipelineEvent::SpeechStarted { at: now })
-                    .await?;
-            }
-            Decision::SpeechEnded { speech_ended_at } => {
-                self.is_user_speaking = false;
-                self.last_partial_at = None;
-                // Don't reset `partial_in_flight` — its result will
-                // arrive shortly and gets handled (and ignored as
-                // post-final noise) in `handle_stt_result`.
-
-                // SpeechEnded fires immediately at VAD-silence,
-                // decoupled from the FinalTranscript that the worker
-                // will produce some time later. This is the deliberate
-                // behavioural change documented in the design doc.
-                self.event_tx
-                    .send(PipelineEvent::SpeechEnded {
-                        at: speech_ended_at,
-                    })
-                    .await?;
-
-                let speech_started_at = self
-                    .current_turn
-                    .as_ref()
-                    .map_or(speech_ended_at, |t| t.speech_started_at);
-
-                let request_id = self.next_request_id();
-                self.pending_final = Some(PendingFinal {
-                    request_id,
-                    speech_started_at,
-                    speech_ended_at,
-                });
-                if stt_cmd_tx
-                    .send(SttCommand::Transcribe {
-                        is_final: true,
-                        request_id,
-                        requested_at: Instant::now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(anyhow::anyhow!("stt worker channel closed"));
-                }
-            }
-            Decision::PartialDue => {
-                let request_id = self.next_request_id();
-                self.partial_in_flight = true;
-                if stt_cmd_tx
-                    .send(SttCommand::Transcribe {
-                        is_final: false,
-                        request_id,
-                        requested_at: Instant::now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(anyhow::anyhow!("stt worker channel closed"));
-                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 
-    fn next_request_id(&mut self) -> u64 {
-        let id = self.next_stt_request_id;
-        self.next_stt_request_id = self.next_stt_request_id.wrapping_add(1);
-        id
-    }
-
-    /// Result-side handler: emit transcripts, drive speculation, launch
-    /// the LLM. Runs on the same task as the audio handler — both
-    /// arrive via the run_loop `select!`.
+    /// Result-side handler — Direct mode. Delegates basic
+    /// transcript-emission to the shared `Transcription` and reacts to the
+    /// resulting `SttOutcome`: drives speculation commit/abort on
+    /// finals, launches the LLM run, and handles partial-stability
+    /// tracking for speculation arming on partials.
+    ///
+    /// Runs on the same task as the audio handler — both arrive via
+    /// the run_loop `select!`.
     async fn handle_stt_result(&mut self, result: SttResult) -> Result<()> {
-        if result.is_final {
-            // Late or duplicated finals (request_id mismatch) are
-            // dropped — the most recent SpeechEnded is the only one
-            // we're expecting a final for.
-            let pending = match self.pending_final.take() {
-                Some(p) if p.request_id == result.request_id => p,
-                Some(p) => {
-                    log::warn!(
-                        "stt worker: received final result {} but pending final is {}; dropping",
-                        result.request_id,
-                        p.request_id
-                    );
-                    self.pending_final = Some(p);
+        match self.transcription.handle_stt_result(result).await? {
+            SttOutcome::None => Ok(()),
+            SttOutcome::Final {
+                text,
+                speech_started_at,
+                speech_ended_at,
+                stt_final_latency,
+                failed_or_empty,
+            } => {
+                if failed_or_empty {
+                    self.abort_speculation();
                     return Ok(());
                 }
-                None => {
-                    log::warn!(
-                        "stt worker: received unexpected final result {} with no pending final",
-                        result.request_id
-                    );
-                    return Ok(());
-                }
-            };
-
-            let text = result.text;
-            let final_at = result.emitted_at;
-            let speech_ended_at = pending.speech_ended_at;
-            let speech_started_at = pending.speech_started_at;
-
-            self.event_tx
-                .send(PipelineEvent::FinalTranscript {
-                    text: text.clone(),
-                    at: final_at,
-                })
-                .await?;
-
-            let stt_final_latency = final_at.saturating_duration_since(speech_ended_at);
-
-            if text.is_empty() || result.failed {
-                self.abort_speculation();
-            } else if let Some(spec) = self.speculation.take() {
-                if spec.input_text == text {
-                    let turn_id = self.barge_in.reset_for_new_generation();
-                    if let Some(t) = self.current_turn.as_mut() {
-                        t.turn_id = turn_id;
+                if let Some(spec) = self.speculation.take() {
+                    if spec.input_text == text {
+                        let turn_id = self.transcription.barge_in().reset_for_new_generation();
+                        *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
+                        *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
+                        // Release paired with the forwarder's Acquire load
+                        // on turn_id_slot: even though commit_flag's
+                        // Release below is what the forwarder gates on, we
+                        // keep this write Release so any reader that skips
+                        // the commit_flag check still sees a consistent view.
+                        spec.turn_id_slot.store(turn_id, Ordering::Release);
+                        spec.commit_flag.store(true, Ordering::Release);
+                        spec.decision.notify_waiters();
+                    } else {
+                        spec.abort_flag.store(true, Ordering::Release);
+                        spec.decision.notify_waiters();
+                        spawn_normal_llm_run(
+                            self.llm.clone(),
+                            text,
+                            self.event_tx.clone(),
+                            self.transcription.barge_in(),
+                            speech_started_at,
+                            speech_ended_at,
+                            stt_final_latency,
+                            Some(false),
+                            #[cfg(feature = "mcp")]
+                            self.mcp_dispatcher.clone(),
+                            self.system_prompt.clone(),
+                            self.sampling.clone(),
+                            self.history.clone(),
+                            self.history_limit,
+                            self.transcription.bot_response_in_flight(),
+                        )
+                        .await?;
                     }
-                    *spec.speech_ended_slot.lock().unwrap() = Some(speech_ended_at);
-                    *spec.stt_final_latency_slot.lock().unwrap() = stt_final_latency;
-                    // Release paired with the forwarder's Acquire load
-                    // on turn_id_slot: even though commit_flag's
-                    // Release below is what the forwarder gates on, we
-                    // keep this write Release so any reader that skips
-                    // the commit_flag check (e.g. a future code path)
-                    // still sees a consistent view.
-                    spec.turn_id_slot.store(turn_id, Ordering::Release);
-                    spec.commit_flag.store(true, Ordering::Release);
-                    spec.decision.notify_waiters();
                 } else {
-                    spec.abort_flag.store(true, Ordering::Release);
-                    spec.decision.notify_waiters();
                     spawn_normal_llm_run(
                         self.llm.clone(),
                         text,
                         self.event_tx.clone(),
-                        self.barge_in.clone(),
+                        self.transcription.barge_in(),
                         speech_started_at,
                         speech_ended_at,
                         stt_final_latency,
-                        Some(false),
+                        None,
                         #[cfg(feature = "mcp")]
                         self.mcp_dispatcher.clone(),
                         self.system_prompt.clone(),
                         self.sampling.clone(),
                         self.history.clone(),
                         self.history_limit,
-                        self.bot_response_in_flight.clone(),
+                        self.transcription.bot_response_in_flight(),
                     )
                     .await?;
                 }
-            } else {
-                spawn_normal_llm_run(
-                    self.llm.clone(),
-                    text,
-                    self.event_tx.clone(),
-                    self.barge_in.clone(),
-                    speech_started_at,
-                    speech_ended_at,
-                    stt_final_latency,
-                    None,
-                    #[cfg(feature = "mcp")]
-                    self.mcp_dispatcher.clone(),
-                    self.system_prompt.clone(),
-                    self.sampling.clone(),
-                    self.history.clone(),
-                    self.history_limit,
-                    self.bot_response_in_flight.clone(),
-                )
-                .await?;
+                Ok(())
             }
-        } else {
-            // Partial. Always clear the in-flight flag, even on failure
-            // / empty text — otherwise no further partials would ever
-            // be issued.
-            self.partial_in_flight = false;
-            if result.failed || result.text.is_empty() {
-                return Ok(());
-            }
-
-            // Stale partials that arrive after SpeechEnded are no
-            // longer useful — `last_partial_at` is reset in the
-            // SpeechEnded branch, so we just gate on `is_user_speaking`
-            // remaining true. (We still cleared the in-flight flag.)
-            if !self.is_user_speaking {
-                return Ok(());
-            }
-
-            let text = result.text;
-            let now = Instant::now();
-            let changed = self.last_partial_text.as_deref().is_none_or(|t| t != text);
-            if changed {
-                self.last_partial_text = Some(text.clone());
-                self.last_partial_changed_at = Some(now);
-                if let Some(ref spec) = self.speculation {
-                    if spec.input_text != text {
-                        self.abort_speculation();
+            SttOutcome::Partial { text, .. } => {
+                // transcription has already emitted PartialTranscript and
+                // ensured we're still mid-utterance. Direct-mode then
+                // tracks text-change for speculation stability, and
+                // aborts a stale speculation if the user's words have
+                // drifted from what we already speculated on.
+                let now = Instant::now();
+                let changed = self.last_partial_text.as_deref().is_none_or(|t| t != text);
+                if changed {
+                    self.last_partial_text = Some(text.clone());
+                    self.last_partial_changed_at = Some(now);
+                    if let Some(ref spec) = self.speculation {
+                        if spec.input_text != text {
+                            self.abort_speculation();
+                        }
                     }
                 }
-            }
 
-            self.event_tx
-                .send(PipelineEvent::PartialTranscript {
-                    text: text.clone(),
-                    at: result.emitted_at,
-                })
-                .await?;
-
-            if self.speculation_enabled
-                && self.speculation.is_none()
-                && self
-                    .last_partial_changed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
-            {
-                self.start_speculation(text).await?;
+                if self.speculation_enabled
+                    && self.speculation.is_none()
+                    && self
+                        .last_partial_changed_at
+                        .is_some_and(|t| now.saturating_duration_since(t) >= SPECULATION_STABILITY)
+                {
+                    self.start_speculation(text).await?;
+                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 
     fn abort_speculation(&mut self) {
@@ -910,10 +653,7 @@ where
     }
 
     async fn start_speculation(&mut self, text: String) -> Result<()> {
-        let speech_started_at = self
-            .current_turn
-            .as_ref()
-            .map_or_else(Instant::now, |t| t.speech_started_at);
+        let speech_started_at = self.transcription.speech_started_at().unwrap_or_else(Instant::now);
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let commit_flag = Arc::new(AtomicBool::new(false));
@@ -949,9 +689,9 @@ where
         // Speculation has launched the LLM — mark the response in
         // flight so the next SpeechStarted is identifiable as a real
         // interruption. Cleared by the spec forwarder at exit.
-        self.bot_response_in_flight.store(true, Ordering::Release);
+        self.transcription.bot_response_in_flight().store(true, Ordering::Release);
 
-        let controller = self.barge_in.clone();
+        let controller = self.transcription.barge_in();
         spawn_speculation_forwarder(SpeculationForwarderArgs {
             llm_rx,
             event_tx: self.event_tx.clone(),
@@ -970,7 +710,7 @@ where
             history_limit: self.history_limit,
             prompt_token_slot: prompt_token_slot.clone(),
             user_message,
-            bot_response_in_flight: self.bot_response_in_flight.clone(),
+            bot_response_in_flight: self.transcription.bot_response_in_flight(),
         });
 
         self.speculation = Some(Speculation {
@@ -1905,7 +1645,7 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::vad::VadDecision;
+    use crate::audio::vad::{VadDecision, VadState};
     use crate::inference::traits::LlmEvent;
     use crate::inference::traits::Transcript;
     use crate::media::TokenFrame;
@@ -2120,7 +1860,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
         let pipeline = Pipeline::new(vad, stt, MockLlm, tx).with_speculation(false);
         // Stash a handle to flip VAD state from outside.
-        let vad_handle = pipeline.vad.clone();
+        let vad_handle = pipeline.transcription.vad_handle();
         let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
         let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok() });
 
@@ -2260,7 +2000,7 @@ mod tests {
         S: SttProvider + Send + 'static,
         L: LlmProvider + Send + 'static,
     {
-        let vad_handle = pipeline.vad.clone();
+        let vad_handle = pipeline.transcription.vad_handle();
         let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
         let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok().unwrap_or(()) });
         (vad_handle, audio_tx, pump)

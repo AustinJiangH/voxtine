@@ -14,13 +14,14 @@
 //! `LlmFinished` / `TurnMetrics`.
 
 use crate::audio::core::barge_in::BargeInController;
-use crate::audio::vad::{VadProvider, VadState};
+use crate::audio::vad::VadProvider;
+use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
+use crate::engine::pipeline::transcription::{AudioOutcome, Transcription, SttOutcome};
 use crate::inference::brain::Brain;
 use crate::inference::traits::FinishReason;
 use crate::inference::traits::SttProvider;
-use crate::inference::workers::stt::{self as stt_worker, SttCommand, SttResult};
+use crate::inference::workers::stt::SttCommand;
 use crate::media::{AudioFrame, TokenFrame};
-use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,43 +29,22 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
-
-struct TurnTimer {
-    speech_started_at: Instant,
-}
-
-/// Pending-final context held between VAD-silence (when SpeechEnded
-/// fires) and the worker's matching `Transcribe { is_final: true }`
-/// completing. Mirrors the same struct in `Pipeline`.
-struct PendingFinal {
-    request_id: u64,
-    speech_started_at: Instant,
-    speech_ended_at: Instant,
-}
-
 pub struct BrainPipeline<V, S, B>
 where
     V: VadProvider + Send + 'static,
     S: SttProvider + Send + 'static,
     B: Brain + Send + 'static,
 {
-    vad: Arc<Mutex<V>>,
+    /// Shared audio/VAD/STT scaffolding lifted in Phase E. Owns the
+    /// VAD provider, the speech state machine, and emits the basic
+    /// audio-side `PipelineEvent`s. The Brain pipeline only reacts to
+    /// the resulting `AudioOutcome` / `SttOutcome` to launch its
+    /// brain run.
+    transcription: Transcription<V>,
     /// Held until `run_loop` moves it into the dedicated `SttWorker`.
     stt: Option<S>,
     brain: Arc<Mutex<B>>,
     event_tx: mpsc::Sender<PipelineEvent>,
-    is_user_speaking: bool,
-    last_partial_at: Option<Instant>,
-    barge_in: BargeInController,
-    current_turn: Option<TurnTimer>,
-    next_stt_request_id: u64,
-    partial_in_flight: bool,
-    pending_final: Option<PendingFinal>,
-    /// True while a brain response is being generated/spoken. Read in
-    /// `Decision::SpeechStarted` to log a barge-in notification only
-    /// when the user is actually interrupting an ongoing response.
-    bot_response_in_flight: Arc<AtomicBool>,
 }
 
 impl<V, S, B> BrainPipeline<V, S, B>
@@ -75,23 +55,15 @@ where
 {
     pub fn new(vad: V, stt: S, brain: B, event_tx: mpsc::Sender<PipelineEvent>) -> Self {
         Self {
-            vad: Arc::new(Mutex::new(vad)),
+            transcription: Transcription::new(vad, event_tx.clone()),
             stt: Some(stt),
             brain: Arc::new(Mutex::new(brain)),
             event_tx,
-            is_user_speaking: false,
-            last_partial_at: None,
-            barge_in: BargeInController::new(),
-            current_turn: None,
-            next_stt_request_id: 0,
-            partial_in_flight: false,
-            pending_final: None,
-            bot_response_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn barge_in(&self) -> BargeInController {
-        self.barge_in.clone()
+        self.transcription.barge_in()
     }
 
     /// Run until `audio_rx` closes. Spawns the dedicated `SttWorker`
@@ -102,7 +74,8 @@ where
             .stt
             .take()
             .expect("BrainPipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) = stt_worker::spawn(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) =
+            Transcription::<V>::spawn_stt(stt, 256, 16);
 
         loop {
             tokio::select! {
@@ -125,202 +98,60 @@ where
         Ok(())
     }
 
-    fn next_request_id(&mut self) -> u64 {
-        let id = self.next_stt_request_id;
-        self.next_stt_request_id = self.next_stt_request_id.wrapping_add(1);
-        id
-    }
-
+    /// Forward the audio frame to the shared transcription; on a
+    /// `SpeechStarted` outcome, log if the user actually interrupted
+    /// an in-flight brain response.
     async fn handle_audio_frame(
         &mut self,
         frame: AudioFrame,
         stt_cmd_tx: &mpsc::Sender<SttCommand>,
     ) -> Result<()> {
-        enum Decision {
-            None,
-            SpeechStarted,
-            SpeechEnded { speech_ended_at: Instant },
-            PartialDue,
-        }
-
-        if stt_cmd_tx
-            .send(SttCommand::PushAudio(frame.clone()))
-            .await
-            .is_err()
-        {
-            return Err(anyhow::anyhow!("stt worker channel closed"));
-        }
-
-        let (decision, probability) = {
-            let mut vad = self.vad.lock().await;
-            let vad_decision = vad.process(&frame)?;
-            let d = match (self.is_user_speaking, vad_decision.state) {
-                (false, VadState::Speech) => Decision::SpeechStarted,
-                (true, VadState::Silence) => Decision::SpeechEnded {
-                    speech_ended_at: Instant::now(),
-                },
-                (true, VadState::Speech) => {
-                    let now = Instant::now();
-                    let due = self
-                        .last_partial_at
-                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_INTERVAL);
-                    if due && !self.partial_in_flight {
-                        self.last_partial_at = Some(now);
-                        Decision::PartialDue
-                    } else {
-                        Decision::None
-                    }
-                }
-                _ => Decision::None,
-            };
-            (d, vad_decision.probability)
-        };
-
-        let _ = self
-            .event_tx
-            .send(PipelineEvent::SpeechProbability {
-                value: probability,
-                at: Instant::now(),
-            })
-            .await;
-
-        match decision {
-            Decision::None => {}
-            Decision::SpeechStarted => {
-                let now = Instant::now();
-                self.is_user_speaking = true;
-                self.last_partial_at = None;
-                self.partial_in_flight = false;
-                let was_responding =
-                    self.bot_response_in_flight.swap(false, Ordering::AcqRel);
-                self.barge_in.trigger();
+        match self.transcription.handle_audio_frame(frame, stt_cmd_tx).await? {
+            AudioOutcome::None | AudioOutcome::SpeechEnded { .. } => Ok(()),
+            AudioOutcome::SpeechStarted { was_responding } => {
                 if was_responding {
-                    tracing::info!(target: "brain_pipeline", "🛑 barge-in — user interrupted brain response");
+                    tracing::info!(
+                        target: "brain_pipeline",
+                        "🛑 barge-in — user interrupted brain response"
+                    );
                 }
-                self.current_turn = Some(TurnTimer {
-                    speech_started_at: now,
-                });
-                let _ = stt_cmd_tx.send(SttCommand::SetStartOffset).await;
-                self.event_tx
-                    .send(PipelineEvent::SpeechStarted { at: now })
-                    .await?;
-            }
-            Decision::SpeechEnded { speech_ended_at } => {
-                self.is_user_speaking = false;
-                self.last_partial_at = None;
-                self.event_tx
-                    .send(PipelineEvent::SpeechEnded {
-                        at: speech_ended_at,
-                    })
-                    .await?;
-
-                let speech_started_at = self
-                    .current_turn
-                    .as_ref()
-                    .map_or(speech_ended_at, |t| t.speech_started_at);
-
-                let request_id = self.next_request_id();
-                self.pending_final = Some(PendingFinal {
-                    request_id,
-                    speech_started_at,
-                    speech_ended_at,
-                });
-                if stt_cmd_tx
-                    .send(SttCommand::Transcribe {
-                        is_final: true,
-                        request_id,
-                        requested_at: Instant::now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(anyhow::anyhow!("stt worker channel closed"));
-                }
-            }
-            Decision::PartialDue => {
-                let request_id = self.next_request_id();
-                self.partial_in_flight = true;
-                if stt_cmd_tx
-                    .send(SttCommand::Transcribe {
-                        is_final: false,
-                        request_id,
-                        requested_at: Instant::now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(anyhow::anyhow!("stt worker channel closed"));
-                }
+                Ok(())
             }
         }
-
-        Ok(())
     }
 
-    async fn handle_stt_result(&mut self, result: SttResult) -> Result<()> {
-        if result.is_final {
-            let pending = match self.pending_final.take() {
-                Some(p) if p.request_id == result.request_id => p,
-                Some(p) => {
-                    log::warn!(
-                        "stt worker (brain): received final {} but pending is {}; dropping",
-                        result.request_id,
-                        p.request_id
-                    );
-                    self.pending_final = Some(p);
+    /// Forward the STT result to the shared transcription; on a final
+    /// transcript with content, kick off the brain run.
+    async fn handle_stt_result(
+        &mut self,
+        result: crate::inference::workers::stt::SttResult,
+    ) -> Result<()> {
+        match self.transcription.handle_stt_result(result).await? {
+            SttOutcome::None | SttOutcome::Partial { .. } => Ok(()),
+            SttOutcome::Final {
+                text,
+                speech_started_at,
+                speech_ended_at,
+                stt_final_latency,
+                failed_or_empty,
+            } => {
+                if failed_or_empty {
                     return Ok(());
                 }
-                None => {
-                    log::warn!(
-                        "stt worker (brain): unexpected final {} with no pending",
-                        result.request_id
-                    );
-                    return Ok(());
-                }
-            };
-
-            let text = result.text;
-            self.event_tx
-                .send(PipelineEvent::FinalTranscript {
-                    text: text.clone(),
-                    at: result.emitted_at,
-                })
-                .await?;
-
-            let stt_final_latency = result
-                .emitted_at
-                .saturating_duration_since(pending.speech_ended_at);
-
-            if !text.is_empty() && !result.failed {
                 spawn_brain_run(
                     self.brain.clone(),
                     text,
                     self.event_tx.clone(),
-                    self.barge_in.clone(),
-                    pending.speech_started_at,
-                    pending.speech_ended_at,
+                    self.transcription.barge_in(),
+                    speech_started_at,
+                    speech_ended_at,
                     stt_final_latency,
-                    self.bot_response_in_flight.clone(),
+                    self.transcription.bot_response_in_flight(),
                 )
                 .await?;
+                Ok(())
             }
-        } else {
-            self.partial_in_flight = false;
-            if result.failed || result.text.is_empty() {
-                return Ok(());
-            }
-            if !self.is_user_speaking {
-                // Stale partial that arrived after SpeechEnded — drop.
-                return Ok(());
-            }
-            self.event_tx
-                .send(PipelineEvent::PartialTranscript {
-                    text: result.text,
-                    at: result.emitted_at,
-                })
-                .await?;
         }
-        Ok(())
     }
 }
 
@@ -469,7 +300,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::vad::{VadDecision, VadProvider};
+    use crate::audio::vad::{VadDecision, VadProvider, VadState};
     use crate::inference::traits::{SttProvider, Transcript};
 
     struct ToggleVad {
