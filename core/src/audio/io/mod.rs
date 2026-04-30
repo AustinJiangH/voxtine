@@ -10,15 +10,17 @@
 //! Backends live in subdirectories below this one and are gated by
 //! Cargo features or `target_os` cfg as appropriate. The current set:
 //!
-//! * `cpal/` — the only implemented backend today. Cross-platform
-//!   capture + playback via cpal/WASAPI/ALSA/CoreAudio. Used on
-//!   Windows and Linux; works on macOS too but without echo
-//!   cancellation.
-//! * `vpio/` — placeholder for the macOS Voice Processing I/O
-//!   backend that the planned macOS port will use. Provides
-//!   hardware AEC + noise suppression + AGC. Reference
-//!   implementation lives in the sibling Python project's
-//!   `voixful::audio::vpio`.
+//! * `cpal/` — cross-platform capture + playback via cpal/WASAPI/
+//!   ALSA/CoreAudio. The Windows + Linux default. Works on macOS too
+//!   but without echo cancellation, so cpal there only makes sense as
+//!   a fallback when the `vpio` feature is off.
+//! * `vpio/` — macOS Voice Processing I/O backend. Provides hardware
+//!   AEC + noise suppression + AGC by routing both capture and
+//!   playback through a single AVAudioEngine with the input node's
+//!   `setVoiceProcessingEnabled` flag set. Compiled only on
+//!   `cfg(all(target_os = "macos", feature = "vpio"))`. Engine
+//!   builders' `auto_audio_io()` selects this automatically when
+//!   available.
 //!
 //! New backends slot in here without touching the engine: implement
 //! the two traits, add a module under `io/`, re-export the source +

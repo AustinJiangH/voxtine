@@ -54,8 +54,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_avf_audio::{
-    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioPCMBuffer, AVAudioPlayerNode,
-    AVAudioTime,
+    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioNodeCompletionHandler,
+    AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime,
 };
 use objc2_foundation::NSError;
 use tokio::sync::mpsc;
@@ -83,6 +83,16 @@ impl<T> std::ops::Deref for SendNode<T> {
     }
 }
 
+/// Send + Sync wrapper for an `AVAudioNodeCompletionHandler` raw
+/// pointer. The block has no captures (`|| {}`) and no shared state, so
+/// concurrent invocation from the audio render thread is trivially
+/// safe. Wrapped purely to satisfy `Arc<EngineState>` auto-traits.
+struct SendCompletionBlock(AVAudioNodeCompletionHandler);
+// SAFETY: Underlying ObjC block is `|| {}` with no captures — invoking
+// it from any thread is a no-op.
+unsafe impl Send for SendCompletionBlock {}
+unsafe impl Sync for SendCompletionBlock {}
+
 /// Shared state between source and sink halves. Drop tears down VPIO
 /// + stops the engine.
 struct EngineState {
@@ -92,6 +102,13 @@ struct EngineState {
     /// Format the player is connected to the main mixer with. Every
     /// scheduled buffer must match this format.
     player_format: SendNode<AVAudioFormat>,
+    /// One-off no-op completion handler reused across every
+    /// `scheduleBuffer:completionHandler:` call. Constructed via
+    /// `RcBlock::into_raw` so it leaks (~few hundred bytes) for the
+    /// life of the engine — a one-time cost that avoids per-push
+    /// allocation AND avoids relying on Apple's documented-but-not-
+    /// retrievable `Block_copy` semantics of the schedule API.
+    completion_block: SendCompletionBlock,
     /// Native input format VPIO emits — the input node's
     /// `outputFormatForBus:0` after VPIO is enabled. Cached so the
     /// AudioSource can advertise it via `sample_rate()` without
@@ -176,13 +193,34 @@ impl VpioAudioIo {
             // to the main mixer with. Standard format = Float32
             // deinterleaved — what AVAudioPlayerNode prefers, and what
             // the channel-write paths below assume.
+            //
+            // initStandardFormatWithSampleRate_channels returns nil for
+            // > 2 channels. Disable VPIO first if we hit that path, so
+            // the system audio duck doesn't leak until the engine drops.
             let player = AVAudioPlayerNode::new();
-            let player_format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
+            let player_format = match AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
                 f64::from(playback_rate),
                 u32::from(playback_ch),
-            )
-            .ok_or_else(|| anyhow!("AVAudioFormat init failed"))?;
+            ) {
+                Some(fmt) => fmt,
+                None => {
+                    let _ = input_node.setVoiceProcessingEnabled_error(false);
+                    return Err(anyhow!(
+                        "AVAudioFormat init failed for {} ch (>2 unsupported)",
+                        playback_ch,
+                    ));
+                }
+            };
+
+            // Build the shared no-op completion handler exactly once.
+            // `into_raw` transfers ownership of the retain count to the
+            // raw pointer; the block leaks at process exit, which is
+            // the trade for not relying on a per-call Block_copy
+            // assumption inside `scheduleBuffer:completionHandler:`.
+            let completion_rc = RcBlock::new(|| {});
+            let completion_ptr: AVAudioNodeCompletionHandler =
+                RcBlock::into_raw(completion_rc).cast();
 
             // Attach the player; fetching mainMixerNode auto-attaches
             // the mixer. Connect player → mixer at our chosen format —
@@ -200,6 +238,7 @@ impl VpioAudioIo {
                 input_node: SendNode(input_node),
                 player: SendNode(player),
                 player_format: SendNode(player_format),
+                completion_block: SendCompletionBlock(completion_ptr),
                 input_sample_rate: input_rate,
                 input_channels: input_channels.max(1),
                 playback_sample_rate: playback_rate,
@@ -296,9 +335,16 @@ impl AudioSource for VpioAudioSource {
         unsafe {
             // installTapOnBus:bufferSize:format:block: with `nil`
             // format means "use the node's natural (post-VPIO) format".
-            // Apple's installTap copies the block (Block_copy) so we
-            // can drop our RcBlock after the call.
-            let block_ptr = RcBlock::as_ptr(&block).cast();
+            //
+            // `RcBlock::into_raw` transfers ownership of the retain
+            // count to the raw pointer — the block stays alive even
+            // after this function returns, regardless of whether
+            // Apple's installTap implementation `Block_copy`s it.
+            // We accept the small per-start leak (~hundreds of bytes,
+            // typically once per session) in exchange for not having
+            // to track block lifetime separately. `removeTapOnBus`
+            // releases AVAudioEngine's reference; ours stays leaked.
+            let block_ptr = RcBlock::into_raw(block).cast();
             self.state.input_node.installTapOnBus_bufferSize_format_block(
                 0,
                 4096,
@@ -313,9 +359,6 @@ impl AudioSource for VpioAudioSource {
             self.state.engine_running.store(true, Ordering::SeqCst);
             self.state.player.play();
         }
-        // Block is now retained by the input node's tap registration.
-        // Dropping our RcBlock is fine — Block_copy bumped the count.
-        drop(block);
 
         self.tap_installed = true;
         log::info!(
@@ -415,12 +458,13 @@ impl VpioPlaybackHandle {
             }
 
             // scheduleBuffer:completionHandler: takes a non-null block.
-            // We pass a no-op since we don't need a callback. The
-            // player Block_copies it; our RcBlock can drop after.
-            let completion = RcBlock::new(|| {});
-            let comp_ptr = RcBlock::as_ptr(&completion).cast();
-            self.state.player.scheduleBuffer_completionHandler(&buffer, comp_ptr);
-            drop(completion);
+            // Reuse the shared no-op completion handler from
+            // EngineState — constructed once, leaks once. Avoids a
+            // per-push allocation AND avoids relying on Apple's
+            // Block_copy semantics for the per-call alternative.
+            self.state
+                .player
+                .scheduleBuffer_completionHandler(&buffer, self.state.completion_block.0);
         }
         Ok(())
     }
