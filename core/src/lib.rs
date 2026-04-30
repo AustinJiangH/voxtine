@@ -25,7 +25,6 @@ pub mod mcp;
 pub mod host;
 pub mod media;
 pub mod settings;
-pub mod transport;
 
 pub use engine::agent::BrainEngineBuilder;
 pub use engine::pipeline::agent::BrainPipeline;
