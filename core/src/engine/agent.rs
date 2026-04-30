@@ -155,6 +155,38 @@ where
         Ok(self)
     }
 
+    /// macOS Voice Processing I/O (hardware AEC + AGC + noise
+    /// suppression). See [`crate::engine::EngineBuilder::vpio_defaults`]
+    /// for the full rationale; the Agent-mode version mirrors it.
+    #[cfg(all(target_os = "macos", feature = "vpio"))]
+    pub fn vpio_defaults(self) -> Result<Self> {
+        self.vpio(AudioDriverConfig::default(), PlaybackConfig::default())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "vpio"))]
+    pub fn vpio(mut self, capture: AudioDriverConfig, playback: PlaybackConfig) -> Result<Self> {
+        let io = crate::audio::io::vpio::VpioAudioIo::new(capture, playback)?;
+        let source = io.source();
+        let sink = io.sink();
+        self.source = Some(Box::new(source));
+        self.sink = Some(Arc::new(sink));
+        self.keep_alive.push(Box::new(io));
+        Ok(self)
+    }
+
+    /// Pick the best audio I/O for the current platform + feature
+    /// set. Symmetric with `EngineBuilder::auto_audio_io`.
+    pub fn auto_audio_io(self) -> Result<Self> {
+        #[cfg(all(target_os = "macos", feature = "vpio"))]
+        {
+            self.vpio_defaults()
+        }
+        #[cfg(not(all(target_os = "macos", feature = "vpio")))]
+        {
+            self.cpal_defaults()
+        }
+    }
+
     pub fn run<H: AgentHandler>(mut self, handler: H) -> Result<RunningEngine> {
         let mut source = self.source.ok_or_else(|| {
             anyhow!(

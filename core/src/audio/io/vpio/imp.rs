@@ -1,0 +1,467 @@
+//! Voice Processing I/O — macOS hardware AEC backend implementation.
+//!
+//! Compiled only on `cfg(all(target_os = "macos", feature = "vpio"))`;
+//! the parent `vpio/mod.rs` keeps a no-op surface on every other target
+//! so consumers don't see different APIs per platform.
+//!
+//! ## Architecture
+//!
+//! * [`VpioAudioIo`] is the *owner*. It creates a single `AVAudioEngine`,
+//!   enables Voice Processing I/O on the input node, attaches an
+//!   `AVAudioPlayerNode` to the main mixer, and stores both. Exposes
+//!   `source()` and `sink()` accessors that hand out the public-facing
+//!   handles.
+//! * [`VpioAudioSource`] implements [`AudioSource`]. On `start(tx)` it
+//!   installs an input-node tap, starts the engine, and starts the
+//!   player. Tap callbacks downmix to mono `f32` and `try_send` an
+//!   [`AudioFrame`] on `tx`.
+//! * [`VpioPlaybackHandle`] implements [`AudioSink`] + [`Flushable`].
+//!   Each `push_frame` allocates an `AVAudioPCMBuffer` matching the
+//!   player's connection format, copies the samples in, and schedules
+//!   it on the player. Flush clears the player's queue (`stop` +
+//!   `play`).
+//!
+//! Both halves share the same `AVAudioEngine` instance via
+//! `Arc<EngineState>`. That's load-bearing: VPIO uses the engine's
+//! own playback as the far-end reference for echo cancellation, so
+//! playback MUST flow through the same engine the input tap is on.
+//! Wiring playback through a separate cpal stream defeats VPIO
+//! entirely.
+//!
+//! ## Thread safety
+//!
+//! `Retained<T>` for AVFoundation classes is not `Send`/`Sync` by
+//! default in `objc2`. For our usage:
+//!
+//! * `AVAudioPlayerNode`'s scheduling / transport methods are thread-
+//!   safe per Apple docs (internally synchronized with the render
+//!   thread).
+//! * `AVAudioFormat` is immutable after init.
+//! * `AVAudioEngine` and `AVAudioInputNode`: graph mutations and
+//!   start/stop happen from the audio source's owning thread; the tap
+//!   callback runs on a CoreAudio RT thread but only reads the buffer
+//!   passed to it (no node touch).
+//!
+//! We wrap each retained pointer in [`SendNode`] with `unsafe impl
+//! Send + Sync` reflecting those guarantees.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::AllocAnyThread;
+use objc2_avf_audio::{
+    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioPCMBuffer, AVAudioPlayerNode,
+    AVAudioTime,
+};
+use objc2_foundation::NSError;
+use tokio::sync::mpsc;
+
+use crate::audio::core::barge_in::Flushable;
+use crate::audio::io::{AudioDriverConfig, AudioSink, AudioSource, PlaybackConfig};
+use crate::media::AudioFrame;
+
+/// Send + Sync wrapper for a `Retained<T>` that the Apple framework
+/// promises is safe to use across threads, but `objc2` doesn't know
+/// about. Each use site documents the specific Apple guarantee it
+/// relies on (see the doc comments at construction).
+struct SendNode<T>(Retained<T>);
+
+// SAFETY: Each field this wraps is documented to be thread-safe at the
+// Apple API level (see module docs). The wrapper exists solely to
+// bridge that to Rust's type system.
+unsafe impl<T> Send for SendNode<T> {}
+unsafe impl<T> Sync for SendNode<T> {}
+
+impl<T> std::ops::Deref for SendNode<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Shared state between source and sink halves. Drop tears down VPIO
+/// + stops the engine.
+struct EngineState {
+    engine: SendNode<AVAudioEngine>,
+    input_node: SendNode<AVAudioInputNode>,
+    player: SendNode<AVAudioPlayerNode>,
+    /// Format the player is connected to the main mixer with. Every
+    /// scheduled buffer must match this format.
+    player_format: SendNode<AVAudioFormat>,
+    /// Native input format VPIO emits — the input node's
+    /// `outputFormatForBus:0` after VPIO is enabled. Cached so the
+    /// AudioSource can advertise it via `sample_rate()` without
+    /// touching the node again.
+    input_sample_rate: u32,
+    input_channels: u16,
+    playback_sample_rate: u32,
+    playback_channels: u16,
+    /// True after `engine.startAndReturnError` succeeds; reset on
+    /// `engine.stop`. The source owns lifecycle; the sink reads it to
+    /// decide whether `flush()` should re-arm the player.
+    engine_running: AtomicBool,
+}
+
+impl Drop for EngineState {
+    fn drop(&mut self) {
+        unsafe {
+            // Disable VPIO before tear-down so the system audio duck
+            // is released. Errors logged + swallowed: Drop can't fail
+            // and a leaked duck on process exit isn't worth a panic.
+            if self.input_node.isVoiceProcessingEnabled() {
+                if let Err(err) = self.input_node.setVoiceProcessingEnabled_error(false) {
+                    log::warn!(
+                        "VPIO: setVoiceProcessingEnabled(false) on drop: {}",
+                        ns_error_str(&err)
+                    );
+                }
+            }
+            if self.engine.isRunning() {
+                self.engine.stop();
+            }
+        }
+    }
+}
+
+/// macOS Voice Processing I/O audio backend. Construct once, then call
+/// [`source()`](Self::source) and [`sink()`](Self::sink) to get the
+/// halves the engine builder needs. Drop releases the AVAudioEngine.
+pub struct VpioAudioIo {
+    state: Arc<EngineState>,
+}
+
+impl VpioAudioIo {
+    /// Create the AVAudioEngine, enable VPIO on the input node, attach
+    /// a player to the main mixer. Engine isn't started yet — call
+    /// `source().start(tx)` to install the tap and begin capturing.
+    ///
+    /// `capture` is advisory: VPIO picks its own input format and the
+    /// source advertises that via `sample_rate()`. `playback`'s
+    /// `sample_rate` and `channels` ARE honoured — the player is
+    /// connected at that exact format, so callers that push
+    /// [`AudioFrame`]s must produce audio at this rate.
+    pub fn new(capture: AudioDriverConfig, playback: PlaybackConfig) -> Result<Self> {
+        let _ = capture;
+        let playback_rate = playback.sample_rate.max(8_000);
+        let playback_ch = playback.channels.max(1);
+
+        unsafe {
+            let engine = AVAudioEngine::new();
+            let input_node = engine.inputNode();
+
+            // Voice Processing I/O must be enabled BEFORE we query the
+            // node's format — enabling changes the natural format and
+            // the engine documents that toggling VPIO on a running
+            // graph is undefined.
+            input_node
+                .setVoiceProcessingEnabled_error(true)
+                .map_err(|err| {
+                    anyhow!("setVoiceProcessingEnabled failed: {}", ns_error_str(&err))
+                })?;
+            log::info!("VPIO: voice processing enabled on input node");
+
+            let input_format = input_node.outputFormatForBus(0);
+            let input_rate = input_format.sampleRate() as u32;
+            let input_channels = input_format.channelCount() as u16;
+            log::info!(
+                "VPIO: input format = {} Hz, {} ch (post-VPIO)",
+                input_rate, input_channels,
+            );
+
+            // Build the player + the standard format we'll connect it
+            // to the main mixer with. Standard format = Float32
+            // deinterleaved — what AVAudioPlayerNode prefers, and what
+            // the channel-write paths below assume.
+            let player = AVAudioPlayerNode::new();
+            let player_format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                f64::from(playback_rate),
+                u32::from(playback_ch),
+            )
+            .ok_or_else(|| anyhow!("AVAudioFormat init failed"))?;
+
+            // Attach the player; fetching mainMixerNode auto-attaches
+            // the mixer. Connect player → mixer at our chosen format —
+            // AVAudioEngine handles rate/channel conversion downstream.
+            engine.attachNode(&player);
+            let mixer = engine.mainMixerNode();
+            engine.connect_to_format(&player, &mixer, Some(&player_format));
+
+            // prepare() pre-allocates render-thread buffers. Not strictly
+            // required but makes the first start cheaper.
+            engine.prepare();
+
+            let state = Arc::new(EngineState {
+                engine: SendNode(engine),
+                input_node: SendNode(input_node),
+                player: SendNode(player),
+                player_format: SendNode(player_format),
+                input_sample_rate: input_rate,
+                input_channels: input_channels.max(1),
+                playback_sample_rate: playback_rate,
+                playback_channels: playback_ch,
+                engine_running: AtomicBool::new(false),
+            });
+
+            Ok(Self { state })
+        }
+    }
+
+    /// Build the `AudioSource` half. Cheap; the source borrows the
+    /// shared engine state via `Arc`.
+    pub fn source(&self) -> VpioAudioSource {
+        VpioAudioSource {
+            state: self.state.clone(),
+            tap_installed: false,
+        }
+    }
+
+    /// Build the `AudioSink` handle. Cheap and `Send + Sync` — clone
+    /// freely; all clones push into the same player.
+    pub fn sink(&self) -> VpioPlaybackHandle {
+        VpioPlaybackHandle {
+            state: self.state.clone(),
+        }
+    }
+
+    /// Sample rate VPIO is producing on the input side. Cached at
+    /// construction.
+    pub fn input_sample_rate(&self) -> u32 {
+        self.state.input_sample_rate
+    }
+
+    /// Sample rate the playback player is connected at.
+    pub fn playback_sample_rate(&self) -> u32 {
+        self.state.playback_sample_rate
+    }
+}
+
+/// `AudioSource` half. Owns the tap lifecycle.
+pub struct VpioAudioSource {
+    state: Arc<EngineState>,
+    tap_installed: bool,
+}
+
+impl AudioSource for VpioAudioSource {
+    fn start(&mut self, tx: mpsc::Sender<AudioFrame>) -> Result<()> {
+        if self.tap_installed {
+            return Ok(());
+        }
+        let sample_rate = self.state.input_sample_rate;
+        let channels = self.state.input_channels as usize;
+
+        // Tap block runs on a CoreAudio real-time thread. Keep it
+        // tight: read the buffer, downmix to mono, try_send. No
+        // allocations beyond the Vec<f32> we hand off.
+        let block = RcBlock::new(
+            move |buffer: NonNull<AVAudioPCMBuffer>, _time: NonNull<AVAudioTime>| {
+                // SAFETY: `buffer` is non-null by the AVAudioNodeTapBlock
+                // contract; AVAudioPCMBuffer's float pointer + frame
+                // length are stable for the duration of the callback.
+                unsafe {
+                    let buf = buffer.as_ref();
+                    let frames = buf.frameLength() as usize;
+                    if frames == 0 {
+                        return;
+                    }
+                    let channel_data = buf.floatChannelData();
+                    if channel_data.is_null() {
+                        // Non-float buffer — should not occur post-VPIO.
+                        return;
+                    }
+                    let mut samples: Vec<f32> = Vec::with_capacity(frames);
+                    if channels <= 1 {
+                        let ch0 = (*channel_data).as_ptr();
+                        samples.extend_from_slice(std::slice::from_raw_parts(ch0, frames));
+                    } else {
+                        let inv = 1.0_f32 / channels as f32;
+                        for i in 0..frames {
+                            let mut acc = 0.0f32;
+                            for c in 0..channels {
+                                let ch_ptr = (*channel_data.add(c)).as_ptr();
+                                acc += *ch_ptr.add(i);
+                            }
+                            samples.push(acc * inv);
+                        }
+                    }
+                    let _ = tx.try_send(AudioFrame::new_mono(samples, sample_rate));
+                }
+            },
+        );
+
+        unsafe {
+            // installTapOnBus:bufferSize:format:block: with `nil`
+            // format means "use the node's natural (post-VPIO) format".
+            // Apple's installTap copies the block (Block_copy) so we
+            // can drop our RcBlock after the call.
+            let block_ptr = RcBlock::as_ptr(&block).cast();
+            self.state.input_node.installTapOnBus_bufferSize_format_block(
+                0,
+                4096,
+                None,
+                block_ptr,
+            );
+
+            self.state
+                .engine
+                .startAndReturnError()
+                .map_err(|err| anyhow!("AVAudioEngine start: {}", ns_error_str(&err)))?;
+            self.state.engine_running.store(true, Ordering::SeqCst);
+            self.state.player.play();
+        }
+        // Block is now retained by the input node's tap registration.
+        // Dropping our RcBlock is fine — Block_copy bumped the count.
+        drop(block);
+
+        self.tap_installed = true;
+        log::info!(
+            "VPIO: capture started — {} Hz, {} ch (post-VPIO)",
+            self.state.input_sample_rate, self.state.input_channels,
+        );
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if !self.tap_installed {
+            return Ok(());
+        }
+        unsafe {
+            self.state.input_node.removeTapOnBus(0);
+            self.state.player.stop();
+            if self.state.engine.isRunning() {
+                self.state.engine.stop();
+            }
+        }
+        self.state.engine_running.store(false, Ordering::SeqCst);
+        self.tap_installed = false;
+        log::info!("VPIO: capture stopped");
+        Ok(())
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.tap_installed
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.state.input_sample_rate
+    }
+}
+
+/// `AudioSink` half. Cloneable handle into the shared player.
+#[derive(Clone)]
+pub struct VpioPlaybackHandle {
+    state: Arc<EngineState>,
+}
+
+impl VpioPlaybackHandle {
+    pub fn sample_rate(&self) -> u32 {
+        self.state.playback_sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.state.playback_channels
+    }
+
+    fn schedule_samples(&self, samples: &[f32], frame_channels: u16) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let player_channels = self.state.playback_channels as usize;
+        let frame_count = (samples.len() / frame_channels.max(1) as usize) as u32;
+        if frame_count == 0 {
+            return Ok(());
+        }
+
+        unsafe {
+            let buffer = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(
+                AVAudioPCMBuffer::alloc(),
+                &self.state.player_format,
+                frame_count,
+            )
+            .ok_or_else(|| anyhow!("AVAudioPCMBuffer init failed (frames={})", frame_count))?;
+            buffer.setFrameLength(frame_count);
+
+            let channel_data = buffer.floatChannelData();
+            if channel_data.is_null() {
+                anyhow::bail!("AVAudioPCMBuffer.floatChannelData was NULL");
+            }
+
+            let frames = frame_count as usize;
+            if frame_channels as usize == 1 {
+                // Mono in → replicate across all player channels (VPIO
+                // standard format is deinterleaved, one ptr per channel).
+                for c in 0..player_channels {
+                    let dst = (*channel_data.add(c)).as_ptr();
+                    std::ptr::copy_nonoverlapping(samples.as_ptr(), dst, frames);
+                }
+            } else if frame_channels as usize == player_channels {
+                // Channel count matches: deinterleave from the caller's
+                // interleaved buffer.
+                for c in 0..player_channels {
+                    let dst = (*channel_data.add(c)).as_ptr();
+                    for i in 0..frames {
+                        *dst.add(i) = samples[i * player_channels + c];
+                    }
+                }
+            } else {
+                anyhow::bail!(
+                    "VPIO sink: frame channels {} don't match player {}; resample/downmix first",
+                    frame_channels, player_channels,
+                );
+            }
+
+            // scheduleBuffer:completionHandler: takes a non-null block.
+            // We pass a no-op since we don't need a callback. The
+            // player Block_copies it; our RcBlock can drop after.
+            let completion = RcBlock::new(|| {});
+            let comp_ptr = RcBlock::as_ptr(&completion).cast();
+            self.state.player.scheduleBuffer_completionHandler(&buffer, comp_ptr);
+            drop(completion);
+        }
+        Ok(())
+    }
+}
+
+impl AudioSink for VpioPlaybackHandle {
+    fn push_frame(&self, frame: &AudioFrame) -> Result<()> {
+        if frame.sample_rate != self.state.playback_sample_rate {
+            anyhow::bail!(
+                "VPIO sink is {} Hz but frame is {} Hz; resample before push_frame",
+                self.state.playback_sample_rate, frame.sample_rate,
+            );
+        }
+        self.schedule_samples(&frame.samples, frame.channels)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.state.playback_sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.state.playback_channels
+    }
+}
+
+impl Flushable for VpioPlaybackHandle {
+    fn flush(&self) {
+        unsafe {
+            // stop() drops every scheduled buffer + halts playback.
+            // Re-arm with play() so the next push schedules onto a
+            // live player. Skip if engine isn't running yet — play()
+            // before engine start is a no-op but log-noisy in some
+            // macOS versions.
+            self.state.player.stop();
+            if self.state.engine_running.load(Ordering::SeqCst) {
+                self.state.player.play();
+            }
+        }
+    }
+}
+
+fn ns_error_str(err: &Retained<NSError>) -> String {
+    err.localizedDescription().to_string()
+}

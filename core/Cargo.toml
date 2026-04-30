@@ -136,6 +136,18 @@ llm-openvino = []
 cuda = ["llama-cpp-2?/cuda"]
 mlx = []   # mlx-rs bridges; macOS-only, gated at use sites
 
+# Voice Processing I/O — Apple's hardware AEC + AGC + noise-suppression
+# Audio Unit (`kAudioUnitSubType_VoiceProcessingIO`), driven via
+# AVAudioEngine. Engages the same DSP that FaceTime / Siri / Zoom use,
+# so software AEC isn't needed for barge-in: VPIO automatically
+# subtracts the engine's own playback from the mic. Implementation
+# lives in `audio/io/vpio/` and is target-cfg'd to macOS — building
+# this feature on Windows / Linux compiles to a no-op (the module
+# re-exports nothing). The macOS-only deps below (`objc2-avf-audio`,
+# `block2`) are pulled in unconditionally on macOS targets so a
+# rebuild with / without `vpio` doesn't churn dep compilation.
+vpio = []
+
 # MCP (Model Context Protocol) client. When on, the engine can connect
 # outwards to MCP servers (filesystem, browser, GitHub, etc.) so the LLM
 # can call ecosystem tools without the embedding application implementing
@@ -269,6 +281,31 @@ schemars = { version = "0.8", optional = true }
 # in only when the `mcp` feature is on — the rest of the crate uses
 # impl-return-types on traits where it can avoid the allocation.
 async-trait = { version = "0.1", optional = true }
+
+# macOS-only audio bindings for the `vpio` feature. Pulled in
+# unconditionally on macOS targets (zero impact on Windows / Linux
+# builds). `objc2` + `objc2-foundation` are already in our transitive
+# graph via `cpal`'s CoreAudio backend, so the only new compilation
+# cost is `objc2-avf-audio` itself (~few thousand lines of generated
+# bindings, mac target only). Feature flags on `objc2-avf-audio` are
+# narrowed to the AVAudioEngine surface VPIO actually uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = [
+    "std",
+    "AVAudioEngine",
+    "AVAudioNode",
+    "AVAudioIONode",
+    "AVAudioMixerNode",
+    "AVAudioPlayerNode",
+    "AVAudioFormat",
+    "AVAudioBuffer",
+    "AVAudioTime",
+    "AVAudioTypes",
+    "block2",
+] }
+block2 = "0.6"
 
 [dev-dependencies]
 env_logger.workspace = true

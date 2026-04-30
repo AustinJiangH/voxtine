@@ -329,8 +329,8 @@ async fn build_and_install<R: tauri::Runtime>(
     let mut builder = core_settings
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
-        .cpal_defaults()
-        .map_err(|e| format!("cpal_defaults: {e:#}"))?
+        .auto_audio_io()
+        .map_err(|e| format!("auto_audio_io: {e:#}"))?
         .with_manual_start();
 
     if let Some(prompt) = config.system_prompt.as_deref().filter(|s| !s.is_empty()) {
