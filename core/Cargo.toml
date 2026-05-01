@@ -102,11 +102,21 @@ voicebox-import = ["voice-reference", "dep:rusqlite"]
 # `hound` adds ~3 kLOC of WAV parsing with no native deps.
 voice-reference = ["dep:hound"]
 
-# Placeholder features kept so downstream consumers can start depending on
-# the names. `llm-mlx` will gate the future MLX-backed LLM; `llm-openvino`
-# is reserved (cross-vendor abstraction was dropped per cleanup PR — kept
-# only as a no-op gate). Today these activate nothing.
-llm-mlx = []
+# `llm-mlx` gates `inference/runtimes/mlx/` — the Apple-Silicon LLM
+# runtime. Today the module is a scaffold (see the design doc
+# `2026-04-30 MLX LLM Backend Implementation.md`) so the feature pulls
+# in only the runtime-agnostic helpers it shares with the llama.cpp
+# backend (Hermes/Qwen prompt rendering, KV-cache LCP matching,
+# `<tool_call>` parser — all in `runtimes/llm_common/`). The macOS
+# implementer adds the real `mlx-rs` dep under
+# `[target.'cfg(target_os = "macos")'.dependencies]` when the body of
+# `MlxEngine::new` is filled in. Activation off-Apple-Silicon is a
+# build-time compile-check only — `MlxEngine::new` returns a clear
+# error there.
+#
+# `llm-openvino` is reserved (cross-vendor abstraction was dropped per
+# cleanup PR — kept only as a no-op gate).
+llm-mlx = ["dep:serde_json"]
 llm-openvino = []
 
 # Hardware-acceleration features. voixtin's accelerated paths are
@@ -134,7 +144,13 @@ llm-openvino = []
 # `settings/llm.rs`'s default — bumps to 99 when the cuda feature is
 # on so layers actually offload).
 cuda = ["llama-cpp-2?/cuda"]
-mlx = []   # mlx-rs bridges; macOS-only, gated at use sites
+# `mlx` is the umbrella feature for "MLX everywhere". Today MLX has
+# only one consumer (`llm-mlx` — the LLM runtime under
+# `inference/runtimes/mlx/`); future MLX-backed TTS/STT architectures
+# will hang off this same gate. Forwarding `mlx` to `llm-mlx` is what
+# makes `cargo app-mlx` (which adds `--features mlx`) actually flip on
+# the MLX LLM runtime.
+mlx = ["llm-mlx"]
 
 # MCP (Model Context Protocol) client. When on, the engine can connect
 # outwards to MCP servers (filesystem, browser, GitHub, etc.) so the LLM
