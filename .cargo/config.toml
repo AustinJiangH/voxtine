@@ -1,12 +1,7 @@
-[env]
-LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"
-CMAKE = "C:\\Program Files\\CMake\\bin\\cmake.exe"
-# llama.cpp (via `llama-cpp-sys-2`) bundles headers whose UTF-8 byte
-# sequences MSVC's cl.exe misinterprets under the default code page,
-# producing `C2001: newline in constant`. Force UTF-8 source encoding
-# so the `arch-llama-cpp` feature builds cleanly on Windows MSVC.
-CFLAGS = "-utf-8"
-CXXFLAGS = "-utf-8"
+# Platform-specific build env vars (LIBCLANG_PATH, CMAKE, CFLAGS, …)
+# are NOT set here — hardcoding them breaks cross-platform builds.
+# Copy .env.example → .env at the repo root and fill in your paths;
+# load it with `direnv` or `source .env` before building.
 
 # ---------------------------------------------------------------------
 # Convenience aliases. llama.cpp's native compile is ~3–5 minutes on
