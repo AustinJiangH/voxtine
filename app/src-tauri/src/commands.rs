@@ -8,9 +8,10 @@
 //! Settings + model-list commands are sync — they touch disk only.
 
 use crate::engine_state::{EngineCommand, EngineStatus, SharedController};
-use crate::settings::{self, AppSettings, CachedModel};
+use crate::settings::{self, AppSettings, CachedModel, ModelCacheStatus};
 use crate::voices::{self, VoiceEngineKind, VoiceManifest, VoiceboxProfileSummary};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 use tokio::sync::oneshot;
 
 /// Engine-shaped initialise config the JS may pass in. Optional
@@ -105,7 +106,8 @@ pub async fn start_conversation(
 ) -> Result<(), String> {
     let (reply, rx) = oneshot::channel();
     controller.send(EngineCommand::Start { reply })?;
-    rx.await.map_err(|_| "engine driver dropped reply".to_string())?
+    rx.await
+        .map_err(|_| "engine driver dropped reply".to_string())?
 }
 
 #[tauri::command]
@@ -114,7 +116,8 @@ pub async fn end_conversation(
 ) -> Result<(), String> {
     let (reply, rx) = oneshot::channel();
     controller.send(EngineCommand::End { reply })?;
-    rx.await.map_err(|_| "engine driver dropped reply".to_string())?
+    rx.await
+        .map_err(|_| "engine driver dropped reply".to_string())?
 }
 
 // ---- Settings commands -----------------------------------------
@@ -132,6 +135,293 @@ pub fn update_settings(settings: AppSettings) -> Result<(), String> {
 #[tauri::command]
 pub fn list_cached_models() -> Vec<CachedModel> {
     settings::list_cached_models()
+}
+
+#[tauri::command]
+pub fn model_cache_status() -> ModelCacheStatus {
+    settings::model_cache_status()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDownloadProgress {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub state: String,
+    pub completed: usize,
+    pub total: usize,
+    pub message: Option<String>,
+    /// Bytes received so far (0 when unavailable).
+    pub bytes_downloaded: u64,
+    /// Total file size from Content-Length (0 when unknown).
+    pub bytes_total: u64,
+}
+
+#[tauri::command]
+pub async fn download_default_models<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<ModelCacheStatus, String> {
+    let ids = settings::default_model_assets()
+        .into_iter()
+        .map(|asset| asset.id.to_string())
+        .collect::<Vec<_>>();
+    download_model_assets_inner(app, ids).await
+}
+
+#[tauri::command]
+pub async fn download_model_assets<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    asset_ids: Vec<String>,
+) -> Result<ModelCacheStatus, String> {
+    download_model_assets_inner(app, asset_ids).await
+}
+
+#[tauri::command]
+pub fn open_models_dir() -> Result<(), String> {
+    let root = settings::default_models_root();
+    std::fs::create_dir_all(&root)
+        .map_err(|e| format!("creating model cache dir: {e}"))?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(&root)
+        .spawn()
+        .map_err(|e| format!("open: {e}"))?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer")
+        .arg(&root)
+        .spawn()
+        .map_err(|e| format!("explorer: {e}"))?;
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("xdg-open")
+        .arg(&root)
+        .spawn()
+        .map_err(|e| format!("xdg-open: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, String> {
+    let root = settings::default_models_root();
+    let catalog = settings::default_model_assets();
+    for id in &asset_ids {
+        let asset = catalog
+            .iter()
+            .find(|a| a.id == id.as_str())
+            .ok_or_else(|| format!("unknown asset id: {id}"))?;
+        let path = root.join(asset.path);
+        if path.is_file() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("deleting {}: {e}", asset.path))?;
+        }
+    }
+    Ok(settings::model_cache_status())
+}
+
+async fn get_content_length(curl: &str, url: &str) -> Option<u64> {
+    let out = tokio::process::Command::new(curl)
+        .args(["-sSL", "--head", "--max-time", "15", url])
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let lower = line.to_lowercase();
+            if lower.starts_with("content-length:") {
+                line.splitn(2, ':').nth(1)?.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .last()
+        .filter(|&n| n > 0)
+}
+
+async fn download_model_assets_inner<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    asset_ids: Vec<String>,
+) -> Result<ModelCacheStatus, String> {
+    use tokio::process::Command;
+
+    let root = settings::default_models_root();
+    std::fs::create_dir_all(&root).map_err(|e| format!("creating model cache {root:?}: {e}"))?;
+    let catalog = settings::default_model_assets();
+    let assets = asset_ids
+        .iter()
+        .map(|id| {
+            catalog
+                .iter()
+                .find(|asset| asset.id == id)
+                .copied()
+                .ok_or_else(|| format!("unknown model asset id: {id}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = assets.len();
+
+    let curl = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+
+    for (idx, asset) in assets.iter().enumerate() {
+        let dest = root.join(asset.path);
+        let completed = idx + 1;
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            emit_progress(
+                &app,
+                asset,
+                "skipped",
+                completed,
+                total,
+                0,
+                0,
+                Some("already downloaded".to_string()),
+            );
+            continue;
+        }
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating model dir {parent:?}: {e}"))?;
+        }
+
+        let partial = partial_path(&dest);
+        let _ = std::fs::remove_file(&partial);
+
+        // Fetch content-length first so we can show byte progress.
+        let bytes_total = get_content_length(curl, asset.url).await.unwrap_or(0);
+
+        emit_progress(&app, asset, "downloading", idx, total, 0, bytes_total, None);
+
+        let mut child = Command::new(curl)
+            .args(["-L", "--fail", "--show-error", "--silent", "--output"])
+            .arg(&partial)
+            .arg(asset.url)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("starting curl for {}: {e}", asset.label))?;
+
+        // Take stderr handle before wait() so we can read it after.
+        let mut stderr_handle = child.stderr.take();
+
+        // Poll the partial file size every 400ms and emit byte progress.
+        let poll_partial = partial.clone();
+        let poll_app = app.clone();
+        let poll_asset_id = asset.id.to_string();
+        let poll_asset_label = asset.label.to_string();
+        let poll_asset_path = asset.path.to_string();
+        let poll_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poll_done2 = poll_done.clone();
+
+        tokio::spawn(async move {
+            loop {
+                if poll_done2.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let bytes_downloaded = std::fs::metadata(&poll_partial)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let _ = poll_app.emit(
+                    "voixtin:model-download",
+                    ModelDownloadProgress {
+                        id: poll_asset_id.clone(),
+                        label: poll_asset_label.clone(),
+                        path: poll_asset_path.clone(),
+                        state: "downloading".to_string(),
+                        completed: idx,
+                        total,
+                        message: None,
+                        bytes_downloaded,
+                        bytes_total,
+                    },
+                );
+                tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+            }
+        });
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("waiting for curl ({}) : {e}", asset.label))?;
+
+        poll_done.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        if !status.success() {
+            use tokio::io::AsyncReadExt;
+            let mut stderr_bytes = Vec::new();
+            if let Some(ref mut h) = stderr_handle {
+                let _ = h.read_to_end(&mut stderr_bytes).await;
+            }
+            let detail = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            let message = if detail.is_empty() {
+                format!("curl exited with {status}")
+            } else {
+                detail
+            };
+            emit_progress(
+                &app,
+                asset,
+                "error",
+                idx,
+                total,
+                0,
+                bytes_total,
+                Some(message.clone()),
+            );
+            return Err(format!("download failed for {}: {message}", asset.label));
+        }
+
+        std::fs::rename(&partial, &dest)
+            .map_err(|e| format!("installing downloaded model {dest:?}: {e}"))?;
+
+        let final_bytes = dest.metadata().map(|m| m.len()).unwrap_or(bytes_total);
+        emit_progress(
+            &app,
+            asset,
+            "done",
+            completed,
+            total,
+            final_bytes,
+            final_bytes,
+            None,
+        );
+    }
+
+    Ok(settings::model_cache_status())
+}
+
+fn partial_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".partial");
+    std::path::PathBuf::from(os)
+}
+
+fn emit_progress<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    asset: &settings::DefaultModelAsset,
+    state: &str,
+    completed: usize,
+    total: usize,
+    bytes_downloaded: u64,
+    bytes_total: u64,
+    message: Option<String>,
+) {
+    let _ = app.emit(
+        "voixtin:model-download",
+        ModelDownloadProgress {
+            id: asset.id.to_string(),
+            label: asset.label.to_string(),
+            path: asset.path.to_string(),
+            state: state.to_string(),
+            completed,
+            total,
+            message,
+            bytes_downloaded,
+            bytes_total,
+        },
+    );
 }
 
 // ---- Voice library commands ------------------------------------
@@ -207,7 +497,11 @@ pub fn import_voicebox_profiles(
     engine: VoiceEngineKind,
 ) -> Result<Vec<VoiceManifest>, String> {
     let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
-    Ok(voices::import_voicebox_profiles(&root, &profile_ids, engine))
+    Ok(voices::import_voicebox_profiles(
+        &root,
+        &profile_ids,
+        engine,
+    ))
 }
 
 /// Set (or clear) the active voice id. Persists through `AppSettings`

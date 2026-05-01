@@ -42,8 +42,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     // log writes happen on a dedicated background thread.
     let (file_writer, guard) = match log_dir() {
         Some(dir) => {
-            let appender =
-                tracing_appender::rolling::daily(dir, "voixtin.log");
+            let appender = tracing_appender::rolling::daily(dir, "voixtin.log");
             let (nb, guard) = tracing_appender::non_blocking(appender);
             (Some(nb), Some(guard))
         }
@@ -112,13 +111,9 @@ fn boost_process_priority() {
         // SAFETY: GetCurrentProcess returns a pseudo-handle that's
         // always valid for the calling process; SetPriorityClass is
         // a single FFI call with no aliasing concerns.
-        let ok = unsafe {
-            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)
-        };
+        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
         if ok != 0 {
-            tracing::info!(
-                "voixtin: process priority raised to ABOVE_NORMAL_PRIORITY_CLASS"
-            );
+            tracing::info!("voixtin: process priority raised to ABOVE_NORMAL_PRIORITY_CLASS");
         } else {
             tracing::warn!(
                 "voixtin: SetPriorityClass(ABOVE_NORMAL) failed — process stays at default priority"
@@ -127,9 +122,7 @@ fn boost_process_priority() {
     }
     #[cfg(not(windows))]
     {
-        tracing::debug!(
-            "voixtin: process-priority boost skipped (only implemented on Windows)"
-        );
+        tracing::debug!("voixtin: process-priority boost skipped (only implemented on Windows)");
     }
 }
 
@@ -169,12 +162,9 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 {
                     use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-                    if let Err(e) = apply_vibrancy(
-                        &window,
-                        NSVisualEffectMaterial::HudWindow,
-                        None,
-                        None,
-                    ) {
+                    if let Err(e) =
+                        apply_vibrancy(&window, NSVisualEffectMaterial::HudWindow, None, None)
+                    {
                         log::warn!("apply_vibrancy (macOS) failed: {e}");
                     }
                 }
@@ -214,6 +204,11 @@ fn main() {
             commands::get_settings,
             commands::update_settings,
             commands::list_cached_models,
+            commands::model_cache_status,
+            commands::download_default_models,
+            commands::download_model_assets,
+            commands::delete_model_assets,
+            commands::open_models_dir,
             // Voice library (PR5).
             commands::list_voices,
             commands::add_voice_from_upload,

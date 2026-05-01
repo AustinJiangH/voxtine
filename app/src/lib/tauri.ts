@@ -74,6 +74,7 @@ export type EngineSettings = {
 export type ModelSettings = {
   llm: string;
   stt: string;
+  tts_engine: string;
   tts_kokoro: string;
   tts_piper: string;
   vad: string;
@@ -107,6 +108,7 @@ export type ModelKind =
   | "stt_whisper"
   | "tts_kokoro"
   | "tts_piper"
+  | "tts_chatterbox"
   | "vad"
   | "other";
 
@@ -114,6 +116,36 @@ export type CachedModel = {
   path: string;
   kind: ModelKind;
   size_bytes: number;
+};
+
+export type ModelAssetStatus = {
+  id: string;
+  label: string;
+  path: string;
+  url: string;
+  kind: ModelKind;
+  present: boolean;
+  size_bytes: number | null;
+};
+
+export type ModelCacheStatus = {
+  root: string;
+  required: ModelAssetStatus[];
+  all_present: boolean;
+};
+
+export type ModelDownloadProgress = {
+  id: string;
+  label: string;
+  path: string;
+  state: "downloading" | "skipped" | "done" | "error";
+  completed: number;
+  total: number;
+  message: string | null;
+  /** Bytes received so far (0 when unavailable). */
+  bytesDownloaded: number;
+  /** Total file size from Content-Length (0 when unknown). */
+  bytesTotal: number;
 };
 
 export async function getSettings(): Promise<AppSettings> {
@@ -126,6 +158,38 @@ export async function updateSettings(settings: AppSettings): Promise<void> {
 
 export async function listCachedModels(): Promise<CachedModel[]> {
   return invoke("list_cached_models");
+}
+
+export async function getModelCacheStatus(): Promise<ModelCacheStatus> {
+  return invoke("model_cache_status");
+}
+
+export async function downloadDefaultModels(): Promise<ModelCacheStatus> {
+  return invoke("download_default_models");
+}
+
+export async function downloadModelAssets(
+  assetIds: string[],
+): Promise<ModelCacheStatus> {
+  return invoke("download_model_assets", { assetIds });
+}
+
+export async function deleteModelAssets(
+  assetIds: string[],
+): Promise<ModelCacheStatus> {
+  return invoke("delete_model_assets", { assetIds });
+}
+
+export async function openModelsDir(): Promise<void> {
+  return invoke("open_models_dir");
+}
+
+export async function listenModelDownloadProgress(
+  fn: (p: ModelDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<ModelDownloadProgress>("voixtin:model-download", (e) =>
+    fn(e.payload),
+  );
 }
 
 // ---- Voice library ---------------------------------------------

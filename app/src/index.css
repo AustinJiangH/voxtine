@@ -129,6 +129,13 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background: transparent;
+  user-select: text;
+}
+
+button,
+select,
+[role="button"],
+[data-tauri-drag-region] {
   user-select: none;
 }
 
