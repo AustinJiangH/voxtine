@@ -24,6 +24,13 @@ voixtin-core = { path = "../../core", features = [
     "voicebox-import",
     "mcp",
     "serde",
+    # On non-macOS targets `vpio` is a no-op (the implementation is
+    # cfg'd to `target_os = "macos"`), so always enabling it costs
+    # nothing off-mac and gives Mac builds Apple's hardware AEC + AGC
+    # + noise-suppression Audio Unit. The engine builder's
+    # `auto_audio_io()` picks VPIO automatically when the feature +
+    # target match.
+    "vpio",
 ] }
 tauri = { version = "2.0.0-rc", features = [] }
 serde.workspace = true

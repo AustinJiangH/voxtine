@@ -14,6 +14,8 @@ pub use core::processor::{AudioProcessor, AudioProcessorConfig};
 pub use core::resampler::{Resampler, ResamplingAudioSource};
 pub use io::cpal::{CpalAudioSource, CpalPlaybackSink, PlaybackHandle};
 pub use io::{AudioDriverConfig, AudioSink, AudioSource, PlaybackConfig};
+#[cfg(all(target_os = "macos", feature = "vpio"))]
+pub use io::vpio::{VpioAudioIo, VpioAudioSource, VpioPlaybackHandle};
 pub use vad::{EnergyVad, VadConfig, VadDecision, VadEngine, VadProvider, VadState};
 pub use voice_ux::{FillerConfig, FillerSource, GreetingConfig, GreetingSource};
 

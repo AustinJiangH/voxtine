@@ -315,6 +315,62 @@ where
         Ok(self)
     }
 
+    /// Convenience: wire in macOS Voice Processing I/O (hardware AEC
+    /// + AGC + noise suppression) for both source and sink, sharing
+    /// one AVAudioEngine. The engine's playback flows through the
+    /// same graph as the input tap, so VPIO can subtract it from the
+    /// mic — real barge-in without headphones.
+    ///
+    /// Available only when the `vpio` feature is on AND the build
+    /// target is macOS. The `VpioAudioIo` is stashed on the builder's
+    /// keep-alive list so the AVAudioEngine survives for the engine's
+    /// lifetime.
+    #[cfg(all(target_os = "macos", feature = "vpio"))]
+    pub fn vpio_defaults(self) -> Result<Self> {
+        self.vpio(AudioDriverConfig::default(), PlaybackConfig::default())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "vpio"))]
+    pub fn vpio(mut self, capture: AudioDriverConfig, playback: PlaybackConfig) -> Result<Self> {
+        let io = crate::audio::io::vpio::VpioAudioIo::new(capture, playback)?;
+        let source = io.source();
+        let sink = io.sink();
+        self.source = Some(Box::new(source));
+        self.sink = Some(Arc::new(sink));
+        // Keep VpioAudioIo alive — Drop on it disables VPIO + tears
+        // down the AVAudioEngine. The source/sink hold Arc<EngineState>
+        // so they share the engine but don't own its top-level handle.
+        self.keep_alive.push(Box::new(io));
+        Ok(self)
+    }
+
+    /// Pick the best audio I/O for the current platform + feature
+    /// set. macOS with `vpio` feature on -> [`vpio_defaults`]
+    /// (hardware AEC). Otherwise -> [`cpal_defaults`] (cross-platform
+    /// default, no AEC).
+    ///
+    /// Runtime opt-out: setting `VOIXTIN_DISABLE_VPIO` to `1` or
+    /// `true` (case-insensitive) forces the cpal fallback even on
+    /// macOS. Useful when VPIO is misbehaving on a specific machine
+    /// and you need to verify the rest of the pipeline. Other values
+    /// — including the empty string and `0` / `false` — are ignored,
+    /// so a stale empty entry in a `.env` file doesn't silently
+    /// disable hardware AEC.
+    pub fn auto_audio_io(self) -> Result<Self> {
+        #[cfg(all(target_os = "macos", feature = "vpio"))]
+        {
+            if crate::audio::io::vpio::disabled_via_env() {
+                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+                return self.cpal_defaults();
+            }
+            return self.vpio_defaults();
+        }
+        #[cfg(not(all(target_os = "macos", feature = "vpio")))]
+        {
+            self.cpal_defaults()
+        }
+    }
+
     /// Same as [`cpal`] but lets the caller pick a specific input
     /// device by a case-insensitive name substring (output still uses
     /// default). Primary use case: working around Windows picking a
