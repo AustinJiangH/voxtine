@@ -189,39 +189,54 @@ impl VpioAudioIo {
                 input_rate, input_channels,
             );
 
-            // Build the player. We'll connect it to the main mixer
-            // using the mixer's *actual* output format — with VPIO
-            // enabled the audio I/O unit is strict about format
-            // compatibility on the output side, and a mismatch causes
-            // startAndReturnError to fail with -10875
-            // (kAudioUnitErr_FailedInitialization). Using the mixer's
-            // own format lets AVAudioEngine handle resampling for us
-            // when push_frame schedules buffers at our preferred rate.
+            // VPIO is a single audio unit shared by input AND output.
+            // Both halves must use the same sample rate. Connecting the
+            // player to the main mixer at any other format causes the
+            // unit to fail initialization with -10875
+            // (kAudioUnitErr_FailedInitialization).
+            //
+            // Use the post-VPIO input format for the player→mixer
+            // connection, then expose a separate user-friendly format
+            // (16 kHz mono Float32 by default) for push_frame buffers —
+            // AVAudioEngine will internally resample player buffers to
+            // the connection format before they reach the mixer.
             let player = AVAudioPlayerNode::new();
 
             let completion_rc = RcBlock::new(|| {});
             let completion_ptr: AVAudioNodeCompletionHandler =
                 RcBlock::into_raw(completion_rc).cast();
 
-            // Attach the player; fetching mainMixerNode auto-attaches
-            // the mixer to the output node, which gives the mixer a
-            // format matched to the hardware.
             engine.attachNode(&player);
             let mixer = engine.mainMixerNode();
-            let mixer_format = mixer.outputFormatForBus(0);
-            log::info!(
-                "VPIO: mixer output format = {} Hz, {} ch",
-                mixer_format.sampleRate() as u32,
-                mixer_format.channelCount() as u16,
-            );
-            engine.connect_to_format(&player, &mixer, Some(&mixer_format));
 
-            // Build a separate format for the per-buffer schedules:
-            // we still want push_frame to accept the caller's
-            // preferred rate (16 kHz mono by default) and let
-            // AVAudioPCMBuffer carry samples at that rate. The mixer
-            // will resample on the way to the hardware. Float32
-            // deinterleaved — required by AVAudioPlayerNode.
+            // Build a Float32-deinterleaved version of the input format
+            // for the connection. AVAudioPlayerNode requires that
+            // specific layout regardless of what VPIO returned natively.
+            let connect_format = match AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                input_format.sampleRate(),
+                input_format.channelCount(),
+            ) {
+                Some(fmt) => fmt,
+                None => {
+                    let _ = input_node.setVoiceProcessingEnabled_error(false);
+                    return Err(anyhow!(
+                        "AVAudioFormat init failed for connect format ({} ch)",
+                        input_format.channelCount(),
+                    ));
+                }
+            };
+            log::info!(
+                "VPIO: connecting player→mixer at {} Hz, {} ch (Float32 deinterleaved)",
+                connect_format.sampleRate() as u32,
+                connect_format.channelCount() as u16,
+            );
+            engine.connect_to_format(&player, &mixer, Some(&connect_format));
+
+            // The user-visible playback format is what callers must
+            // produce for push_frame. Buffers scheduled at this format
+            // are resampled by AVAudioEngine to the connect format
+            // above before reaching the mixer.
             let player_format = match AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
                 f64::from(playback_rate),
