@@ -30,9 +30,7 @@
     "targets": "all",
     "icon": ["icons/icon.ico"],
     "macOS": {
-      "infoPlist": {
-        "NSMicrophoneUsageDescription": "Voixtin uses the microphone to capture your voice for speech-to-text."
-      }
+      "infoPlist": "Info.plist"
     }
   }
 }

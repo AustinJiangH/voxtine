@@ -184,6 +184,13 @@ export async function openModelsDir(): Promise<void> {
   return invoke("open_models_dir");
 }
 
+export type MicPermission = "authorized" | "not_determined" | "denied" | "restricted";
+
+/** Checks mic permission. If denied/restricted, automatically opens System Settings. */
+export async function checkMicPermission(): Promise<MicPermission> {
+  return invoke("check_mic_permission");
+}
+
 export async function listenModelDownloadProgress(
   fn: (p: ModelDownloadProgress) => void,
 ): Promise<UnlistenFn> {

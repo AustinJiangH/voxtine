@@ -40,3 +40,47 @@ mod imp;
 
 #[cfg(all(target_os = "macos", feature = "vpio"))]
 pub use imp::{VpioAudioIo, VpioAudioSource, VpioPlaybackHandle};
+
+/// Microphone authorization status on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicPermission {
+    /// User has not been asked yet. The system dialog will appear on
+    /// the next API call that requires mic access.
+    NotDetermined,
+    /// Restricted by parental controls or MDM — cannot be changed.
+    Restricted,
+    /// User explicitly denied access.
+    Denied,
+    /// Mic access is granted.
+    Authorized,
+}
+
+/// Returns the current microphone authorization status by querying
+/// `AVCaptureDevice`. Returns `Authorized` on non-macOS platforms
+/// (no-op — they don't gate mic access the same way).
+#[cfg(all(target_os = "macos", feature = "vpio"))]
+pub fn mic_permission() -> MicPermission {
+    use objc2::runtime::AnyClass;
+    use objc2_foundation::NSString;
+
+    let status: i64 = unsafe {
+        let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+            return MicPermission::Authorized;
+        };
+        // AVMediaTypeAudio = @"soun"
+        let media_type = NSString::from_str("soun");
+        objc2::msg_send![cls, authorizationStatusForMediaType: &*media_type]
+    };
+
+    match status {
+        0 => MicPermission::NotDetermined,
+        1 => MicPermission::Restricted,
+        2 => MicPermission::Denied,
+        _ => MicPermission::Authorized,
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "vpio")))]
+pub fn mic_permission() -> MicPermission {
+    MicPermission::Authorized
+}

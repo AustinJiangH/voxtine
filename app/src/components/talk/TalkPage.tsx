@@ -6,9 +6,10 @@
 //   │              [ MicButton ]               │
 //   └──────────────────────────────────────────┘
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import type { ConversationState } from "../../hooks/useEvents";
+import { checkMicPermission, type MicPermission } from "../../lib/tauri";
 import { VoicePicker } from "../voices/VoicePicker";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
@@ -25,6 +26,19 @@ export function TalkPage() {
     () => deriveMicState(status, partial),
     [status, partial],
   );
+
+  const [micPerm, setMicPerm] = useState<MicPermission | null>(null);
+
+  useEffect(() => {
+    checkMicPermission().then(setMicPerm).catch(() => {});
+  }, []);
+
+  // Re-check when engine errors — could be a fresh denial.
+  useEffect(() => {
+    if (status.kind === "error") {
+      checkMicPermission().then(setMicPerm).catch(() => {});
+    }
+  }, [status.kind]);
 
   const onMicClick = useCallback(async () => {
     if (status.kind === "ready") {
@@ -63,6 +77,29 @@ export function TalkPage() {
       <div className="absolute top-3 right-4 z-10 pointer-events-auto">
         <VoicePicker />
       </div>
+      {(micPerm === "denied" || micPerm === "restricted") && (
+        <div className="mx-4 mt-4 flex items-center gap-3 rounded-[10px] border border-[var(--color-danger)] bg-[var(--color-danger)]/8 px-4 py-3">
+          <div className="flex-1 min-w-0">
+            <p className="m-0 text-[13px] font-medium text-[var(--color-danger)]">
+              Microphone access required
+            </p>
+            <p className="m-0 mt-0.5 text-[12px] text-[var(--color-text-secondary)]">
+              {micPerm === "restricted"
+                ? "Microphone access is restricted by your organisation or parental controls."
+                : "Voixtin needs microphone access to hear you. System Settings has been opened — enable access, then restart the app."}
+            </p>
+          </div>
+          {micPerm === "denied" && (
+            <button
+              onClick={() => checkMicPermission().then(setMicPerm)}
+              className="shrink-0 rounded-[6px] border border-[var(--color-danger)] px-3 py-1.5 text-[11px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger)]/10"
+            >
+              Open Settings
+            </button>
+          )}
+        </div>
+      )}
+
       <ConversationLog
         entries={entries}
         partial={partial}

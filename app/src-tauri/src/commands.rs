@@ -177,6 +177,26 @@ pub async fn download_model_assets<R: tauri::Runtime>(
     download_model_assets_inner(app, asset_ids).await
 }
 
+/// Returns the current mic permission status and, if denied, opens
+/// System Settings to the Microphone privacy pane automatically.
+#[tauri::command]
+pub fn check_mic_permission() -> String {
+    use voixtin_core::audio::io::vpio::{mic_permission, MicPermission};
+    let status = mic_permission();
+    if matches!(status, MicPermission::Denied | MicPermission::Restricted) {
+        // macOS 13+ URL; older macOS falls back to the Security pane.
+        let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    match status {
+        MicPermission::NotDetermined => "not_determined",
+        MicPermission::Restricted => "restricted",
+        MicPermission::Denied => "denied",
+        MicPermission::Authorized => "authorized",
+    }
+    .to_string()
+}
+
 #[tauri::command]
 pub fn open_models_dir() -> Result<(), String> {
     let root = settings::default_models_root();

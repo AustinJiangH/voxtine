@@ -208,6 +208,7 @@ fn main() {
             commands::download_default_models,
             commands::download_model_assets,
             commands::delete_model_assets,
+            commands::check_mic_permission,
             commands::open_models_dir,
             // Voice library (PR5).
             commands::list_voices,
