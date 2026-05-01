@@ -179,6 +179,10 @@ where
     pub fn auto_audio_io(self) -> Result<Self> {
         #[cfg(all(target_os = "macos", feature = "vpio"))]
         {
+            if std::env::var("VOIXTIN_DISABLE_VPIO").is_ok() {
+                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+                return self.cpal_defaults();
+            }
             self.vpio_defaults()
         }
         #[cfg(not(all(target_os = "macos", feature = "vpio")))]

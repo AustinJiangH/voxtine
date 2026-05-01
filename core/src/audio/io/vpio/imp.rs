@@ -555,11 +555,17 @@ unsafe fn main_thread_start(engine: &AVAudioEngine) -> Option<String> {
     unsafe impl Send for Ctx {}
 
     unsafe extern "C" fn do_start(raw: *mut std::ffi::c_void) {
+        log::info!("VPIO: do_start running on main thread");
         let ctx = &mut *(raw as *mut Ctx);
-        // SAFETY: pointer is valid (caller blocks until we return).
         let engine = &*ctx.engine;
-        if let Err(err) = engine.startAndReturnError() {
-            ctx.error = Some(ns_error_str(&err));
+        log::info!("VPIO: about to call engine.startAndReturnError()");
+        match engine.startAndReturnError() {
+            Ok(()) => log::info!("VPIO: startAndReturnError returned Ok"),
+            Err(err) => {
+                let msg = ns_error_str(&err);
+                log::error!("VPIO: startAndReturnError returned Err: {msg}");
+                ctx.error = Some(msg);
+            }
         }
     }
 
@@ -568,11 +574,13 @@ unsafe fn main_thread_start(engine: &AVAudioEngine) -> Option<String> {
         error: None,
     };
 
+    log::info!("VPIO: about to call dispatch_sync_f to main queue");
     dispatch_sync_f(
         &_dispatch_main_q as *const std::ffi::c_void,
         &mut ctx as *mut Ctx as *mut std::ffi::c_void,
         do_start,
     );
+    log::info!("VPIO: dispatch_sync_f returned");
 
     ctx.error
 }

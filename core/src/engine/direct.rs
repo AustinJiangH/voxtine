@@ -352,6 +352,14 @@ where
     pub fn auto_audio_io(self) -> Result<Self> {
         #[cfg(all(target_os = "macos", feature = "vpio"))]
         {
+            // Runtime opt-out for debugging: set VOIXTIN_DISABLE_VPIO=1
+            // to force the cpal fallback even on macOS. Useful when
+            // VPIO is hanging and you need to verify the rest of the
+            // pipeline works.
+            if std::env::var("VOIXTIN_DISABLE_VPIO").is_ok() {
+                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+                return self.cpal_defaults();
+            }
             self.vpio_defaults()
         }
         #[cfg(not(all(target_os = "macos", feature = "vpio")))]
