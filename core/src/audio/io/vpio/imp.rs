@@ -534,10 +534,13 @@ fn ns_error_str(err: &Retained<NSError>) -> String {
 /// from the main thread would deadlock (dispatch_sync to the queue you
 /// are already on).
 unsafe fn main_thread_start(engine: &AVAudioEngine) -> Option<String> {
+    // dispatch_get_main_queue() is a static inline in the SDK headers;
+    // the actual exported symbol is the queue object `_dispatch_main_q`.
+    #[link(name = "System", kind = "dylib")]
     extern "C" {
-        fn dispatch_get_main_queue() -> *mut std::ffi::c_void;
+        static _dispatch_main_q: std::ffi::c_void;
         fn dispatch_sync_f(
-            queue: *mut std::ffi::c_void,
+            queue: *const std::ffi::c_void,
             context: *mut std::ffi::c_void,
             work: unsafe extern "C" fn(*mut std::ffi::c_void),
         );
@@ -566,7 +569,7 @@ unsafe fn main_thread_start(engine: &AVAudioEngine) -> Option<String> {
     };
 
     dispatch_sync_f(
-        dispatch_get_main_queue(),
+        &_dispatch_main_q as *const std::ffi::c_void,
         &mut ctx as *mut Ctx as *mut std::ffi::c_void,
         do_start,
     );
