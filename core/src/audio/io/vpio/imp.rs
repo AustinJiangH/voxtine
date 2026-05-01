@@ -290,6 +290,27 @@ impl AudioSource for VpioAudioSource {
         if self.tap_installed {
             return Ok(());
         }
+
+        // Guard before calling startAndReturnError — on macOS that API
+        // hangs indefinitely when mic access is denied instead of
+        // returning a clean error.
+        match super::mic_permission() {
+            super::MicPermission::Denied => {
+                return Err(anyhow!(
+                    "Microphone access denied. Open System Settings → \
+                     Privacy & Security → Microphone and enable Voixtin, \
+                     then restart the app."
+                ));
+            }
+            super::MicPermission::Restricted => {
+                return Err(anyhow!(
+                    "Microphone access is restricted by your organisation \
+                     or parental controls."
+                ));
+            }
+            _ => {}
+        }
+
         let sample_rate = self.state.input_sample_rate;
         let channels = self.state.input_channels as usize;
 
