@@ -93,6 +93,10 @@ pub struct ModelSettings {
     pub llm: String,
     #[serde(default)]
     pub stt: String,
+    /// Explicit TTS backend selection. Empty preserves the legacy
+    /// auto-pick behavior (Kokoro when present, otherwise Piper).
+    #[serde(default)]
+    pub tts_engine: String,
     #[serde(default)]
     pub tts_kokoro: String,
     #[serde(default)]
@@ -202,11 +206,10 @@ pub fn settings_path() -> Result<PathBuf> {
 /// same root so users see one "voixtin" directory in the platform
 /// app-data location, not two.
 pub fn voixtin_data_dir() -> Result<PathBuf> {
-    let base = dirs::config_dir()
-        .ok_or_else(|| anyhow::anyhow!("no platform config dir available"))?;
+    let base =
+        dirs::config_dir().ok_or_else(|| anyhow::anyhow!("no platform config dir available"))?;
     let dir = base.join("voixtin");
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating voixtin data dir {dir:?}"))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating voixtin data dir {dir:?}"))?;
     Ok(dir)
 }
 
@@ -251,9 +254,7 @@ pub fn load() -> AppSettings {
     // Legacy flat schema. We only attempt this if the new-schema
     // parse failed — keeps the fast path fast.
     if let Ok(legacy) = toml::from_str::<LegacyFlatSettings>(&raw) {
-        log::warn!(
-            "settings: migrating {path:?} from legacy flat schema to nested form"
-        );
+        log::warn!("settings: migrating {path:?} from legacy flat schema to nested form");
         let migrated = AppSettings {
             engine: EngineSettings {
                 greeting: legacy.greeting,
@@ -284,10 +285,8 @@ pub fn load() -> AppSettings {
 /// toast — but disk writes failing is rare on a desktop install.
 pub fn save(settings: &AppSettings) -> Result<()> {
     let path = settings_path()?;
-    let body = toml::to_string_pretty(settings)
-        .context("serializing settings to TOML")?;
-    std::fs::write(&path, body)
-        .with_context(|| format!("writing {path:?}"))?;
+    let body = toml::to_string_pretty(settings).context("serializing settings to TOML")?;
+    std::fs::write(&path, body).with_context(|| format!("writing {path:?}"))?;
     log::info!("settings: saved to {path:?}");
     Ok(())
 }
@@ -313,6 +312,256 @@ pub fn list_cached_models() -> Vec<CachedModel> {
     out
 }
 
+pub fn model_cache_status() -> ModelCacheStatus {
+    let root = default_models_root();
+    let required = default_model_assets()
+        .into_iter()
+        .map(|asset| {
+            let disk_path = root.join(asset.path);
+            ModelAssetStatus {
+                id: asset.id.to_string(),
+                label: asset.label.to_string(),
+                path: asset.path.to_string(),
+                url: asset.url.to_string(),
+                kind: asset.kind,
+                present: disk_path.is_file()
+                    && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false),
+                size_bytes: disk_path.metadata().map(|m| m.len()).ok(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let all_present = required.iter().all(|asset| asset.present);
+    ModelCacheStatus {
+        root: root.to_string_lossy().to_string(),
+        required,
+        all_present,
+    }
+}
+
+pub fn default_models_root() -> PathBuf {
+    if let Some(p) = std::env::var_os("VOIXTIN_MODEL_DIR") {
+        return PathBuf::from(p);
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("voixtin")
+        .join("models")
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelCacheStatus {
+    pub root: String,
+    pub required: Vec<ModelAssetStatus>,
+    pub all_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelAssetStatus {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub url: String,
+    pub kind: ModelKind,
+    pub present: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultModelAsset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub path: &'static str,
+    pub url: &'static str,
+    pub kind: ModelKind,
+}
+
+pub fn default_model_assets() -> Vec<DefaultModelAsset> {
+    vec![
+        DefaultModelAsset {
+            id: "whisper_encoder",
+            label: "Whisper base.en encoder",
+            path: "whisper-base.en/encoder_model.onnx",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model.onnx",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_decoder",
+            label: "Whisper base.en decoder",
+            path: "whisper-base.en/decoder_model.onnx",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model.onnx",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_tokenizer",
+            label: "Whisper base.en tokenizer",
+            path: "whisper-base.en/tokenizer.json",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/tokenizer.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_preprocessor",
+            label: "Whisper base.en preprocessor config",
+            path: "whisper-base.en/preprocessor_config.json",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/preprocessor_config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_config",
+            label: "Whisper base.en config",
+            path: "whisper-base.en/config.json",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_generation_config",
+            label: "Whisper base.en generation config",
+            path: "whisper-base.en/generation_config.json",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/generation_config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "silero_vad",
+            label: "Silero VAD",
+            path: "silero-vad/silero_vad.onnx",
+            url: "https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx",
+            kind: ModelKind::Vad,
+        },
+        DefaultModelAsset {
+            id: "kokoro_model",
+            label: "Kokoro 82M quantized model",
+            path: "kokoro/model_quantized.onnx",
+            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
+            kind: ModelKind::TtsKokoro,
+        },
+        DefaultModelAsset {
+            id: "kokoro_voice_af_heart",
+            label: "Kokoro af_heart voice",
+            path: "kokoro/voices/af_heart.bin",
+            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin",
+            kind: ModelKind::TtsKokoro,
+        },
+        DefaultModelAsset {
+            id: "piper_voice",
+            label: "Piper Ukrainian voice",
+            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
+            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx",
+            kind: ModelKind::TtsPiper,
+        },
+        DefaultModelAsset {
+            id: "piper_voice_config",
+            label: "Piper Ukrainian voice config",
+            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx.json",
+            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx.json",
+            kind: ModelKind::TtsPiper,
+        },
+        DefaultModelAsset {
+            id: "qwen3_4b_gguf",
+            label: "Qwen3 4B Instruct GGUF",
+            path: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            kind: ModelKind::Llm,
+        },
+        DefaultModelAsset {
+            id: "qwen3_8b_gguf",
+            label: "Qwen3 8B Instruct GGUF",
+            path: "llm/Qwen3-8B-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
+            kind: ModelKind::Llm,
+        },
+        DefaultModelAsset {
+            id: "qwen3_30b_a3b_gguf",
+            label: "Qwen3 30B-A3B Instruct GGUF",
+            path: "llm/Qwen3-30B-A3B-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
+            kind: ModelKind::Llm,
+        },
+        DefaultModelAsset {
+            id: "qwen3_32b_gguf",
+            label: "Qwen3 32B Instruct GGUF",
+            path: "llm/Qwen3-32B-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-32B-GGUF/resolve/main/Qwen3-32B-Q4_K_M.gguf",
+            kind: ModelKind::Llm,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_encoder",
+            label: "Whisper large-v3-turbo encoder",
+            path: "whisper-large-v3-turbo/encoder_model.onnx",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/encoder_model_quantized.onnx",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_decoder",
+            label: "Whisper large-v3-turbo decoder",
+            path: "whisper-large-v3-turbo/decoder_model.onnx",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/decoder_model_quantized.onnx",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_tokenizer",
+            label: "Whisper large-v3-turbo tokenizer",
+            path: "whisper-large-v3-turbo/tokenizer.json",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/tokenizer.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_preprocessor",
+            label: "Whisper large-v3-turbo preprocessor config",
+            path: "whisper-large-v3-turbo/preprocessor_config.json",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/preprocessor_config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_config",
+            label: "Whisper large-v3-turbo config",
+            path: "whisper-large-v3-turbo/config.json",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "whisper_ltv_gen_config",
+            label: "Whisper large-v3-turbo generation config",
+            path: "whisper-large-v3-turbo/generation_config.json",
+            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/generation_config.json",
+            kind: ModelKind::SttWhisper,
+        },
+        DefaultModelAsset {
+            id: "chatterbox_embed_tokens",
+            label: "Chatterbox Turbo embed_tokens",
+            path: "chatterbox-turbo-ONNX/embed_tokens.onnx",
+            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/embed_tokens.onnx",
+            kind: ModelKind::TtsChatterbox,
+        },
+        DefaultModelAsset {
+            id: "chatterbox_speech_encoder",
+            label: "Chatterbox Turbo speech_encoder",
+            path: "chatterbox-turbo-ONNX/speech_encoder.onnx",
+            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/speech_encoder.onnx",
+            kind: ModelKind::TtsChatterbox,
+        },
+        DefaultModelAsset {
+            id: "chatterbox_language_model",
+            label: "Chatterbox Turbo language_model",
+            path: "chatterbox-turbo-ONNX/language_model.onnx",
+            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/language_model.onnx",
+            kind: ModelKind::TtsChatterbox,
+        },
+        DefaultModelAsset {
+            id: "chatterbox_conditional_decoder",
+            label: "Chatterbox Turbo conditional_decoder",
+            path: "chatterbox-turbo-ONNX/conditional_decoder.onnx",
+            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/conditional_decoder.onnx",
+            kind: ModelKind::TtsChatterbox,
+        },
+        DefaultModelAsset {
+            id: "chatterbox_tokenizer",
+            label: "Chatterbox Turbo tokenizer",
+            path: "chatterbox-turbo-ONNX/tokenizer.json",
+            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/tokenizer.json",
+            kind: ModelKind::TtsChatterbox,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CachedModel {
     /// Path relative to the cache root, e.g. `"llm/Qwen3-4B.gguf"`.
@@ -332,6 +581,7 @@ pub enum ModelKind {
     SttWhisper,
     TtsKokoro,
     TtsPiper,
+    TtsChatterbox,
     Vad,
     Other,
 }
@@ -343,8 +593,7 @@ fn resolve_models_root() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let base = dirs::cache_dir()?;
-    let dir = base.join("voixtin").join("models");
+    let dir = default_models_root();
     if dir.exists() {
         Some(dir)
     } else {
@@ -405,6 +654,9 @@ fn classify(rel: &str, ext: &str) -> ModelKind {
     }
     if lower.contains("piper") && ext == "onnx" {
         return ModelKind::TtsPiper;
+    }
+    if lower.contains("chatterbox") && (ext == "onnx" || ext == "json") {
+        return ModelKind::TtsChatterbox;
     }
     if lower.contains("silero") && ext == "onnx" {
         return ModelKind::Vad;
