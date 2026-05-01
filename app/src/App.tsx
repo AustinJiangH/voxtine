@@ -16,6 +16,7 @@ import { useState } from "react";
 import { Sidebar, type ViewKey } from "./components/chrome/Sidebar";
 import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
+import { ModelDownloadPage } from "./components/models/ModelDownloadPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
 import { VoicesPage } from "./components/voices/VoicesPage";
@@ -81,6 +82,7 @@ function Shell() {
           {view === "talk" && <TalkPage />}
           {view === "history" && <HistoryPage />}
           {view === "voices" && <VoicesPage />}
+          {view === "models" && <ModelDownloadPage />}
           {view === "settings" && <SettingsPage />}
         </main>
       </div>
