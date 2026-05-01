@@ -7,7 +7,9 @@ Cargo.lock
 /.next
 /dist
 /out
-.env*
+.env
+.env.local
+.env.*.local
 # Vite + TypeScript build artefacts (per-package)
 **/node_modules/
 **/dist/
