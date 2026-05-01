@@ -189,15 +189,39 @@ impl VpioAudioIo {
                 input_rate, input_channels,
             );
 
-            // Build the player + the standard format we'll connect it
-            // to the main mixer with. Standard format = Float32
-            // deinterleaved — what AVAudioPlayerNode prefers, and what
-            // the channel-write paths below assume.
-            //
-            // initStandardFormatWithSampleRate_channels returns nil for
-            // > 2 channels. Disable VPIO first if we hit that path, so
-            // the system audio duck doesn't leak until the engine drops.
+            // Build the player. We'll connect it to the main mixer
+            // using the mixer's *actual* output format — with VPIO
+            // enabled the audio I/O unit is strict about format
+            // compatibility on the output side, and a mismatch causes
+            // startAndReturnError to fail with -10875
+            // (kAudioUnitErr_FailedInitialization). Using the mixer's
+            // own format lets AVAudioEngine handle resampling for us
+            // when push_frame schedules buffers at our preferred rate.
             let player = AVAudioPlayerNode::new();
+
+            let completion_rc = RcBlock::new(|| {});
+            let completion_ptr: AVAudioNodeCompletionHandler =
+                RcBlock::into_raw(completion_rc).cast();
+
+            // Attach the player; fetching mainMixerNode auto-attaches
+            // the mixer to the output node, which gives the mixer a
+            // format matched to the hardware.
+            engine.attachNode(&player);
+            let mixer = engine.mainMixerNode();
+            let mixer_format = mixer.outputFormatForBus(0);
+            log::info!(
+                "VPIO: mixer output format = {} Hz, {} ch",
+                mixer_format.sampleRate() as u32,
+                mixer_format.channelCount() as u16,
+            );
+            engine.connect_to_format(&player, &mixer, Some(&mixer_format));
+
+            // Build a separate format for the per-buffer schedules:
+            // we still want push_frame to accept the caller's
+            // preferred rate (16 kHz mono by default) and let
+            // AVAudioPCMBuffer carry samples at that rate. The mixer
+            // will resample on the way to the hardware. Float32
+            // deinterleaved — required by AVAudioPlayerNode.
             let player_format = match AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
                 f64::from(playback_rate),
@@ -212,22 +236,6 @@ impl VpioAudioIo {
                     ));
                 }
             };
-
-            // Build the shared no-op completion handler exactly once.
-            // `into_raw` transfers ownership of the retain count to the
-            // raw pointer; the block leaks at process exit, which is
-            // the trade for not relying on a per-call Block_copy
-            // assumption inside `scheduleBuffer:completionHandler:`.
-            let completion_rc = RcBlock::new(|| {});
-            let completion_ptr: AVAudioNodeCompletionHandler =
-                RcBlock::into_raw(completion_rc).cast();
-
-            // Attach the player; fetching mainMixerNode auto-attaches
-            // the mixer. Connect player → mixer at our chosen format —
-            // AVAudioEngine handles rate/channel conversion downstream.
-            engine.attachNode(&player);
-            let mixer = engine.mainMixerNode();
-            engine.connect_to_format(&player, &mixer, Some(&player_format));
 
             // prepare() pre-allocates render-thread buffers. Not strictly
             // required but makes the first start cheaper.
