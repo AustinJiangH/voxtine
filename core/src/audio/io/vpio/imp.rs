@@ -354,18 +354,8 @@ impl AudioSource for VpioAudioSource {
         );
 
         unsafe {
-            // installTapOnBus:bufferSize:format:block: with `nil`
-            // format means "use the node's natural (post-VPIO) format".
-            //
-            // `RcBlock::into_raw` transfers ownership of the retain
-            // count to the raw pointer — the block stays alive even
-            // after this function returns, regardless of whether
-            // Apple's installTap implementation `Block_copy`s it.
-            // We accept the small per-start leak (~hundreds of bytes,
-            // typically once per session) in exchange for not having
-            // to track block lifetime separately. `removeTapOnBus`
-            // releases AVAudioEngine's reference; ours stays leaked.
             let block_ptr = RcBlock::into_raw(block).cast();
+            log::info!("VPIO: installing input tap");
             self.state.input_node.installTapOnBus_bufferSize_format_block(
                 0,
                 4096,
@@ -373,10 +363,17 @@ impl AudioSource for VpioAudioSource {
                 block_ptr,
             );
 
-            self.state
-                .engine
-                .startAndReturnError()
-                .map_err(|err| anyhow!("AVAudioEngine start: {}", ns_error_str(&err)))?;
+            // AVAudioEngine.startAndReturnError must run on the main thread.
+            // Calling it from a background thread causes a deadlock because
+            // CoreAudio internally dispatches back to the main queue
+            // synchronously. Use dispatch_sync_f to jump to the main queue
+            // for this single call, blocking the engine thread until done.
+            log::info!("VPIO: dispatching startAndReturnError to main thread");
+            let start_err = main_thread_start(&self.state.engine);
+            if let Some(msg) = start_err {
+                return Err(anyhow!("AVAudioEngine start: {msg}"));
+            }
+            log::info!("VPIO: engine started, calling player.play()");
             self.state.engine_running.store(true, Ordering::SeqCst);
             self.state.player.play();
         }
@@ -529,4 +526,50 @@ impl Flushable for VpioPlaybackHandle {
 
 fn ns_error_str(err: &Retained<NSError>) -> String {
     err.localizedDescription().to_string()
+}
+
+/// Run `AVAudioEngine.startAndReturnError` on the main thread via
+/// `dispatch_sync_f`. Returns `Some(error_string)` on failure, `None`
+/// on success. This MUST be called from a background thread — calling
+/// from the main thread would deadlock (dispatch_sync to the queue you
+/// are already on).
+unsafe fn main_thread_start(engine: &AVAudioEngine) -> Option<String> {
+    extern "C" {
+        fn dispatch_get_main_queue() -> *mut std::ffi::c_void;
+        fn dispatch_sync_f(
+            queue: *mut std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: unsafe extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+
+    struct Ctx {
+        engine: *const AVAudioEngine,
+        error: Option<String>,
+    }
+    // SAFETY: we block until the dispatch completes, so the pointer
+    // stays valid and the result is written before we read it.
+    unsafe impl Send for Ctx {}
+
+    unsafe extern "C" fn do_start(raw: *mut std::ffi::c_void) {
+        let ctx = &mut *(raw as *mut Ctx);
+        // SAFETY: pointer is valid (caller blocks until we return).
+        let engine = &*ctx.engine;
+        if let Err(err) = engine.startAndReturnError() {
+            ctx.error = Some(ns_error_str(&err));
+        }
+    }
+
+    let mut ctx = Ctx {
+        engine: engine as *const AVAudioEngine,
+        error: None,
+    };
+
+    dispatch_sync_f(
+        dispatch_get_main_queue(),
+        &mut ctx as *mut Ctx as *mut std::ffi::c_void,
+        do_start,
+    );
+
+    ctx.error
 }

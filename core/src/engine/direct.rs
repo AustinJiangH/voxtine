@@ -622,7 +622,9 @@ where
 
         // Hand the pipeline its own channel end; the source pushes into it.
         let (audio_tx, audio_rx) = mpsc::channel(64);
+        log::info!("engine: starting audio capture source");
         source.start(audio_tx)?;
+        log::info!("engine: audio capture source started");
 
         let pipeline_task: JoinHandle<Result<()>> = tokio::spawn(pipeline.run_loop(audio_rx));
 
