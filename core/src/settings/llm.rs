@@ -8,6 +8,8 @@
 
 #[cfg(feature = "arch-llama-cpp")]
 use crate::inference::runtimes::llama_cpp::{LlamaCppConfig, LlamaCppEngine, DEFAULT_SEED};
+#[cfg(feature = "llm-mlx")]
+use crate::inference::runtimes::mlx::{MlxConfig, MlxEngine};
 use crate::inference::traits::{
     Capabilities, GenerationRequest, LlmConfig, LlmEvent, LlmProvider, MistralEngine,
 };
@@ -27,8 +29,9 @@ pub enum LlmBackend {
     Mock(MistralEngine),
     #[cfg(feature = "arch-llama-cpp")]
     LlamaCpp(LlamaCppEngine),
+    #[cfg(feature = "llm-mlx")]
+    Mlx(MlxEngine),
     // Future backends slot in the same way:
-    //   #[cfg(feature = "llm-mlx")]       Mlx(MlxEngine),
     //   #[cfg(feature = "llm-openvino")]  OpenVino(OpenVinoEngine),
 }
 
@@ -38,6 +41,8 @@ impl LlmProvider for LlmBackend {
             LlmBackend::Mock(m) => m.capabilities(),
             #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.capabilities(),
+            #[cfg(feature = "llm-mlx")]
+            LlmBackend::Mlx(m) => m.capabilities(),
         }
     }
     fn generate_stream(
@@ -50,6 +55,8 @@ impl LlmProvider for LlmBackend {
             LlmBackend::Mock(m) => m.generate_stream(request, tx, abort_signal),
             #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.generate_stream(request, tx, abort_signal),
+            #[cfg(feature = "llm-mlx")]
+            LlmBackend::Mlx(m) => m.generate_stream(request, tx, abort_signal),
         }
     }
     fn reset_conversation(&mut self) {
@@ -57,6 +64,8 @@ impl LlmProvider for LlmBackend {
             LlmBackend::Mock(m) => m.reset_conversation(),
             #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.reset_conversation(),
+            #[cfg(feature = "llm-mlx")]
+            LlmBackend::Mlx(m) => m.reset_conversation(),
         }
     }
     fn prime(&mut self, request: GenerationRequest) -> Result<()> {
@@ -68,6 +77,8 @@ impl LlmProvider for LlmBackend {
             LlmBackend::Mock(m) => m.prime(request),
             #[cfg(feature = "arch-llama-cpp")]
             LlmBackend::LlamaCpp(l) => l.prime(request),
+            #[cfg(feature = "llm-mlx")]
+            LlmBackend::Mlx(m) => m.prime(request),
         }
     }
 }
@@ -179,7 +190,7 @@ impl LlmSettings {
     ) -> Result<LlmBackend> {
         // `resolver` is only consulted by feature-gated backends;
         // silence the warning on builds that compile none of them.
-        #[cfg(not(feature = "arch-llama-cpp"))]
+        #[cfg(not(any(feature = "arch-llama-cpp", feature = "llm-mlx")))]
         let _ = (resolver, models);
         match self {
             LlmSettings::Mock { n_ctx } => {
@@ -208,10 +219,29 @@ impl LlmSettings {
                 })?;
                 Ok(LlmBackend::LlamaCpp(engine))
             }
+            #[cfg(feature = "llm-mlx")]
+            LlmSettings::Mlx { model } => {
+                // Same `ModelResolver` rules as the GGUF path: explicit
+                // path wins, otherwise fall back to the configured
+                // default. The MLX implementer may want a different
+                // default key on `ModelsSettings` (`llm_mlx_dir`?) once
+                // the wire-up lands; for now we reuse `llm_gguf` so the
+                // settings layer doesn't grow a new field that nothing
+                // reads yet.
+                let resolved = resolve_model_path(resolver, model.as_deref(), &models.llm_gguf)?;
+                let engine = MlxEngine::new(MlxConfig {
+                    model_path: resolved,
+                    ..MlxConfig::default()
+                })?;
+                Ok(LlmBackend::Mlx(engine))
+            }
+            #[cfg(not(feature = "llm-mlx"))]
             LlmSettings::Mlx { .. } => {
                 anyhow::bail!(
-                    "LlmSettings::Mlx is not yet implemented. \
-                     Track the macOS port for the MLX runtime addition."
+                    "LlmSettings::Mlx requires the `llm-mlx` (or umbrella `mlx`) \
+                     Cargo feature. Re-build with `cargo app-mlx` on macOS \
+                     Apple Silicon, or use `LlmSettings::LlamaCpp` for a \
+                     cross-platform LLM backend."
                 );
             }
         }
@@ -225,8 +255,10 @@ impl Default for LlmSettings {
 }
 
 /// Resolve an optional explicit model path; fall back to the
-/// `ModelsSettings` default when `None`.
-#[cfg(feature = "arch-llama-cpp")]
+/// `ModelsSettings` default when `None`. Used by every real LLM
+/// backend (today llama.cpp + the MLX scaffold) so it ungates as
+/// soon as any of them is on.
+#[cfg(any(feature = "arch-llama-cpp", feature = "llm-mlx"))]
 fn resolve_model_path(
     resolver: &ModelResolver,
     explicit: Option<&std::path::Path>,
