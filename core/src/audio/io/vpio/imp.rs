@@ -189,29 +189,38 @@ impl VpioAudioIo {
                 input_rate, input_channels,
             );
 
-            // VPIO is a single audio unit shared by input AND output.
-            // Both halves must use the same sample rate. Connecting the
-            // player to the main mixer at any other format causes the
-            // unit to fail initialization with -10875
-            // (kAudioUnitErr_FailedInitialization).
-            //
-            // Use the post-VPIO input format for the player→mixer
-            // connection, then expose a separate user-friendly format
-            // (16 kHz mono Float32 by default) for push_frame buffers —
-            // AVAudioEngine will internally resample player buffers to
-            // the connection format before they reach the mixer.
+            // Standard formats only support 1-2 channels. If VPIO
+            // returns a multi-channel input (aggregate device, pro audio
+            // interface, virtual device chain), we can't build the
+            // connect format AVAudioPlayerNode requires. Bail with a
+            // clear error and disable VPIO so the duck releases.
+            if input_channels == 0 || input_channels > 2 {
+                let _ = input_node.setVoiceProcessingEnabled_error(false);
+                return Err(anyhow!(
+                    "VPIO returned an unsupported {}-channel input format. \
+                     Switch the system input device to a mono/stereo mic, \
+                     or set VOIXTIN_DISABLE_VPIO=1 to use cpal.",
+                    input_channels,
+                ));
+            }
+
+            log::info!("VPIO: creating AVAudioPlayerNode");
             let player = AVAudioPlayerNode::new();
 
             let completion_rc = RcBlock::new(|| {});
             let completion_ptr: AVAudioNodeCompletionHandler =
                 RcBlock::into_raw(completion_rc).cast();
 
+            log::info!("VPIO: attaching player to engine");
             engine.attachNode(&player);
+            log::info!("VPIO: fetching mainMixerNode (auto-attaches mixer→output)");
             let mixer = engine.mainMixerNode();
+            log::info!("VPIO: mainMixerNode ready");
 
             // Build a Float32-deinterleaved version of the input format
             // for the connection. AVAudioPlayerNode requires that
             // specific layout regardless of what VPIO returned natively.
+            log::info!("VPIO: building connect format ({} Hz, {} ch)", input_rate, input_channels);
             let connect_format = match AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
                 input_format.sampleRate(),
@@ -232,6 +241,7 @@ impl VpioAudioIo {
                 connect_format.channelCount() as u16,
             );
             engine.connect_to_format(&player, &mixer, Some(&connect_format));
+            log::info!("VPIO: player→mixer connected");
 
             // The user-visible playback format is what callers must
             // produce for push_frame. Buffers scheduled at this format
