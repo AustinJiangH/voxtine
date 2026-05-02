@@ -388,16 +388,31 @@ pub fn load() -> AppSettings {
 /// untouched. Idempotent — once the prompt has been refreshed, the
 /// stored value matches `default_system_prompt()` and this returns
 /// false on subsequent loads.
+///
+/// Comparison is on a whitespace-collapsed normalisation of both
+/// sides: trim, then merge any run of whitespace (spaces, tabs,
+/// CR/LF) into a single space. That way an editor reflowing the
+/// prompt across line breaks, or someone normalising their
+/// settings.toml's line endings, doesn't pin them to a stale
+/// default forever just because byte-equality drifted.
 fn refresh_default_system_prompt(settings: &mut AppSettings) -> bool {
-    let current = settings.engine.system_prompt.as_str();
-    if HISTORICAL_DEFAULT_SYSTEM_PROMPTS
+    let current_norm = normalize_prompt(&settings.engine.system_prompt);
+    let matches_past = HISTORICAL_DEFAULT_SYSTEM_PROMPTS
         .iter()
-        .any(|past| *past == current)
-    {
+        .any(|past| normalize_prompt(past) == current_norm);
+    if matches_past {
         settings.engine.system_prompt = default_system_prompt();
         return true;
     }
     false
+}
+
+/// Whitespace-insensitive prompt comparison key. Trims and
+/// collapses every run of ASCII whitespace into a single space.
+/// Used only for "is this prompt one of our historical defaults"
+/// — never persisted, never shown.
+fn normalize_prompt(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Persist settings to disk. Errors propagate so the UI can show a
@@ -408,6 +423,45 @@ pub fn save(settings: &AppSettings) -> Result<()> {
     std::fs::write(&path, body).with_context(|| format!("writing {path:?}"))?;
     log::info!("settings: saved to {path:?}");
     Ok(())
+}
+
+/// Process-wide lock serialising compound read-modify-write
+/// operations against `settings.toml`. Plain `load()` reads don't
+/// take it (they're short and the worst case is reading a slightly
+/// stale snapshot); but every command that does
+/// `load → mutate → save` MUST go through [`modify`] so two
+/// concurrent commands don't drop each other's writes by
+/// interleaving their load/save pairs (e.g. the user double-clicks
+/// "Use voice" and the second `set_active_voice` clobbers the
+/// `tts_engine` write that just landed).
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomic compound update on `settings.toml`. Locks
+/// [`SETTINGS_LOCK`], loads the current settings, hands them to
+/// `f` mutably, and saves the result. The closure may return an
+/// error to abort the update without persisting.
+///
+/// Use this for any command that needs to read-and-then-write the
+/// settings file in a single logical step. Plain `update_settings`
+/// (full replace) and the new `activate_voice` (compound patch)
+/// both route through here so there's exactly one critical section
+/// guarding the on-disk file.
+pub fn modify<F>(f: F) -> Result<AppSettings>
+where
+    F: FnOnce(&mut AppSettings) -> Result<()>,
+{
+    // Poisoned-mutex recovery: a panic inside a previous `modify`
+    // closure poisons the lock, but the on-disk file is still
+    // valid (we never start writing without holding the lock to
+    // completion). Reclaim and continue rather than punish the
+    // next caller for someone else's panic.
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut s = load();
+    f(&mut s)?;
+    save(&s)?;
+    Ok(s)
 }
 
 /// List candidate model files in the platform cache dir. Used by

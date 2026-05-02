@@ -136,7 +136,18 @@ pub fn get_settings() -> AppSettings {
 
 #[tauri::command]
 pub fn update_settings(settings: AppSettings) -> Result<(), String> {
-    settings::save(&settings).map_err(|e| format!("{e:#}"))
+    // Take the settings lock for symmetry with `set_active_voice`
+    // and `activate_voice` — every settings.toml writer goes
+    // through `settings::modify` so a "full replace" save can't
+    // interleave with a compound-update RMW. Throw away the
+    // returned snapshot (we don't need to read it back; the
+    // frontend already has the value it just wrote).
+    settings::modify(|cur| {
+        *cur = settings;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -662,9 +673,67 @@ pub fn import_voicebox_profiles(
 /// wants the change applied immediately.
 #[tauri::command]
 pub fn set_active_voice(id: Option<String>) -> Result<(), String> {
-    let mut s = settings::load();
-    s.active_voice_id = id;
-    settings::save(&s).map_err(|e| format!("{e:#}"))
+    settings::modify(|s| {
+        s.active_voice_id = id;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomic engine-and-voice activation. Sets `models.tts_engine`
+/// and `active_voice_id` together under a single `settings::modify`
+/// critical section so two concurrent activations (rapid
+/// double-click) can't drop one of the writes.
+///
+/// Use this from voice rows — both fields change as a single
+/// observable transition. For engine cards that should NOT touch
+/// the active voice (cloning engines, where the user picked a
+/// voice earlier and we just want to switch which engine reads
+/// it), use [`activate_engine`] instead.
+///
+/// The previous flow was `update_settings → set_active_voice` from
+/// the frontend, two separate Tauri calls each doing their own
+/// load+save. Last-write-wins on the second `save` could clobber
+/// the first call's `tts_engine` write whenever a fresh activation
+/// arrived mid-flight.
+#[tauri::command]
+pub fn activate_voice(
+    tts_engine: String,
+    voice_id: Option<String>,
+) -> Result<(), String> {
+    settings::modify(|s| {
+        s.models.tts_engine = tts_engine;
+        s.active_voice_id = voice_id;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomic engine-only activation. Sets `models.tts_engine` and
+/// optionally clears `active_voice_id` (for non-cloning engines,
+/// where a stale active voice would just confuse the UI).
+///
+/// `clear_voice = true` for Kokoro / Piper (the active voice is
+/// irrelevant; clearing prevents a "ghost" Active badge against an
+/// unrelated cloning voice). `clear_voice = false` for cloning
+/// engines, where the user's previously-picked voice should
+/// persist as the active one.
+#[tauri::command]
+pub fn activate_engine(
+    tts_engine: String,
+    clear_voice: bool,
+) -> Result<(), String> {
+    settings::modify(|s| {
+        s.models.tts_engine = tts_engine;
+        if clear_voice {
+            s.active_voice_id = None;
+        }
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// Convenience getter — `get_settings()` already exposes the field,

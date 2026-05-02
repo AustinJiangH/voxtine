@@ -27,14 +27,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AppSettings,
   ModelCacheStatus,
+  activateEngine,
+  activateVoice,
   deleteVoice as deleteVoiceCmd,
   getActiveVoice,
   getModelCacheStatus,
   getSettings,
   listVoices,
   reinitializeEngine,
-  setActiveVoice,
-  updateSettings,
   type VoiceManifest,
 } from "../../lib/tauri";
 import {
@@ -53,12 +53,13 @@ import { VoiceboxImportModal } from "./VoiceboxImportModal";
 /// via the Models page. Empty array = "no bundle, must be installed
 /// manually" (Sine is a synthetic test backend that needs no
 /// downloads).
-type EngineKey =
-  | "kokoro"
-  | "piper"
-  | "chatterbox"
-  | "chatterbox_multilingual"
-  | "qwen3_tts";
+/// Engines surfaced in the Voices page picker. This is a smaller
+/// set than the engines voixtin-core can run — it lists the ones
+/// the user can actually pick + activate from this UI today.
+/// `chatterbox_multilingual` and `qwen3_tts` are valid backends in
+/// core but have no card here yet (no model bundle in the
+/// catalog); add them back when the bundles ship.
+type EngineKey = "kokoro" | "piper" | "chatterbox";
 
 type EngineCard = {
   key: EngineKey;
@@ -78,10 +79,6 @@ type EngineCard = {
   /// Empty = no bundle (Sine, or engines we ship without a default
   /// model bundle).
   bundleAssetIds: string[];
-  /// Settings patch applied alongside `tts_engine` when the user
-  /// activates this engine — currently only Kokoro needs to point
-  /// at its model file path.
-  modelsPatch: Partial<AppSettings["models"]>;
 };
 
 const ENGINES: EngineCard[] = [
@@ -94,10 +91,6 @@ const ENGINES: EngineCard[] = [
       "High-quality English TTS at moderate CPU cost. Default voice ships in the bundle.",
     cloning: false,
     bundleAssetIds: ["kokoro_model", "kokoro_voice_af_heart"],
-    modelsPatch: {
-      tts_engine: "kokoro",
-      tts_kokoro: "kokoro/model_quantized.onnx",
-    },
   },
   {
     key: "piper",
@@ -108,10 +101,6 @@ const ENGINES: EngineCard[] = [
       "Fast legacy voice path. Lower quality than Kokoro, lighter on weak CPUs.",
     cloning: false,
     bundleAssetIds: ["piper_voice", "piper_voice_config"],
-    modelsPatch: {
-      tts_engine: "piper",
-      tts_piper: "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
-    },
   },
   {
     key: "chatterbox",
@@ -132,7 +121,6 @@ const ENGINES: EngineCard[] = [
       "chatterbox_conditional_decoder_data",
       "chatterbox_tokenizer",
     ],
-    modelsPatch: { tts_engine: "chatterbox" },
   },
 ];
 
@@ -183,24 +171,26 @@ export function VoicesPage() {
 
   const reload = useCallback(() => setReloadKey((n) => n + 1), []);
 
-  // Reinit + persistence for engine activation. The two writes
-  // (settings.toml + active_voice) need to land before reinit so
-  // engine_driver reads the new values.
-  const activateEngine = useCallback(
+  // Engine card activation. Goes through the atomic
+  // `activate_engine` Tauri command so a fast double-click on two
+  // different engine cards can't interleave their writes (the
+  // previous flow did getSettings → updateSettings → setActiveVoice
+  // as three separate commands, each with its own load/save —
+  // last-write-wins on the second `save` would clobber the first
+  // call's `tts_engine` write).
+  const onActivateEngine = useCallback(
     async (engine: EngineCard) => {
       setBusy(`engine:${engine.key}`);
       try {
-        const current = await getSettings();
-        await updateSettings({
-          ...current,
-          models: { ...current.models, ...engine.modelsPatch },
+        // Non-cloning engines (Kokoro / Piper) clear the active
+        // voice — they ignore `active_voice_id` and a leftover
+        // value would show a stale Active badge against an
+        // irrelevant cloning voice. Cloning engines keep whatever
+        // voice the user picked previously.
+        await activateEngine({
+          ttsEngine: engine.ttsEngineValue,
+          clearVoice: !engine.cloning,
         });
-        // Non-cloning engines clear the active voice — Kokoro / Piper
-        // ignore `active_voice_id` and the voice list shouldn't show
-        // a stale "Active" badge against an irrelevant entry.
-        if (!engine.cloning) {
-          await setActiveVoice(null);
-        }
         try {
           await reinitializeEngine();
         } catch (e) {
@@ -217,23 +207,22 @@ export function VoicesPage() {
     [reload],
   );
 
-  // Voice activation: sets BOTH tts_engine (matching the voice's
-  // engine kind) AND active_voice_id, so the engine driver sees a
-  // consistent pair on reinit.
-  const activateVoice = useCallback(
+  // Voice row activation. Single atomic command writes BOTH
+  // `tts_engine` (matching the voice's engine kind) AND
+  // `active_voice_id` so engine_driver sees a consistent pair on
+  // reinit. No interleave window between the two writes.
+  const onActivateVoice = useCallback(
     async (voice: VoiceManifest) => {
       setBusy(voice.id);
       try {
         const engine = ENGINES.find(
           (e) => e.voiceEngineKind === voice.engine,
         );
-        const current = await getSettings();
         const ttsEngineValue = engine?.ttsEngineValue ?? voice.engine;
-        await updateSettings({
-          ...current,
-          models: { ...current.models, tts_engine: ttsEngineValue },
+        await activateVoice({
+          ttsEngine: ttsEngineValue,
+          voiceId: voice.id,
         });
-        await setActiveVoice(voice.id);
         try {
           await reinitializeEngine();
         } catch (e) {
@@ -300,14 +289,14 @@ export function VoicesPage() {
               cache={state.cache}
               activeEngine={state.settings.models.tts_engine}
               busy={busy}
-              onActivate={activateEngine}
+              onActivate={onActivateEngine}
             />
             <CloningVoicesSection
               voices={state.voices}
               activeEngine={state.settings.models.tts_engine}
               activeVoiceId={state.activeId}
               busy={busy}
-              onActivateVoice={activateVoice}
+              onActivateVoice={onActivateVoice}
               onDelete={onDelete}
               onAdd={() => setShowAdd(true)}
               onImport={() => setShowImport(true)}

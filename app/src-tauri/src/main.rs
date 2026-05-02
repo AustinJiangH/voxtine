@@ -216,6 +216,8 @@ fn main() {
             commands::import_from_voicebox,
             commands::import_voicebox_profiles,
             commands::set_active_voice,
+            commands::activate_voice,
+            commands::activate_engine,
             commands::get_active_voice,
         ])
         .on_window_event(|window, event| {

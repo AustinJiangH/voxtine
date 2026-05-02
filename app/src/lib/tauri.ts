@@ -304,6 +304,35 @@ export async function setActiveVoice(id: string | null): Promise<void> {
   return invoke("set_active_voice", { id });
 }
 
+/** Atomic engine + voice activation. Writes `models.tts_engine`
+ *  and `active_voice_id` together under one settings-mutex critical
+ *  section. Use this from voice rows when picking a specific
+ *  cloning voice — both fields change as a single transition. */
+export async function activateVoice(args: {
+  ttsEngine: string;
+  voiceId: string | null;
+}): Promise<void> {
+  return invoke("activate_voice", {
+    ttsEngine: args.ttsEngine,
+    voiceId: args.voiceId,
+  });
+}
+
+/** Atomic engine-only activation. Writes `models.tts_engine` and
+ *  optionally clears `active_voice_id`. Use from engine cards:
+ *  `clearVoice: true` for Kokoro / Piper (drop any stale cloning-
+ *  voice selection), `clearVoice: false` for cloning engines (keep
+ *  the user's previously-picked voice). */
+export async function activateEngine(args: {
+  ttsEngine: string;
+  clearVoice: boolean;
+}): Promise<void> {
+  return invoke("activate_engine", {
+    ttsEngine: args.ttsEngine,
+    clearVoice: args.clearVoice,
+  });
+}
+
 export async function getActiveVoice(): Promise<string | null> {
   return invoke("get_active_voice");
 }
