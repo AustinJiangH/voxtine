@@ -275,7 +275,13 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                         Ok((returned_tts, synth_result)) => {
                             tts = returned_tts;
                             if let Err(e) = synth_result {
-                                log::warn!("tts synth failed: {e}");
+                                // `{e:#}` walks the full anyhow error
+                                // chain — without it we'd see only the
+                                // outermost `with_context` label
+                                // ("ChatterboxTts: build past_key_values.0.key")
+                                // and miss the actual ORT / IO message
+                                // that explains *why* the build failed.
+                                log::warn!("tts synth failed: {e:#}");
                             }
                         }
                         Err(join_err) => {

@@ -8,8 +8,10 @@
 //! every architecture using these helpers gets it for free.
 
 pub mod session;
+pub mod tensor;
 
 pub use session::{build_session, session_factory, validate_inputs};
+pub use tensor::empty_or_filled_f32;
 #[cfg(target_os = "macos")]
 pub(crate) use session::{build_session_with_coreml, CoreMlOptions};
 // `session_factory_with_coreml` is reserved for future

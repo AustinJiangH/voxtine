@@ -628,14 +628,19 @@ impl ChatterboxMtlTts {
             ];
 
             // dev 4: 60 past_key_values tensors (30 layers × {key,value}).
+            // First-step caches are zero-length and ort 2.0.0-rc.12's
+            // `Tensor::from_array` rejects shapes with any dim < 1.
+            // Helper routes those through the allocator-backed ctor.
             for layer in 0..LM_LAYERS {
                 for (slot, kind) in [(0, "key"), (1, "value")].iter() {
                     let i = layer * 2 + *slot as usize;
                     let shape = past_kv_shapes[i].clone();
                     let data = std::mem::take(&mut past_kv_data[i]);
                     let name = format!("past_key_values.{layer}.{kind}");
-                    let tensor = Tensor::from_array((shape, data))
-                        .with_context(|| format!("ChatterboxMtlTts: build {name}"))?;
+                    let tensor = crate::inference::runtimes::onnx::empty_or_filled_f32(
+                        shape, data,
+                    )
+                    .with_context(|| format!("ChatterboxMtlTts: build {name}"))?;
                     named_inputs.push((name.into(), tensor.into()));
                 }
             }

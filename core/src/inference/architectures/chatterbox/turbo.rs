@@ -417,14 +417,25 @@ impl ChatterboxTts {
             // 48 past_key_values tensors. We *move* the buffers into
             // the inputs (taking them out of `past_kv_data`) — each
             // step recomputes them from `present.*` outputs anyway.
+            //
+            // First-step caches are zero-length (shape
+            // `[1, 16, 0, 64]`); `Tensor::from_array` rejects those
+            // in ort 2.0.0-rc.12 (the `to_shape` validator demands
+            // every dim be `>= 1`). The shared
+            // `empty_or_filled_f32` helper falls through to the
+            // allocator-backed `Tensor::new` for the empty case so
+            // the wire-level bytes are identical and the decode
+            // loop doesn't have to special-case the first step.
             for layer in 0..LM_LAYERS {
                 for (slot, kind) in [(0, "key"), (1, "value")].iter() {
                     let i = layer * 2 + *slot as usize;
                     let shape = past_kv_shapes[i].clone();
                     let data = std::mem::take(&mut past_kv_data[i]);
                     let name = format!("past_key_values.{layer}.{kind}");
-                    let tensor = Tensor::from_array((shape, data))
-                        .with_context(|| format!("ChatterboxTts: build {name}"))?;
+                    let tensor = crate::inference::runtimes::onnx::empty_or_filled_f32(
+                        shape, data,
+                    )
+                    .with_context(|| format!("ChatterboxTts: build {name}"))?;
                     named_inputs.push((name.into(), tensor.into()));
                 }
             }
