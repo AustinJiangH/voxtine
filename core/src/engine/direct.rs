@@ -366,24 +366,23 @@ where
     /// (hardware AEC). Otherwise -> [`cpal_defaults`] (cross-platform
     /// default, no AEC).
     ///
-    /// Runtime opt-out: setting `VOIXTIN_DISABLE_VPIO` to `1` or
-    /// `true` (case-insensitive) forces the cpal fallback even on
-    /// macOS. Useful when VPIO is misbehaving on a specific machine
-    /// and you need to verify the rest of the pipeline. Other values
-    /// — including the empty string and `0` / `false` — are ignored,
-    /// so a stale empty entry in a `.env` file doesn't silently
-    /// disable hardware AEC.
-    pub fn auto_audio_io(self) -> Result<Self> {
+    /// `disable_vpio = true` forces the cpal fallback even on macOS.
+    /// Useful when VPIO misbehaves on a specific machine. Replaces
+    /// the historical `VOIXTIN_DISABLE_VPIO` env var; the caller
+    /// (the Tauri app) reads its persisted setting and passes it in
+    /// here so the runtime never reads process env directly.
+    pub fn auto_audio_io(self, disable_vpio: bool) -> Result<Self> {
         #[cfg(all(target_os = "macos", feature = "vpio"))]
         {
-            if crate::audio::io::vpio::disabled_via_env() {
-                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+            if disable_vpio {
+                log::warn!("VPIO disabled via Settings.audio.disable_vpio; using cpal");
                 return self.cpal_defaults();
             }
             return self.vpio_defaults();
         }
         #[cfg(not(all(target_os = "macos", feature = "vpio")))]
         {
+            let _ = disable_vpio;
             self.cpal_defaults()
         }
     }

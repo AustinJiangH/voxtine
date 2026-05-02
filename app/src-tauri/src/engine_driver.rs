@@ -323,13 +323,21 @@ async fn build_and_install<R: tauri::Runtime>(
     let active_voice = resolve_active_voice(&settings);
 
     push!("Configuring backends", 15);
-    let core_settings = build_engine_settings(&paths, active_voice);
+    // Developer escape hatches. Settings file is the source of truth;
+    // the historical env vars (`VOIXTIN_DISABLE_VPIO`,
+    // `VOIXTIN_DISABLE_COREML`) still override when set so existing
+    // CLI workflows / test scripts keep working without code change.
+    let disable_vpio = env_truthy("VOIXTIN_DISABLE_VPIO")
+        .unwrap_or(settings.advanced.disable_vpio);
+    let disable_coreml = env_truthy("VOIXTIN_DISABLE_COREML")
+        .unwrap_or(settings.advanced.disable_coreml);
+    let core_settings = build_engine_settings(&paths, active_voice, disable_coreml);
 
     push!("Loading models (5–15s on cold cache)", 30);
     let mut builder = core_settings
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
-        .auto_audio_io()
+        .auto_audio_io(disable_vpio)
         .map_err(|e| format!("auto_audio_io: {e:#}"))?
         .with_manual_start();
 
@@ -771,7 +779,35 @@ fn resolve_active_voice(
     })
 }
 
-fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice>) -> Settings {
+/// Read a "yes/no" env var the way the engine used to interpret
+/// `VOIXTIN_DISABLE_*` flags: `1` / `true` / `yes` / `on`
+/// (case-insensitive) → `Some(true)`; `0` / `false` / `no` / `off` /
+/// empty → `Some(false)`; unset → `None`. Returning `Option<bool>`
+/// (rather than `bool`) lets the caller distinguish "env explicitly
+/// said off" from "no env override" — only the latter falls back to
+/// the persisted setting.
+fn env_truthy(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        other => {
+            log::warn!(
+                "engine: ignoring unrecognised value for env {key}={other:?}; \
+                 using persisted setting"
+            );
+            None
+        }
+    }
+}
+
+fn build_engine_settings(
+    paths: &ResolvedPaths,
+    active_voice: Option<ActiveVoice>,
+    disable_coreml: bool,
+) -> Settings {
     let vad = VadSettings::Silero {
         model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
@@ -821,6 +857,7 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
             use_gpu: cfg!(target_os = "macos"),
             initial_prompt: None,
             intra_op_threads: None,
+            disable_coreml,
         }
     };
     // GPU layer offload. 99 is "offload everything llama.cpp can"; on

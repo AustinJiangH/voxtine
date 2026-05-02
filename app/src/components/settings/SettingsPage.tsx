@@ -122,6 +122,8 @@ export function SettingsPage() {
     update({ engine: { ...state.draft.engine, ...patch } });
   const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
     update({ mcp: { ...state.draft.mcp, ...patch } });
+  const updateAdvanced = (patch: Partial<AppSettings["advanced"]>) =>
+    update({ advanced: { ...state.draft.advanced, ...patch } });
 
   return (
     <Sheet>
@@ -189,7 +191,75 @@ export function SettingsPage() {
         />
       </Section>
 
+      <DeveloperSection
+        advanced={state.draft.advanced}
+        onChange={updateAdvanced}
+      />
     </Sheet>
+  );
+}
+
+function DeveloperSection({
+  advanced,
+  onChange,
+}: {
+  advanced: AppSettings["advanced"];
+  onChange: (patch: Partial<AppSettings["advanced"]>) => void;
+}) {
+  // Collapsed by default — these toggles are escape hatches for
+  // diagnosing audio / inference oddities, not consumer knobs.
+  // Keeping them out of the main flow stops users wandering in and
+  // disabling hardware acceleration without realising what they
+  // gave up.
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="mb-5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-baseline gap-2 mb-2 text-left"
+      >
+        <span className="text-[12px] uppercase tracking-[0.06em] font-semibold text-[var(--color-text-tertiary)]">
+          Developer
+        </span>
+        <span className="text-[11px] text-[var(--color-text-tertiary)]">
+          {open ? "▾ hide" : "▸ show"}
+        </span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+            Escape hatches for hardware acceleration. Leave off unless
+            you're diagnosing a specific issue. Both flags only affect
+            macOS; on other platforms they're no-ops.
+          </p>
+          <div className="flex items-start gap-3">
+            <Toggle
+              checked={advanced.disable_vpio}
+              onChange={(v) => onChange({ disable_vpio: v })}
+              label="Disable VPIO"
+            />
+            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+              Force the cpal audio backend instead of VPIO (hardware
+              echo cancellation). Use if AVAudioEngine misbehaves on
+              this machine.
+            </p>
+          </div>
+          <div className="flex items-start gap-3">
+            <Toggle
+              checked={advanced.disable_coreml}
+              onChange={(v) => onChange({ disable_coreml: v })}
+              label="Disable CoreML for Whisper-ONNX"
+            />
+            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+              Force the Whisper-ONNX encoder onto the CPU EP instead
+              of CoreML / ANE. No effect on the GGML / whisper.cpp
+              path.
+            </p>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 

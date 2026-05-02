@@ -38,6 +38,13 @@ pub struct AppSettings {
     pub models: ModelSettings,
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Developer-facing escape hatches. These used to be process env
+    /// vars (`VOIXTIN_DISABLE_VPIO`, `VOIXTIN_DISABLE_COREML`) read
+    /// inside `voixtin-core`; promoted to typed settings so the core
+    /// stays free of global environment reads and every runtime
+    /// decision flows from a `Settings` value the app constructs.
+    #[serde(default)]
+    pub advanced: AdvancedSettings,
     /// Currently-selected voice library entry. Set via the
     /// `set_active_voice` Tauri command. The engine driver looks the
     /// id up under `<app_data>/voixtin/voices/<id>/` and feeds the
@@ -100,6 +107,36 @@ pub struct EngineSettings {
     /// spoken.
     #[serde(default = "default_false")]
     pub thinking_enabled: bool,
+}
+
+/// Developer / advanced toggles. Surfaced in a "Developer" section
+/// of the Settings page and also editable directly in
+/// `settings.toml`. Defaults match the historical "everything fast"
+/// behaviour — both flags off — so existing installs see no change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdvancedSettings {
+    /// Force the cpal audio backend on macOS even when the `vpio`
+    /// feature is built in. Useful when AVAudioEngine misbehaves on
+    /// a specific machine (driver bug, exotic interface, etc.) and
+    /// the user needs to fall back to the cross-platform path
+    /// without rebuilding. No-op on non-macOS.
+    #[serde(default = "default_false")]
+    pub disable_vpio: bool,
+    /// Force the Whisper-ONNX encoder onto the CPU EP even when the
+    /// host is macOS. Useful when CoreML EP misbehaves on a specific
+    /// machine. No-op for the GGML / whisper-cpp path (which has its
+    /// own Metal toggle elsewhere).
+    #[serde(default = "default_false")]
+    pub disable_coreml: bool,
+}
+
+impl Default for AdvancedSettings {
+    fn default() -> Self {
+        Self {
+            disable_vpio: false,
+            disable_coreml: false,
+        }
+    }
 }
 
 /// Per-backend model paths. Empty string = "use the built-in
@@ -236,6 +273,7 @@ impl Default for AppSettings {
             engine: EngineSettings::default(),
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            advanced: AdvancedSettings::default(),
             active_voice_id: None,
         }
     }
@@ -325,6 +363,7 @@ pub fn load() -> AppSettings {
             },
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            advanced: AdvancedSettings::default(),
             active_voice_id: None,
         };
         // Persist immediately so the next load takes the fast

@@ -96,10 +96,25 @@ export type McpSettings = {
   servers: McpServer[];
 };
 
+/** Developer / advanced toggles. Replaces the historical
+ *  `VOIXTIN_DISABLE_VPIO` and `VOIXTIN_DISABLE_COREML` env vars with
+ *  typed settings the engine reads on init. Defaults to all-off
+ *  (everything-fast). */
+export type AdvancedSettings = {
+  /** macOS only: force the cpal audio backend instead of VPIO
+   *  (hardware AEC). Useful for diagnosing audio-driver issues. */
+  disable_vpio: boolean;
+  /** macOS only: force the Whisper-ONNX encoder onto the CPU EP
+   *  instead of CoreML / ANE. Useful when CoreML EP misbehaves on a
+   *  specific machine. */
+  disable_coreml: boolean;
+};
+
 export type AppSettings = {
   engine: EngineSettings;
   models: ModelSettings;
   mcp: McpSettings;
+  advanced: AdvancedSettings;
   /** Currently-selected voice id (a key from the voice library). */
   active_voice_id: string | null;
 };

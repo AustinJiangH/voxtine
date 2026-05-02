@@ -121,6 +121,10 @@ pub enum SttSettings {
         /// Cap ORT's intra-op pool. `None` = library default. Wired
         /// by `runtime::ResourceAllocator` via `apply_allocation`.
         intra_op_threads: Option<usize>,
+        /// Force-skip CoreML EP attachment on macOS. See
+        /// [`crate::inference::traits::SttConfig::disable_coreml`].
+        /// Default false (CoreML on when `use_gpu` is also true).
+        disable_coreml: bool,
     },
 }
 
@@ -172,7 +176,8 @@ impl SttSettings {
             SttSettings::WhisperCpp { .. } => Ok(()),
             #[cfg(feature = "arch-whisper-onnx")]
             SttSettings::WhisperOnnx {
-                intra_op_threads, ..
+                intra_op_threads,
+                ..
             } => {
                 use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
@@ -216,6 +221,10 @@ impl SttSettings {
                     // based on `is_final`). Pass None so the field is
                     // populated but unused on this path.
                     intra_op_threads: None,
+                    // disable_coreml is honoured only by the
+                    // ORT/Whisper-ONNX backend on macOS — irrelevant
+                    // here. Ignored.
+                    disable_coreml: false,
                 })?;
                 Ok(SttBackend::WhisperCpp(engine))
             }
@@ -226,6 +235,7 @@ impl SttSettings {
                 use_gpu,
                 initial_prompt,
                 intra_op_threads,
+                disable_coreml,
             } => {
                 let resolved = resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_dir)?;
                 let engine = WhisperOnnxEngine::new(SttConfig {
@@ -234,6 +244,7 @@ impl SttSettings {
                     use_gpu: *use_gpu,
                     initial_prompt: initial_prompt.clone(),
                     intra_op_threads: *intra_op_threads,
+                    disable_coreml: *disable_coreml,
                 })?;
                 Ok(SttBackend::WhisperOnnx(Box::new(engine)))
             }
@@ -302,6 +313,7 @@ mod tests {
             use_gpu: false,
             initial_prompt: None,
             intra_op_threads: None,
+            disable_coreml: false,
         };
         assert!(s.build(&ModelResolver::empty(), &ModelsSettings::default()).is_err());
     }
@@ -315,6 +327,7 @@ mod tests {
             use_gpu: false,
             initial_prompt: None,
             intra_op_threads: None,
+            disable_coreml: false,
         };
         assert!(s.build(&ModelResolver::empty(), &ModelsSettings::default()).is_err());
     }

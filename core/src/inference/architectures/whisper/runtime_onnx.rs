@@ -629,18 +629,15 @@ impl WhisperOnnxEngine {
             );
             let decoder_session = cpu_factory(&decoder_path)?;
 
-            // Runtime escape hatch — set `VOIXTIN_DISABLE_COREML=1`
-            // (or `true`, case-insensitive) to force the encoder onto
-            // the CPU EP without rebuilding. Useful when CoreML EP
-            // misbehaves on a specific machine (older macOS, exotic
-            // device combinations) and the user needs to unblock
-            // themselves while we diagnose.
-            let coreml_disabled_via_env = match std::env::var("VOIXTIN_DISABLE_COREML") {
-                Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"),
-                Err(_) => false,
-            };
-
-            let encoder_session = if config.use_gpu && !coreml_disabled_via_env {
+            // Developer escape hatch — caller flips
+            // `SttConfig::disable_coreml = true` to force the encoder
+            // onto the CPU EP. Useful when CoreML EP misbehaves on a
+            // specific machine (older macOS, exotic device
+            // combinations). The Tauri app surfaces this in the
+            // Developer settings section; the field replaces what
+            // used to be the `VOIXTIN_DISABLE_COREML` env var so
+            // every runtime decision flows from typed settings.
+            let encoder_session = if config.use_gpu && !config.disable_coreml {
                 use crate::inference::runtimes::onnx::CoreMlOptions;
                 let cache_dir = dir.join(".coreml-cache");
                 crate::inference::runtimes::onnx::build_session_with_coreml(
@@ -653,10 +650,10 @@ impl WhisperOnnxEngine {
                     "WhisperOnnxEngine.encoder",
                 )?
             } else {
-                if coreml_disabled_via_env {
+                if config.disable_coreml {
                     log::warn!(
                         "WhisperOnnxEngine: CoreML EP disabled via \
-                         VOIXTIN_DISABLE_COREML; encoder uses CPU EP"
+                         SttConfig.disable_coreml; encoder uses CPU EP"
                     );
                 } else {
                     log::info!(
@@ -1404,7 +1401,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: String::new(),
             sample_rate: 0,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, disable_coreml: false,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1417,7 +1414,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: "definitely/does/not/exist".to_string(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, disable_coreml: false,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1613,7 +1610,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, disable_coreml: false,
             initial_prompt: None,
         };
         let mut engine =
@@ -1677,7 +1674,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, disable_coreml: false,
             initial_prompt: None,
         };
         let mut engine =
@@ -1796,7 +1793,7 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None,
+            use_gpu: false, intra_op_threads: None, disable_coreml: false,
             initial_prompt: None,
         };
         let mut engine = WhisperOnnxEngine::new(cfg).expect("engine constructs");
