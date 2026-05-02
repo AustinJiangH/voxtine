@@ -231,21 +231,39 @@ fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
         ));
     }
     let dir = voice_dir(voices_root, bv.id);
+    // Half-write rollback: if any step after `mkdir` fails, remove
+    // the directory we just created so `has_any_voice` correctly
+    // reports the seeding spot as still-empty next launch — without
+    // this, a partial write would leave an orphan dir, the next
+    // `seed_default_voices` would short-circuit on
+    // `has_any_voice = true` (the orphan), and the user would never
+    // see the bundled voices again.
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("voices: mkdir {dir:?}"))?;
-    std::fs::write(dir.join(AUDIO_FILENAME), bv.audio)
-        .with_context(|| format!("voices: write bundled audio under {dir:?}"))?;
-    let manifest = VoiceManifest {
-        id: bv.id.to_string(),
-        name: bv.name.to_string(),
-        transcript: bv.transcript.to_string(),
-        engine: VoiceEngineKind::Chatterbox,
-        language: Some("en".to_string()),
-        source: VoiceSource::Bundled,
-        created_at: now_iso8601(),
-    };
-    write_manifest(&dir.join(MANIFEST_FILENAME), &manifest)?;
-    Ok(())
+    let result = (|| {
+        std::fs::write(dir.join(AUDIO_FILENAME), bv.audio)
+            .with_context(|| format!("voices: write bundled audio under {dir:?}"))?;
+        let manifest = VoiceManifest {
+            id: bv.id.to_string(),
+            name: bv.name.to_string(),
+            transcript: bv.transcript.to_string(),
+            engine: VoiceEngineKind::Chatterbox,
+            language: Some("en".to_string()),
+            source: VoiceSource::Bundled,
+            created_at: now_iso8601(),
+        };
+        write_manifest(&dir.join(MANIFEST_FILENAME), &manifest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Err(rm_err) = std::fs::remove_dir_all(&dir) {
+            log::warn!(
+                "write_bundled_voice: rollback of partial dir {dir:?} failed: {rm_err}; \
+                 next seed may skip due to orphan directory"
+            );
+        }
+    }
+    result
 }
 
 pub fn list_voices(voices_root: &Path) -> Result<Vec<VoiceManifest>> {
