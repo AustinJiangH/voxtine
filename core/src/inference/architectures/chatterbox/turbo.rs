@@ -122,9 +122,27 @@ impl ChatterboxConfig {
 /// model's output names.
 struct VoiceCache {
     /// `[1, L_audio, 1024]` — the conditioning prefix prepended to
-    /// the text embedding before the LM forward pass.
+    /// the text embedding before the LM forward pass. Named
+    /// `cond_emb` in the upstream Python reference.
     audio_features: Vec<f32>,
     audio_features_len: i64,
+    /// `[1, T_prompt]` — discrete speech tokens corresponding to
+    /// the reference clip. Prepended to the LM-generated tokens
+    /// before they're handed to the conditional decoder. The
+    /// decoder's f0_predictor slices off `T_speaker` frames from
+    /// the encoded speech axis (the prompt-token region) before
+    /// the first Conv; without these prefix tokens the slice runs
+    /// negative and the Conv fails with an opaque
+    /// "Invalid input shape: {0}". See the upstream HF README
+    /// usage example, which constructs the decoder input as
+    /// `concat([prompt_token, generate_tokens[:, 1:-1], silence_tokens], axis=1)`.
+    prompt_tokens: Vec<i64>,
+    /// Cached for a future `prompt_tokens` length validator; the
+    /// runtime currently reads only `prompt_tokens.len()`. Kept on
+    /// the struct so it lines up 1-to-1 with `audio_features_len` /
+    /// `speaker_features_dim`.
+    #[allow(dead_code)]
+    prompt_tokens_len: i64,
     /// `[1, 192]` — CAMPPlus xvector consumed by the decoder.
     speaker_embeddings: Vec<f32>,
     /// `[1, F, 80]` — reference mel consumed by the decoder.
@@ -515,12 +533,16 @@ impl ChatterboxTts {
         Ok(generated)
     }
 
-    /// Build the decoder's `speech_tokens` input. Resemble's reference
-    /// example feeds `concat(generate_tokens[1..], [SILENCE; 3])` —
-    /// no prompt-token prefix, the speech encoder's `audio_tokens`
-    /// output is unused. We follow that.
+    /// Build the decoder's `speech_tokens` input. Per the upstream
+    /// HF README usage example, the input is
+    /// `concat([prompt_token, generate_tokens[1:-1], silence_tokens])`
+    /// — the prompt-token prefix is what the f0_predictor's Conv
+    /// slices off. We strip the LM's seed BOS (so `generated[1..]`
+    /// is the equivalent of Python's `[:, 1:-1]` for the common
+    /// stop-token-terminated case) and append three SILENCE
+    /// tokens, mirroring the reference exactly.
     fn build_decoder_input(&self, generated: &[i64]) -> Vec<i64> {
-        build_decoder_input(generated)
+        build_decoder_input(&self.voice_cache.prompt_tokens, generated)
     }
 
     /// One-shot decode through `conditional_decoder.onnx`. Returns the
@@ -650,19 +672,28 @@ impl TtsProvider for ChatterboxTts {
 // `super::common`).
 // ---------------------------------------------------------------------
 
-/// Build the speech-token sequence handed to the decoder.
+/// Build the speech-token sequence handed to the conditional decoder.
 ///
-/// Strips the seeded BOS (the first entry of `generated`) and tacks
-/// three SILENCE tokens onto the tail — matching the upstream Python
-/// pipeline's `[generate_tokens[1..], 4299, 4299, 4299]` decoder input.
+/// Mirrors the upstream HF README example exactly:
+/// `concat([prompt_token, generate_tokens[:, 1:-1], silence_tokens])`,
+/// where `silence_tokens = [4299, 4299, 4299]`. The prompt-token
+/// prefix is non-optional — the decoder's f0_predictor slices off
+/// `T_speaker` frames from the start of the encoded speech axis,
+/// and without `prompt_token` prepended that slice collapses to
+/// length 0 and the first Conv fails with "Invalid input shape".
+///
+/// `generated[1..]` strips the seeded BOS — equivalent to Python's
+/// `[1:-1]` when the LM stopped on SPEECH_STOP (which our
+/// `run_lm_loop` excludes from `generated` before returning).
 /// Free function so tests exercise the real production code path.
-pub(crate) fn build_decoder_input(generated: &[i64]) -> Vec<i64> {
+pub(crate) fn build_decoder_input(prompt_tokens: &[i64], generated: &[i64]) -> Vec<i64> {
     debug_assert!(
         !generated.is_empty(),
         "build_decoder_input called on empty generated vec; the engine seeds [BOS] before any decode"
     );
     let body = generated.get(1..).unwrap_or(&[]);
-    let mut out = Vec::with_capacity(body.len() + 3);
+    let mut out = Vec::with_capacity(prompt_tokens.len() + body.len() + 3);
+    out.extend_from_slice(prompt_tokens);
     out.extend_from_slice(body);
     out.extend_from_slice(&[SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]);
     out
@@ -689,6 +720,36 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
     let outputs = session
         .run(ort::inputs!["audio_values" => audio_values])
         .context("ChatterboxTts: speech_encoder session run")?;
+
+    // The speech_encoder.onnx graph emits four tensors. Upstream
+    // names them `cond_emb` / `prompt_token` / `speaker_embeddings`
+    // / `speaker_features`; the ONNX export renames `cond_emb` →
+    // `audio_features`. We need ALL FOUR — the original Rust port
+    // dropped `prompt_token` (formerly read as the unused
+    // `audio_tokens` output and discarded), which is the cause of
+    // the "Invalid input shape: {0}" Conv failure in the f0
+    // predictor: that subgraph slices off `T_speaker` frames from
+    // the start of the encoded speech axis, and without
+    // `prompt_token` prepended in the decoder input the slice
+    // collapses to length 0.
+    let pt_value = outputs
+        .get("prompt_token")
+        .or_else(|| outputs.get("audio_tokens")) // back-compat with the older export name
+        .ok_or_else(|| anyhow::anyhow!(
+            "speech_encoder output `prompt_token` (a.k.a. `audio_tokens`) missing"
+        ))?;
+    let (pt_shape, pt_data) = pt_value
+        .try_extract_tensor::<i64>()
+        .context("extract prompt_token")?;
+    let pt_shape: Vec<i64> = pt_shape.as_ref().to_vec();
+    if pt_shape.len() != 2 || pt_shape[0] != 1 {
+        anyhow::bail!(
+            "ChatterboxTts: unexpected prompt_token shape {:?} (want [1, ?])",
+            pt_shape
+        );
+    }
+    let prompt_tokens_len = pt_shape[1];
+    let prompt_tokens: Vec<i64> = pt_data.to_vec();
 
     let af_value = outputs
         .get("audio_features")
@@ -737,13 +798,21 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
 
     log::info!(
         "ChatterboxTts: voice cache built — audio_features=[1, {}, {}], \
-         speaker_embeddings=[1, 192], speaker_features=[1, {}, 80] from \
-         {} samples of reference",
+         prompt_tokens=[1, {}], speaker_embeddings=[1, 192], \
+         speaker_features=[1, {}, 80] from {} samples of reference",
         audio_features_len,
         LM_HIDDEN,
+        prompt_tokens_len,
         speaker_features_dim,
         n
     );
+    if prompt_tokens_len == 0 {
+        anyhow::bail!(
+            "ChatterboxTts: speech_encoder produced 0 prompt_tokens; \
+             reference WAV is too short or silent. The decoder will \
+             fail without a prompt-token prefix."
+        );
+    }
     if audio_features_len == 0 {
         anyhow::bail!(
             "ChatterboxTts: speech_encoder produced 0 audio_features frames; \
@@ -762,6 +831,8 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
     Ok(VoiceCache {
         audio_features: af_data.to_vec(),
         audio_features_len,
+        prompt_tokens,
+        prompt_tokens_len,
         speaker_embeddings: se_data.to_vec(),
         speaker_features: sf_data.to_vec(),
         speaker_features_dim,
@@ -843,20 +914,39 @@ mod tests {
     // ---- decoder input shape ----------------------------------------
 
     #[test]
-    fn decoder_input_strips_bos_and_appends_silence_triple() {
+    fn decoder_input_prepends_prompt_strips_bos_and_appends_silence_triple() {
+        let prompt: [i64; 3] = [11, 22, 33];
         let generated: [i64; 4] = [SPEECH_BOS, 100, 200, 300];
         assert_eq!(
-            build_decoder_input(&generated),
-            vec![100, 200, 300, SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]
+            build_decoder_input(&prompt, &generated),
+            vec![
+                11, 22, 33,
+                100, 200, 300,
+                SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE,
+            ]
         );
     }
 
     #[test]
-    fn decoder_input_with_only_bos_emits_silence_triple() {
+    fn decoder_input_with_only_bos_still_includes_prompt_and_silence() {
+        let prompt: [i64; 2] = [7, 8];
         let generated: [i64; 1] = [SPEECH_BOS];
         assert_eq!(
-            build_decoder_input(&generated),
-            vec![SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]
+            build_decoder_input(&prompt, &generated),
+            vec![7, 8, SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]
+        );
+    }
+
+    #[test]
+    fn decoder_input_with_empty_prompt_is_just_body_plus_silences() {
+        // Sanity: passing an empty prompt is what the previous
+        // (buggy) code used to do. Keep the asserted shape so
+        // regressions where the engine forgets to thread
+        // prompt_tokens through are visible.
+        let generated: [i64; 4] = [SPEECH_BOS, 100, 200, 300];
+        assert_eq!(
+            build_decoder_input(&[], &generated),
+            vec![100, 200, 300, SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]
         );
     }
 
