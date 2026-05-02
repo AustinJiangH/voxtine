@@ -693,15 +693,28 @@ impl ChatterboxMtlTts {
             let mut next_past_data: Vec<Vec<f32>> = Vec::with_capacity(LM_LAYERS * 2);
             for layer in 0..LM_LAYERS {
                 for kind in ["key", "value"] {
-                    let name = format!("present.{layer}.{kind}");
-                    let value = outputs.get(name.as_str()).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "ChatterboxMtlTts: language_model output `{name}` missing"
-                        )
-                    })?;
+                    // Mirror the back-compat lookup in
+                    // chatterbox::turbo: HF's two naming
+                    // conventions for KV-cache outputs are
+                    // `present.{layer}.{kind}` (current export) and
+                    // `present_key_values.{layer}.{kind}` (older
+                    // convention some optimum exports use). Try
+                    // both so a future re-export doesn't break us
+                    // with a generic "output missing".
+                    let primary = format!("present.{layer}.{kind}");
+                    let alt = format!("present_key_values.{layer}.{kind}");
+                    let value = outputs
+                        .get(primary.as_str())
+                        .or_else(|| outputs.get(alt.as_str()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "ChatterboxMtlTts: language_model output \
+                                 `{primary}` (or `{alt}`) missing"
+                            )
+                        })?;
                     let (shape, data) = value
                         .try_extract_tensor::<f32>()
-                        .with_context(|| format!("extract {name}"))?;
+                        .with_context(|| format!("extract {primary}"))?;
                     next_past_shapes.push(shape.as_ref().to_vec());
                     next_past_data.push(data.to_vec());
                 }
