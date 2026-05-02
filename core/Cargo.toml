@@ -116,19 +116,22 @@ llm-openvino = []
 
 # Hardware-acceleration features. voixtin ships two GPU paths today:
 # NVIDIA via CUDA on Linux/Windows, and Apple Silicon via Metal on
-# macOS. Both flow through `llama-cpp-2`'s respective backend
-# features using `?/` weak-dep syntax: `--features cuda` (or
-# `metal`) is a no-op when `arch-llama-cpp` isn't enabled, rather
-# than a hard error. Future ORT-CUDA wiring will add a second entry
-# here once `runtimes/onnx/session.rs` is extracted.
+# macOS. Each feature forwards to BOTH llama-cpp-2 and whisper-rs
+# using `?/` weak-dep syntax: `--features cuda` (or `metal`) is a
+# no-op for whichever crate isn't enabled, rather than a hard
+# error. Without forwarding to whisper-rs, `cargo app-cuda` would
+# accelerate the LLM but leave STT on CPU — same trap on Apple
+# Silicon (Metal) which is target-conditional in the macOS dep
+# block instead.
 #
 # Pair with `n_gpu_layers = 99` on the LLM settings (the engine
 # driver bumps to 99 when either feature is active, see
 # `app/src-tauri/src/engine_driver.rs`). For Apple-side accel of
-# STT/TTS we use ORT's CoreMLExecutionProvider directly — that's
-# target-conditional (macOS always) and unrelated to these flags.
-cuda = ["llama-cpp-2?/cuda"]
-metal = ["llama-cpp-2?/metal"]
+# STT we ALSO use whisper-rs's `coreml` feature for ANE encoder
+# dispatch — that's macOS-target-conditional and unrelated to
+# these flags.
+cuda = ["llama-cpp-2?/cuda", "whisper-rs?/cuda"]
+metal = ["llama-cpp-2?/metal", "whisper-rs?/metal"]
 
 # Voice Processing I/O — Apple's hardware AEC + AGC + noise-suppression
 # Audio Unit (`kAudioUnitSubType_VoiceProcessingIO`), driven via
