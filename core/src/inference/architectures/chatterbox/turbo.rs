@@ -301,6 +301,11 @@ impl ChatterboxTts {
 
         // Stage 4 — decode.
         let speech_tokens = self.build_decoder_input(&generated);
+        log::debug!(
+            "ChatterboxTts: LM produced {} tokens (incl. BOS); decoder input = {} tokens",
+            generated.len(),
+            speech_tokens.len(),
+        );
         let waveform = self.run_decoder(&speech_tokens)?;
 
         let audio_ms = (waveform.len() as f64 * 1000.0 / CHATTERBOX_SAMPLE_RATE as f64) as u64;
@@ -522,6 +527,35 @@ impl ChatterboxTts {
     /// 24 kHz mono waveform.
     fn run_decoder(&mut self, speech_tokens: &[i64]) -> Result<Vec<f32>> {
         let n_tokens = speech_tokens.len() as i64;
+        let speaker_features_dim = self.voice_cache.speaker_features_dim;
+
+        // Pre-flight every input shape — the upstream conditional
+        // decoder happily reaches its f0_predictor's Conv with a
+        // zero-anywhere shape and surfaces an opaque
+        // "Invalid input shape: {0}" instead of pointing at which
+        // input was wrong. Catch the empty cases here so the error
+        // names the actual culprit (and tells the user what to do).
+        if n_tokens == 0 {
+            anyhow::bail!(
+                "ChatterboxTts: refusing to decode 0 speech tokens — \
+                 the LM loop returned no tokens for this chunk"
+            );
+        }
+        if speaker_features_dim == 0 {
+            anyhow::bail!(
+                "ChatterboxTts: voice cache has 0 speaker_features frames \
+                 ({:?}); the reference recording produced no usable features. \
+                 Try a longer / cleaner reference clip.",
+                self.voice_cache.speaker_features.len()
+            );
+        }
+        log::debug!(
+            "ChatterboxTts: decode inputs — speech_tokens=[1, {}], \
+             speaker_embeddings=[1, 192], speaker_features=[1, {}, 80]",
+            n_tokens,
+            speaker_features_dim
+        );
+
         let speech_tokens_tensor = Tensor::from_array(([1_i64, n_tokens], speech_tokens.to_vec()))
             .context("ChatterboxTts: build conditional_decoder speech_tokens")?;
 
@@ -531,7 +565,6 @@ impl ChatterboxTts {
         ))
         .context("ChatterboxTts: build conditional_decoder speaker_embeddings")?;
 
-        let speaker_features_dim = self.voice_cache.speaker_features_dim;
         let speaker_features = Tensor::from_array((
             [1_i64, speaker_features_dim, 80_i64],
             self.voice_cache.speaker_features.clone(),
@@ -701,6 +734,30 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
         );
     }
     let speaker_features_dim = sf_shape[1];
+
+    log::info!(
+        "ChatterboxTts: voice cache built — audio_features=[1, {}, {}], \
+         speaker_embeddings=[1, 192], speaker_features=[1, {}, 80] from \
+         {} samples of reference",
+        audio_features_len,
+        LM_HIDDEN,
+        speaker_features_dim,
+        n
+    );
+    if audio_features_len == 0 {
+        anyhow::bail!(
+            "ChatterboxTts: speech_encoder produced 0 audio_features frames; \
+             reference WAV is too short or silent. Use a 5+ second reference."
+        );
+    }
+    if speaker_features_dim == 0 {
+        anyhow::bail!(
+            "ChatterboxTts: speech_encoder produced 0 speaker_features frames \
+             from a {}-sample reference. Reference may be silent or below the \
+             encoder's minimum length.",
+            n
+        );
+    }
 
     Ok(VoiceCache {
         audio_features: af_data.to_vec(),
