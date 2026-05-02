@@ -366,7 +366,14 @@ pub struct SentenceAccumulator {
 
 /// Hard sentence terminators. A flush at one of these is unconditional
 /// once the buffer past the boundary clears `MIN_LEN_TERMINAL`.
-const FLUSH_TERMINAL: &[char] = &['.', '!', '?', '\n'];
+///
+/// `\n` is deliberately NOT a terminator: this accumulator feeds the
+/// TTS path, and models routinely soft-wrap long sentences mid-line
+/// in their plaintext output. A mid-sentence newline split becomes
+/// two TTS calls and an audible gap. Newlines are stripped on push
+/// (replaced with a space) so any remaining word boundaries survive
+/// while the formatting-only cue disappears.
+const FLUSH_TERMINAL: &[char] = &['.', '!', '?'];
 /// Soft clause boundaries. Flush only if we haven't flushed at a
 /// hard terminator already AND the buffer past the boundary clears
 /// `MIN_LEN_SOFT`. Lets phrases like "Sure," ship to TTS without
@@ -402,7 +409,18 @@ impl SentenceAccumulator {
     /// largest contributor to per-response latency on the live path.
     /// See [[2026-04-26 Per-Response Streaming Latency]].
     pub fn push(&mut self, token: &str) -> Option<String> {
-        self.buf.push_str(token);
+        // Strip newlines as we accumulate. They're formatting cues
+        // for the UI text bubble (which sees `LlmEvent::Token` raw)
+        // but pure noise for the TTS path. Replacing with a space
+        // preserves word boundaries; collapsing runs would be
+        // gratuitous.
+        for ch in token.chars() {
+            if matches!(ch, '\n' | '\r') {
+                self.buf.push(' ');
+            } else {
+                self.buf.push(ch);
+            }
+        }
         let cut = Self::find_flush_point(&self.buf)?;
         let sentence: String = self.buf.drain(..cut).collect();
         let trimmed = sentence.trim().to_string();
@@ -630,11 +648,27 @@ mod tests {
     }
 
     #[test]
-    fn sentence_accumulator_flushes_on_newline() {
+    fn sentence_accumulator_does_not_flush_on_newline() {
+        // Newlines are formatting noise for TTS: a mid-sentence
+        // soft-wrap from the model used to flush here and produce
+        // two TTS calls (audible gap). The accumulator now treats
+        // `\n` as a space and waits for a real terminator.
+        let mut acc = SentenceAccumulator::new();
+        assert!(acc.push("Dolphins use them while digging\nin").is_none());
+        assert_eq!(
+            acc.push(" the sand.").as_deref(),
+            Some("Dolphins use them while digging in the sand."),
+        );
+    }
+
+    #[test]
+    fn sentence_accumulator_flushes_on_terminator_after_newline() {
+        // A `\n` followed by a terminator still flushes — the `.`
+        // (or `!`/`?`) is what triggers, the newline is just a space.
         let mut acc = SentenceAccumulator::new();
         assert_eq!(
-            acc.push("Line one\n").as_deref(),
-            Some("Line one"),
+            acc.push("Line one\nstill the same sentence.").as_deref(),
+            Some("Line one still the same sentence."),
         );
     }
 
