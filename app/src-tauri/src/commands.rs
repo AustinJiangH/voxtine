@@ -576,10 +576,16 @@ fn emit_progress<R: tauri::Runtime>(
 // State — it's cheap (a few `dirs::config_dir` lookups) and keeps the
 // command bodies small.
 
-/// List every voice in the local library, newest-first.
+/// List every voice in the local library, newest-first. Lazily
+/// seeds the bundled default voices on first call when the voices
+/// directory is empty — so a fresh install gets working Chatterbox
+/// references without the user having to upload anything. The seed
+/// is a no-op once any voice exists on disk, so the cost is one
+/// `read_dir` per call after that.
 #[tauri::command]
 pub fn list_voices() -> Result<Vec<VoiceManifest>, String> {
     let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    voices::seed_default_voices(&root);
     voices::list_voices(&root).map_err(|e| format!("{e:#}"))
 }
 

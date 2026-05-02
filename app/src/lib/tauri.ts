@@ -234,7 +234,8 @@ export type VoiceEngineKind =
 
 export type VoiceSource =
   | { kind: "uploaded" }
-  | { kind: "imported_voicebox"; profile_id: string };
+  | { kind: "imported_voicebox"; profile_id: string }
+  | { kind: "bundled" };
 
 export type VoiceManifest = {
   id: string;

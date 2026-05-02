@@ -538,7 +538,11 @@ function VoiceRow({
   onDelete: () => void;
 }) {
   const sourceLabel =
-    voice.source.kind === "uploaded" ? "Uploaded" : "Voicebox";
+    voice.source.kind === "uploaded"
+      ? "Uploaded"
+      : voice.source.kind === "imported_voicebox"
+        ? "Voicebox"
+        : "Bundled";
   return (
     <div
       className={`p-3 rounded-[12px] border bg-[var(--color-surface-0)] flex items-center gap-3 ${
