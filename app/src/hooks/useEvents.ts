@@ -17,6 +17,7 @@ import {
 export type EntryRole =
   | "user_partial"
   | "user_final"
+  | "assistant_thinking"
   | "assistant_streaming"
   | "assistant_sentence"
   | "tool_call"
@@ -136,6 +137,42 @@ function reduce(state: ConversationState, ev: EngineEvent): ConversationState {
             text,
             at: numberOr(ev.at),
             meta: { turn_id: turnId, source: "engine" },
+          },
+        ],
+      };
+    }
+
+    case "llm_thinking_delta": {
+      // Reasoning text streams from the LLM before its final answer
+      // (Qwen3 <think>...</think> blocks). Render in a separate
+      // muted bubble so the user can see the model's reasoning
+      // without it being mistaken for the answer. TTS skips it
+      // entirely on the engine side, so this is UI-only.
+      const text = stringOr(ev.text);
+      if (!text) return state;
+      const turnId = numberOr(ev.turn_id, 0);
+      const last = state.entries[state.entries.length - 1];
+      if (
+        last &&
+        last.role === "assistant_thinking" &&
+        sameTurn(last.meta, turnId)
+      ) {
+        const updated = { ...last, text: last.text + text };
+        return {
+          ...state,
+          entries: [...state.entries.slice(0, -1), updated],
+        };
+      }
+      return {
+        ...state,
+        entries: [
+          ...state.entries,
+          {
+            id: id(),
+            role: "assistant_thinking",
+            text,
+            at: numberOr(ev.at),
+            meta: { turn_id: turnId },
           },
         ],
       };

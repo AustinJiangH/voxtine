@@ -175,6 +175,14 @@ impl<L: LlmProvider + Send + 'static> Brain for LlmBrain<L> {
                         // A tool-aware brain would subclass or compose
                         // this to handle calls inline.
                     }
+                    LlmEvent::ThinkingDelta(_) => {
+                        // Agent-mode brain: reasoning content is
+                        // pipeline-handled in Direct mode. The Agent
+                        // path is a simpler text-channel interface,
+                        // so we drop reasoning here. Models that need
+                        // to surface reasoning through Agent mode
+                        // would compose / subclass `LlmBrain`.
+                    }
                     LlmEvent::PromptProcessed { .. } => {
                         // Agent-mode doesn't surface KV-reuse metrics
                         // to the pipeline (TurnMetrics comes from the

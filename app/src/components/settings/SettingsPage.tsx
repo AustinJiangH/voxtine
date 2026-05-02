@@ -165,6 +165,17 @@ export function SettingsPage() {
       </Section>
 
       <Section
+        label="Thinking mode"
+        hint="When enabled, reasoning-capable models (Qwen3, etc.) emit a private reasoning step before their reply. Adds latency; reasoning is rendered in a separate bubble and never spoken."
+      >
+        <Toggle
+          checked={state.draft.engine.thinking_enabled}
+          onChange={(v) => updateEngine({ thinking_enabled: v })}
+          label={state.draft.engine.thinking_enabled ? "Enabled" : "Disabled"}
+        />
+      </Section>
+
+      <Section
         label="Models"
         hint="Empty = use the env var or built-in default. Picker lists files found in the platform cache dir (typically ~/.cache/voixtin/models)."
       >

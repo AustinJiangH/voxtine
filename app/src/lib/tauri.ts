@@ -69,6 +69,7 @@ export type EngineSettings = {
   greeting: string;
   system_prompt: string;
   filler_enabled: boolean;
+  thinking_enabled: boolean;
 };
 
 export type ModelSettings = {

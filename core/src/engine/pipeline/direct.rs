@@ -145,6 +145,17 @@ pub enum PipelineEvent {
         at: Instant,
         turn_id: u64,
     },
+    /// Reasoning content from the LLM's `<think>...</think>` block.
+    /// Only emitted when the request had `enable_thinking: true`.
+    /// Goes to the UI in a separate chat bubble; never reaches TTS
+    /// (the synth worker filters this out — and the LLM runtime
+    /// doesn't run reasoning content through the sentence
+    /// accumulator that the TTS pipeline subscribes to anyway).
+    LlmThinkingDelta {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
     /// LLM emitted a tool call request. Subscribers (typically the
     /// agent handler) are expected to dispatch the tool and re-launch
     /// generation with the result appended as `Message::tool(...)`.
@@ -908,6 +919,21 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                             turn_id,
                         }
                     }
+                    LlmEvent::ThinkingDelta(t) => {
+                        // Reasoning content. Forwarded to the UI for
+                        // rendering in a separate bubble; deliberately
+                        // NOT appended to `assistant_text_so_far`
+                        // (which becomes the assistant message
+                        // committed to history) and NOT counted as
+                        // first-token / first-sentence (those gate
+                        // the user-perceived response). Reasoning is
+                        // a UI-only side channel.
+                        PipelineEvent::LlmThinkingDelta {
+                            text: t.text,
+                            at: t.emitted_at,
+                            turn_id,
+                        }
+                    }
                     LlmEvent::Finished { reason } => {
                         // Tool dispatch hand-off. Only when this is a
                         // tool-call pause, there are outstanding calls,
@@ -1656,6 +1682,11 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
         LlmEvent::ToolCall(call) => Some(PipelineEvent::LlmToolCall {
             call,
             at: Instant::now(),
+            turn_id,
+        }),
+        LlmEvent::ThinkingDelta(t) => Some(PipelineEvent::LlmThinkingDelta {
+            text: t.text,
+            at: t.emitted_at,
             turn_id,
         }),
         // PromptProcessed is pipeline-internal metadata — captured into

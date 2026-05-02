@@ -62,12 +62,14 @@
 // token stream today; graduates to a more central location once a
 // second backend needs it.
 pub(crate) mod tool_call_parser;
+pub(crate) mod think_parser;
 
 use crate::inference::traits::{
     Capabilities, FinishReason, GenerationRequest, LlmEvent, LlmProvider, Role,
     SamplingParams, SentenceAccumulator,
 };
 use tool_call_parser::{ParsedEvent, ToolCallParser};
+use think_parser::{ParsedEvent as ThinkEvent, ThinkParser};
 use crate::media::TokenFrame;
 use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
@@ -846,65 +848,124 @@ fn inference_body(
     // chat-template scaffolding) flows through unchanged. See
     // [`tool_call_parser`] for the contract.
     let mut tc_parser = ToolCallParser::new();
+    // Reasoning-block splitter. Runs BEFORE the tool-call parser:
+    // text inside `<think>...</think>` becomes `ThinkingDelta`
+    // events (UI-only — TTS skips them, sentence accumulator
+    // never sees them, tool-call parser never sees them).
+    // Everything outside reasoning blocks flows into the
+    // tool-call parser as before. Active regardless of
+    // `request.enable_thinking` — when suppression is on the
+    // model usually doesn't emit `<think>` blocks, but a
+    // misbehaving model would otherwise leak reasoning into
+    // TTS; this catches that case too.
+    let mut think_parser = ThinkParser::new();
     // `n_cur` is the absolute KV-cache position of the NEXT token to
     // be decoded. After step 4 we've written positions `[0, stored.len())`.
     let mut n_cur: i32 = stored.len() as i32;
     let mut emitted: usize = 0;
     let mut first_token_at: Option<std::time::Instant> = None;
 
-    // Helper: push one batch of `ParsedEvent`s out to the consumer.
-    // Returns `Err(())` if the consumer hung up (forces the outer loop
-    // to break with EndOfStream so the worker stays consistent).
-    let forward_events = |events: Vec<ParsedEvent>,
-                           tx: &mpsc::Sender<LlmEvent>,
-                           acc: &mut SentenceAccumulator,
-                           first_token_at: &mut Option<std::time::Instant>|
-     -> Result<(), ()> {
-        for ev in events {
-            match ev {
-                ParsedEvent::Text(text) => {
-                    if text.is_empty() {
-                        continue;
+    // Helper: forward a batch of `ParsedEvent`s (already through
+    // tool-call parsing) out to the consumer.
+    // Returns `Err(())` if the consumer hung up (forces the outer
+    // loop to break with EndOfStream so the worker stays consistent).
+    let forward_tc_events =
+        |events: Vec<ParsedEvent>,
+         tx: &mpsc::Sender<LlmEvent>,
+         acc: &mut SentenceAccumulator,
+         first_token_at: &mut Option<std::time::Instant>|
+         -> Result<(), ()> {
+            for ev in events {
+                match ev {
+                    ParsedEvent::Text(text) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if first_token_at.is_none() {
+                            *first_token_at = Some(std::time::Instant::now());
+                        }
+                        if tx
+                            .blocking_send(LlmEvent::Token(TokenFrame::now(text.clone())))
+                            .is_err()
+                        {
+                            return Err(());
+                        }
+                        if let Some(sentence) = acc.push(&text) {
+                            let _ = tx.blocking_send(LlmEvent::SentenceBoundary(
+                                TokenFrame::now(sentence),
+                            ));
+                        }
                     }
-                    if first_token_at.is_none() {
-                        *first_token_at = Some(std::time::Instant::now());
-                    }
-                    if tx
-                        .blocking_send(LlmEvent::Token(TokenFrame::now(text.clone())))
-                        .is_err()
-                    {
-                        return Err(());
-                    }
-                    if let Some(sentence) = acc.push(&text) {
-                        let _ = tx
-                            .blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)));
-                    }
-                }
-                ParsedEvent::ToolCall(call) => {
-                    // Tool calls are pipeline events, not TTS-bound
-                    // text — they must NOT pass through the sentence
-                    // accumulator. Forward as-is; the caller's
-                    // dispatcher routes them to the configured
-                    // backend (MCP server, Brain, etc.).
-                    if tx.blocking_send(LlmEvent::ToolCall(call)).is_err() {
-                        return Err(());
+                    ParsedEvent::ToolCall(call) => {
+                        // Tool calls are pipeline events, not
+                        // TTS-bound text — they must NOT pass
+                        // through the sentence accumulator. Forward
+                        // as-is; the caller's dispatcher routes
+                        // them to the configured backend.
+                        if tx.blocking_send(LlmEvent::ToolCall(call)).is_err() {
+                            return Err(());
+                        }
                     }
                 }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
+
+    // Helper: pipe a batch of `ThinkEvent`s through the
+    // tool-call parser (for Answer text) or emit them directly as
+    // `ThinkingDelta` (for Reasoning text). Reasoning content
+    // bypasses the sentence accumulator AND the tool-call parser.
+    let forward_think_events =
+        |events: Vec<ThinkEvent>,
+         tc_parser: &mut ToolCallParser,
+         tx: &mpsc::Sender<LlmEvent>,
+         acc: &mut SentenceAccumulator,
+         first_token_at: &mut Option<std::time::Instant>|
+         -> Result<(), ()> {
+            for ev in events {
+                match ev {
+                    ThinkEvent::Reasoning(text) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if first_token_at.is_none() {
+                            *first_token_at = Some(std::time::Instant::now());
+                        }
+                        if tx
+                            .blocking_send(LlmEvent::ThinkingDelta(TokenFrame::now(text)))
+                            .is_err()
+                        {
+                            return Err(());
+                        }
+                    }
+                    ThinkEvent::Answer(text) => {
+                        let tc_events = tc_parser.push(&text);
+                        forward_tc_events(tc_events, tx, acc, first_token_at)?;
+                    }
+                }
+            }
+            Ok(())
+        };
 
     let finish_reason = loop {
         if abort.load(Ordering::Relaxed) {
             break FinishReason::Aborted;
         }
         if emitted >= max_tokens {
-            // Drain any text held back by the parser (and any
-            // never-closed marker, which the parser surfaces as raw
-            // text on flush) before returning so it isn't lost.
-            let tail_events = tc_parser.flush();
-            let _ = forward_events(tail_events, tx, &mut acc, &mut first_token_at);
+            // Drain any text held back by the parsers before
+            // returning so it isn't lost. Order: think_parser
+            // first (its output feeds the tc_parser), then
+            // tc_parser, then sentence accumulator.
+            let think_tail = think_parser.flush();
+            let _ = forward_think_events(
+                think_tail,
+                &mut tc_parser,
+                tx,
+                &mut acc,
+                &mut first_token_at,
+            );
+            let tc_tail = tc_parser.flush();
+            let _ = forward_tc_events(tc_tail, tx, &mut acc, &mut first_token_at);
             if let Some(tail) = acc.flush() {
                 let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)));
             }
@@ -919,12 +980,18 @@ fn inference_body(
         sampler.accept(token);
 
         if model.is_eog_token(token) {
-            // Drain the parser's held-back text (and any never-closed
-            // marker — the parser surfaces it as raw text on flush so
-            // the consumer sees what the model actually produced) and
-            // the sentence accumulator's tail before returning.
-            let tail_events = tc_parser.flush();
-            let _ = forward_events(tail_events, tx, &mut acc, &mut first_token_at);
+            // Drain held-back text from both parsers + the sentence
+            // accumulator before returning.
+            let think_tail = think_parser.flush();
+            let _ = forward_think_events(
+                think_tail,
+                &mut tc_parser,
+                tx,
+                &mut acc,
+                &mut first_token_at,
+            );
+            let tc_tail = tc_parser.flush();
+            let _ = forward_tc_events(tc_tail, tx, &mut acc, &mut first_token_at);
             if let Some(tail) = acc.flush() {
                 let _ = tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(tail)));
             }
@@ -948,11 +1015,24 @@ fn inference_body(
         };
 
         if !piece.is_empty() {
-            // Run through the marker parser. The parser may yield
-            // zero, one, or many events for a single piece (a piece
-            // can contain text + a complete marker + more text).
-            let events = tc_parser.push(&piece);
-            if forward_events(events, tx, &mut acc, &mut first_token_at).is_err() {
+            // Two-stage parsing on each piece:
+            //   1. think_parser splits Reasoning vs Answer chunks.
+            //      Reasoning emits as ThinkingDelta directly, never
+            //      reaching the tool-call parser or sentence
+            //      accumulator. Answer chunks pass through to (2).
+            //   2. tc_parser pulls `<tool_call>{...}</tool_call>`
+            //      markers out of Answer text; the rest emits as
+            //      Token events + sentence-boundary events.
+            let think_events = think_parser.push(&piece);
+            if forward_think_events(
+                think_events,
+                &mut tc_parser,
+                tx,
+                &mut acc,
+                &mut first_token_at,
+            )
+            .is_err()
+            {
                 // Consumer hung up. Same exit path as the original
                 // `LlmEvent::Token` failure — the context is still
                 // consistent because the sampled token has been
@@ -1428,6 +1508,7 @@ mod tests {
                     parameters_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#.into(),
                 },
             ],
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         // System message is present with both the user's prompt AND
@@ -1465,6 +1546,7 @@ mod tests {
                 description: "Ping.".into(),
                 parameters_schema: "{}".into(),
             }],
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         assert_eq!(flat[0].0, "system");

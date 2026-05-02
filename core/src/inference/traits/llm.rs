@@ -271,6 +271,22 @@ pub enum LlmEvent {
     /// LLM has decided to invoke a tool. Followed by `Finished` with
     /// `FinishReason::ToolCall`.
     ToolCall(ToolCall),
+    /// Streaming reasoning content from a `<think>...</think>`
+    /// block. Only emitted when `GenerationRequest.enable_thinking
+    /// == true`. The runtime's `ThinkParser` strips the opening /
+    /// closing markers themselves; the `text` carries pure
+    /// reasoning content (may include leading/trailing whitespace
+    /// the model emitted just inside the markers).
+    ///
+    /// Downstream contract:
+    ///
+    /// * The synth worker MUST NOT feed this to TTS.
+    /// * No `SentenceBoundary` is emitted for reasoning content —
+    ///   it never reaches the sentence segmenter.
+    /// * Pipelines forward this as `PipelineEvent::ThinkingDelta`
+    ///   → `EngineEvent::ThinkingDelta` so the UI can render
+    ///   reasoning in its own chat bubble.
+    ThinkingDelta(TokenFrame),
     /// Emitted by backends that can quantify prompt-side KV reuse
     /// (llama.cpp does this via its longest-common-prefix check;
     /// backends without a cache emit `reused_tokens = 0`). Fires once
@@ -676,6 +692,7 @@ mod tests {
                 LlmEvent::Token(t) => tokens.push_str(&t.text),
                 LlmEvent::SentenceBoundary(s) => sentences.push(s.text),
                 LlmEvent::ToolCall(_) => {}
+                LlmEvent::ThinkingDelta(_) => {}
                 LlmEvent::PromptProcessed { .. } => {}
                 LlmEvent::Finished { reason } => {
                     finish_reason = Some(reason);
