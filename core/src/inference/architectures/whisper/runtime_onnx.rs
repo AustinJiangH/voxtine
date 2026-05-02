@@ -50,6 +50,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use rustfft::num_complex::Complex32;
 use rustfft::{FftPlanner, num_complex::Complex};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -562,19 +563,18 @@ impl WhisperOnnxEngine {
                     dir
                 )
             })?;
-        // Prefer the non-merged decoder. The merged export requires
-        // correctly-shaped `past_key_values.*` tensors + a bool
-        // `use_cache_branch` input; plumbing KV-cache reuse is tracked
-        // as a follow-up optimisation. Until then the non-merged
-        // decoder is the reliable path. `decoder_model_merged.onnx`
-        // is kept as a last-resort fallback for model directories
-        // that ship only the merged variant.
+        // Prefer the merged decoder (KV-cache support, ~3-5× faster
+        // decode). Falls back to the plain `decoder_model.onnx` for
+        // existing installs that haven't re-downloaded — that path
+        // runs the legacy O(n²) prefix re-feed loop, slower but
+        // functionally equivalent. `decoder.onnx` is the third
+        // fallback for any non-Optimum exports out there.
         let decoder_path = resolve_first_existing(
             dir,
             &[
+                "decoder_model_merged.onnx",
                 "decoder_model.onnx",
                 "decoder.onnx",
-                "decoder_model_merged.onnx",
             ],
         )
         .ok_or_else(|| {
@@ -598,12 +598,84 @@ impl WhisperOnnxEngine {
             tokenizer_path
         );
 
-        let mk_session = crate::inference::runtimes::onnx::session_factory(
-            config.intra_op_threads,
-            "WhisperOnnxEngine",
-        );
-        let encoder = mk_session(&encoder_path)?;
-        let decoder = mk_session(&decoder_path)?;
+        // Session-build path. On macOS with `use_gpu = true` (default
+        // per `SttSettings::default_preference`), attach CoreML EP to
+        // the **encoder only**. Decoder always runs on CPU EP because:
+        //
+        //   * Encoder's mel input is fully static ([1, 80, 3000] —
+        //     30 s of audio at 10 ms hop, 80 mel bins). CoreML's sweet
+        //     spot; `static_input_shapes=true` unlocks the ANE.
+        //   * Decoder's autoregressive token-prefix is unbounded
+        //     (grows token-by-token). CoreML's MIL compiler rejects
+        //     unbounded dims with E5RT errors per-op
+        //     (`...has unbounded dimension which is not supported`),
+        //     even with `static_input_shapes=false`. We tried it once;
+        //     it manifested as 4-7× *slower* transcription than the
+        //     pure CPU baseline because CoreML EP burns CPU compiling
+        //     the graph it can't run. Decoder stays on CPU EP at
+        //     ORT's default Level3 graph optimization — that's the
+        //     same configuration WhisperKit and whisper.cpp's CoreML
+        //     mode use.
+        //
+        // CoreML compiles the encoder's `.mlmodelc` bundle on first
+        // run (~30 s); the cache dir below means we only pay it once
+        // per model install. Cache lives next to the model so a
+        // re-download invalidates it automatically.
+        #[cfg(target_os = "macos")]
+        let (encoder, decoder) = {
+            let cpu_factory = crate::inference::runtimes::onnx::session_factory(
+                config.intra_op_threads,
+                "WhisperOnnxEngine",
+            );
+            let decoder_session = cpu_factory(&decoder_path)?;
+
+            // Runtime escape hatch — set `VOIXTIN_DISABLE_COREML=1`
+            // (or `true`, case-insensitive) to force the encoder onto
+            // the CPU EP without rebuilding. Useful when CoreML EP
+            // misbehaves on a specific machine (older macOS, exotic
+            // device combinations) and the user needs to unblock
+            // themselves while we diagnose.
+            let coreml_disabled_via_env = match std::env::var("VOIXTIN_DISABLE_COREML") {
+                Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+                Err(_) => false,
+            };
+
+            let encoder_session = if config.use_gpu && !coreml_disabled_via_env {
+                use crate::inference::runtimes::onnx::CoreMlOptions;
+                let cache_dir = dir.join(".coreml-cache");
+                crate::inference::runtimes::onnx::build_session_with_coreml(
+                    &encoder_path,
+                    config.intra_op_threads,
+                    &CoreMlOptions {
+                        static_input_shapes: true,
+                        model_cache_dir: cache_dir,
+                    },
+                    "WhisperOnnxEngine.encoder",
+                )?
+            } else {
+                if coreml_disabled_via_env {
+                    log::warn!(
+                        "WhisperOnnxEngine: CoreML EP disabled via \
+                         VOIXTIN_DISABLE_COREML; encoder uses CPU EP"
+                    );
+                } else {
+                    log::info!(
+                        "WhisperOnnxEngine: use_gpu=false, encoder uses CPU EP \
+                         (set use_gpu=true in stt settings to enable CoreML on macOS)"
+                    );
+                }
+                cpu_factory(&encoder_path)?
+            };
+            (encoder_session, decoder_session)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (encoder, decoder) = {
+            let mk_session = crate::inference::runtimes::onnx::session_factory(
+                config.intra_op_threads,
+                "WhisperOnnxEngine",
+            );
+            (mk_session(&encoder_path)?, mk_session(&decoder_path)?)
+        };
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer.json: {e}"))?;
 
@@ -711,35 +783,35 @@ impl WhisperOnnxEngine {
     /// empty past_key_values on the first pass) and the non-merged
     /// variant. Empirically fine for utterance-level transcription;
     /// tight-loop streaming would want proper KV reuse.
+    /// Run the decoder until EOT or the positional-embedding cap
+    /// (`MAX_TOTAL_TOKENS`). Dispatches to the merged-decoder
+    /// (KV-cache) path when the loaded ONNX exposes
+    /// `past_key_values.*` + `use_cache_branch` inputs (the standard
+    /// Optimum `decoder_model_merged.onnx` export); falls back to
+    /// the legacy full-prefix re-feed path for plain
+    /// `decoder_model.onnx` exports.
+    ///
+    /// Cap rationale: exceeding `MAX_TOTAL_TOKENS` triggers an ORT
+    /// broadcast error (`/model/decoder/Add_1 448 by 449`) on the
+    /// next forward pass — observed when a run-on utterance drives
+    /// the greedy loop past the max. Loop check is
+    /// `ids.len() >= max_total` BEFORE each forward pass, so the
+    /// largest input_ids we ever feed is `max_total - 1`. Setting
+    /// `max_total = MAX_TOTAL_TOKENS + 1` makes the last tokenised
+    /// input exactly `MAX_TOTAL_TOKENS` tokens.
     fn run_decoder(&mut self, hidden: Vec<f32>, hidden_shape: Vec<i64>) -> Result<String> {
-        let mut ids: Vec<u32> = self.tokens.prompt_ids();
-        let eot = self.tokens.eot;
-
-        // Cap the decoder sequence at the model's positional-embedding
-        // limit. Exceeding it triggers an ORT broadcast error
-        // ("/model/decoder/Add_1 448 by 449") on the next forward
-        // pass — we've seen this when a long run-on utterance drives
-        // the greedy loop past the max. The loop check is
-        // `ids.len() >= max_total` before each forward pass, so the
-        // largest `input_ids` we ever feed the decoder is
-        // `max_total - 1`. Setting `max_total = MAX_TOTAL_TOKENS + 1`
-        // means the last tokenised input is exactly `MAX_TOTAL_TOKENS`
-        // tokens — the model's maximum.
-        let max_total = MAX_TOTAL_TOKENS + 1;
-        let hidden_shape_arr = hidden_shape.clone();
-
         // For models that expose past_key_values.* inputs we must
         // supply *something* — an all-zero tensor of the right layer
-        // count is the only way to keep the "merged" export happy. We
-        // detect the expected shape per-input from the session metadata.
-        let decoder_past_inputs: Vec<(String, Vec<i64>)> = self
+        // count is the only way to keep the merged export happy. We
+        // detect the expected shape per-input from the session
+        // metadata. Symbolic dims are reported as -1; fill them with
+        // 0 to signal an empty cache on the first pass.
+        let past_inputs: Vec<(String, Vec<i64>)> = self
             .decoder
             .inputs()
             .iter()
             .filter(|o| o.name().starts_with("past_key_values"))
             .filter_map(|o| {
-                // Symbolic dims are reported as -1; we fill them with 0
-                // to signal an empty cache on the first pass.
                 if let ort::value::ValueType::Tensor { shape, .. } = o.dtype() {
                     let concrete: Vec<i64> = shape
                         .iter()
@@ -752,94 +824,220 @@ impl WhisperOnnxEngine {
             })
             .collect();
 
-        // `use_cache_branch` is a control input on merged decoders.
         let has_use_cache_branch = self
             .decoder
             .inputs()
             .iter()
             .any(|o| o.name() == "use_cache_branch");
 
+        let is_merged = !past_inputs.is_empty() && has_use_cache_branch;
+        if is_merged {
+            self.run_decoder_merged(hidden, hidden_shape, &past_inputs)
+        } else {
+            self.run_decoder_legacy(hidden, hidden_shape)
+        }
+    }
+
+    /// Legacy path — used when the loaded decoder is the plain
+    /// `decoder_model.onnx` export with no `past_key_values.*` inputs.
+    /// Re-feeds the entire growing token prefix on every step. O(n²)
+    /// per token; the merged variant ([`Self::run_decoder_merged`])
+    /// replaces this with O(n).
+    fn run_decoder_legacy(
+        &mut self,
+        hidden: Vec<f32>,
+        hidden_shape: Vec<i64>,
+    ) -> Result<String> {
+        let mut ids: Vec<u32> = self.tokens.prompt_ids();
+        let eot = self.tokens.eot;
+        let max_total = MAX_TOTAL_TOKENS + 1;
+
+        loop {
+            if ids.len() >= max_total {
+                break;
+            }
+            let seq_len = ids.len() as i64;
+            let input_ids: Vec<i64> = ids.iter().map(|&i| i as i64).collect();
+
+            let encoder_hidden = Tensor::from_array((hidden_shape.clone(), hidden.clone()))
+                .context("build encoder_hidden_states tensor")?;
+            let input_ids_tensor = Tensor::from_array(([1_i64, seq_len], input_ids))
+                .context("build input_ids tensor")?;
+
+            let inputs = ort::inputs![
+                "input_ids" => input_ids_tensor,
+                "encoder_hidden_states" => encoder_hidden,
+            ];
+
+            let outputs = self.decoder.run(inputs).context("decoder session run")?;
+            let next = sample_next_token(&outputs)?;
+            if next == eot {
+                break;
+            }
+            ids.push(next);
+        }
+
+        decode_output_tokens(&self.tokens, &self.tokenizer, &ids)
+    }
+
+    /// KV-cache path — used when the loaded decoder is
+    /// `decoder_model_merged.onnx` (Optimum's
+    /// `automatic-speech-recognition-with-past` export shape).
+    ///
+    /// * Step 0: feed the full prompt as `input_ids`,
+    ///   `use_cache_branch = false`, all `past_key_values.*` zero-
+    ///   shape. The model computes self-attn KV from `input_ids` and
+    ///   cross-attn KV from `encoder_hidden_states` and emits both as
+    ///   `present.*`.
+    /// * Step N≥1: feed only the newly-sampled token,
+    ///   `use_cache_branch = true`, and feed the prior step's
+    ///   `present.*` outputs as `past_key_values.*`. Self-attn cache
+    ///   grows by one row each step; cross-attn cache stays
+    ///   constant (it's a function of the encoder output only).
+    ///
+    /// Net cost per generated token drops from O(n) (full prefix
+    /// re-feed) to O(1) attention work — typically a 3-5× decode
+    /// speedup on Apple Silicon for our base.en model.
+    fn run_decoder_merged(
+        &mut self,
+        hidden: Vec<f32>,
+        hidden_shape: Vec<i64>,
+        past_inputs: &[(String, Vec<i64>)],
+    ) -> Result<String> {
+        let mut ids: Vec<u32> = self.tokens.prompt_ids();
+        let eot = self.tokens.eot;
+        let max_total = MAX_TOTAL_TOKENS + 1;
+
+        // Holds (shape, data) for every `past_key_values.*` we feed
+        // on subsequent steps. Populated from the previous step's
+        // `present.*` outputs.
+        let mut past_state: HashMap<String, (Vec<i64>, Vec<f32>)> = HashMap::new();
+        let mut step = 0usize;
+
         loop {
             if ids.len() >= max_total {
                 break;
             }
 
-            let seq_len = ids.len() as i64;
-            let input_ids: Vec<i64> = ids.iter().map(|&i| i as i64).collect();
+            let (input_ids_vec, use_cache) = if step == 0 {
+                // Full prompt, no cache.
+                (ids.iter().map(|&i| i as i64).collect::<Vec<_>>(), false)
+            } else {
+                // Only the last sampled token; the cache holds
+                // everything before it.
+                (vec![*ids.last().unwrap() as i64], true)
+            };
+            let seq_len = input_ids_vec.len() as i64;
 
-            // Rebuild the hidden-state tensor each step — ORT takes
-            // ownership via `into`, so we can't reuse one across runs
-            // without extra plumbing. Clones are a few MB each and
-            // dwarfed by the decoder forward pass.
-            let encoder_hidden = Tensor::from_array((hidden_shape_arr.clone(), hidden.clone()))
-                .context("build encoder_hidden_states tensor")?;
-            let input_ids_tensor = Tensor::from_array(([1_i64, seq_len], input_ids))
+            let input_ids_tensor = Tensor::from_array(([1_i64, seq_len], input_ids_vec))
                 .context("build input_ids tensor")?;
+            let encoder_hidden = Tensor::from_array((hidden_shape.clone(), hidden.clone()))
+                .context("build encoder_hidden_states tensor")?;
+            let cache_branch = Tensor::from_array(([1_i64], vec![use_cache]))
+                .context("build use_cache_branch")?;
 
             let mut inputs = ort::inputs![
                 "input_ids" => input_ids_tensor,
                 "encoder_hidden_states" => encoder_hidden,
             ];
+            inputs.push(("use_cache_branch".into(), cache_branch.into()));
 
-            if has_use_cache_branch {
-                // `false` -> run the non-cached branch of the merged
-                // decoder. HF's merged Whisper export types this input
-                // as `tensor(bool)`; feeding a `u8` triggers an ORT
-                // dtype-mismatch error at runtime.
-                let v = Tensor::from_array(([1_i64], vec![false]))
-                    .context("build use_cache_branch")?;
-                inputs.push(("use_cache_branch".into(), v.into()));
-            }
-
-            // Populate any past_key_values.* inputs the model exposes.
-            // We pass empty tensors (the symbolic past_len dim == 0)
-            // which the merged decoder treats as "first step".
-            for (name, shape) in &decoder_past_inputs {
-                let tensor = Tensor::<f32>::from_array((shape.clone(), Vec::<f32>::new()))
-                    .context("build past_key_values tensor")?;
+            for (name, zero_shape) in past_inputs {
+                let (shape, data) = if step == 0 {
+                    // Empty past on the first call. The non-cached
+                    // branch ignores these but ONNX still requires
+                    // them to be present with some shape; zero-length
+                    // along the symbolic past dim is the convention.
+                    (zero_shape.clone(), Vec::<f32>::new())
+                } else {
+                    past_state.remove(name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "KV cache: missing past tensor `{}` at step {}",
+                            name,
+                            step,
+                        )
+                    })?
+                };
+                let tensor = Tensor::<f32>::from_array((shape, data))
+                    .with_context(|| format!("build past tensor `{}`", name))?;
                 inputs.push((name.clone().into(), tensor.into()));
             }
 
             let outputs = self.decoder.run(inputs).context("decoder session run")?;
-            let logits_val = outputs
-                .get("logits")
-                .ok_or_else(|| anyhow::anyhow!("decoder output `logits` missing"))?;
-            let (shape, data) = logits_val.try_extract_tensor::<f32>()?;
-            // Logits: (1, seq_len, vocab). Take the last step.
-            let shape_vec: Vec<i64> = shape.as_ref().to_vec();
-            if shape_vec.len() != 3 {
-                anyhow::bail!("unexpected logits rank {} (want 3)", shape_vec.len());
-            }
-            let vocab = shape_vec[2] as usize;
-            let step = shape_vec[1] as usize;
-            if step == 0 {
-                break;
-            }
-            let start = (step - 1) * vocab;
-            let slice = &data[start..start + vocab];
-            let mut best = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for (i, v) in slice.iter().enumerate() {
-                if *v > best_val {
-                    best_val = *v;
-                    best = i as u32;
-                }
+
+            // Capture present.* into past_state BEFORE handling the
+            // logits, so an early-EOT exit still leaves the cache in
+            // a valid state (though we won't use it since we break
+            // immediately after).
+            for (past_name, _) in past_inputs {
+                let present_name = past_name.replace("past_key_values", "present");
+                let val = outputs.get(&present_name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KV cache: decoder output `{}` missing (corresponding to input `{}`)",
+                        present_name,
+                        past_name,
+                    )
+                })?;
+                let (shape, data) = val.try_extract_tensor::<f32>()?;
+                let shape_vec: Vec<i64> = shape.as_ref().to_vec();
+                let data_vec = data.to_vec();
+                past_state.insert(past_name.clone(), (shape_vec, data_vec));
             }
 
-            if best == eot {
+            let next = sample_next_token(&outputs)?;
+            if next == eot {
                 break;
             }
-            ids.push(best);
+            ids.push(next);
+            step += 1;
         }
 
-        let prompt_len = self.tokens.prompt_ids().len();
-        let output_ids: Vec<u32> = ids.into_iter().skip(prompt_len).collect();
-        let text = self
-            .tokenizer
-            .decode(&output_ids, true)
-            .map_err(|e| anyhow::anyhow!("tokenizer.decode failed: {e}"))?;
-        Ok(text.trim().to_string())
+        decode_output_tokens(&self.tokens, &self.tokenizer, &ids)
     }
+}
+
+/// Greedy-argmax over the last-position logits in a decoder output.
+/// Logits are `(1, seq_len, vocab)`; we read row `seq_len - 1`.
+fn sample_next_token(outputs: &ort::session::SessionOutputs) -> Result<u32> {
+    let logits_val = outputs
+        .get("logits")
+        .ok_or_else(|| anyhow::anyhow!("decoder output `logits` missing"))?;
+    let (shape, data) = logits_val.try_extract_tensor::<f32>()?;
+    let shape_vec: Vec<i64> = shape.as_ref().to_vec();
+    if shape_vec.len() != 3 {
+        anyhow::bail!("unexpected logits rank {} (want 3)", shape_vec.len());
+    }
+    let vocab = shape_vec[2] as usize;
+    let step = shape_vec[1] as usize;
+    if step == 0 {
+        anyhow::bail!("decoder produced empty logits step");
+    }
+    let start = (step - 1) * vocab;
+    let slice = &data[start..start + vocab];
+    let mut best = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, v) in slice.iter().enumerate() {
+        if *v > best_val {
+            best_val = *v;
+            best = i as u32;
+        }
+    }
+    Ok(best)
+}
+
+/// Decode the generated suffix (everything after the prompt prefix)
+/// to text. Shared between the legacy and KV-cache decoder paths.
+fn decode_output_tokens(
+    tokens: &WhisperTokens,
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+) -> Result<String> {
+    let prompt_len = tokens.prompt_ids().len();
+    let output_ids: Vec<u32> = ids.iter().copied().skip(prompt_len).collect();
+    let text = tokenizer
+        .decode(&output_ids, true)
+        .map_err(|e| anyhow::anyhow!("tokenizer.decode failed: {e}"))?;
+    Ok(text.trim().to_string())
 }
 
 /// Extract a language code (e.g. "fr") out of a user-supplied initial

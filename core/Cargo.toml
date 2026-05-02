@@ -23,11 +23,17 @@ default = ["llm-mock", "arch-whisper-onnx"]
 #   runtime. Uses `ort` (already in the dep tree for Silero VAD) so no
 #   new C++ toolchain requirements. Safe to combine with `arch-llama-cpp`
 #   — the two share the same ONNX Runtime, no static ggml.
-# * `arch-whisper-cpp` — opt-in. Whisper architecture on the
-#   `whisper-rs`/whisper.cpp runtime. Pulls in a private copy of ggml;
-#   **cannot coexist with `arch-llama-cpp`** in the same binary without
-#   link errors. Kept available for users who only need STT and accept
-#   the tradeoff.
+# * `arch-whisper-cpp` — Whisper architecture on the
+#   `whisper-rs`/whisper.cpp runtime. Pulls in a private copy of ggml.
+#   Historically blocked from coexisting with `arch-llama-cpp` because
+#   both crates statically embed ggml and the symbols collided at
+#   link time. As of `llama-cpp-2 0.1.146` we enable the
+#   `dynamic-link` feature, which builds llama+ggml as separate
+#   dylibs (`BUILD_SHARED_LIBS=ON` + `GGML_BACKEND_DL=ON`); the two
+#   ggml copies (whisper-rs's static one + llama-cpp-2's dynamic one)
+#   live in distinct linkage namespaces. Whisper.cpp + Metal +
+#   flash-attn is the fastest STT path on Apple Silicon, so this is
+#   on by default for builds that include `arch-llama-cpp`.
 # * `arch-piper` — opt-in. Piper (`rhasspy/piper`) ONNX voice via `ort`
 #   (same runtime as Silero VAD + ONNX Whisper). Supports voices whose
 #   `*.onnx.json` config declares `phoneme_type == "text"`; espeak-
@@ -102,39 +108,27 @@ voicebox-import = ["voice-reference", "dep:rusqlite"]
 # `hound` adds ~3 kLOC of WAV parsing with no native deps.
 voice-reference = ["dep:hound"]
 
-# Placeholder features kept so downstream consumers can start depending on
-# the names. `llm-mlx` will gate the future MLX-backed LLM; `llm-openvino`
-# is reserved (cross-vendor abstraction was dropped per cleanup PR — kept
-# only as a no-op gate). Today these activate nothing.
-llm-mlx = []
+# Placeholder feature: `llm-openvino` is reserved (the cross-vendor
+# ORT-EP abstraction was dropped per cleanup PR — kept only as a
+# no-op gate so downstream tooling that probes for the name doesn't
+# break). Activates nothing today.
 llm-openvino = []
 
-# Hardware-acceleration features. voixtin's accelerated paths are
-# **only** for the two targets we actually ship: NVIDIA via CUDA and
-# Apple Silicon via MLX. The cross-vendor ORT-EP abstraction
-# (DirectML / CoreML EP / OpenVINO) was tried and dropped — the
-# runtimes are fundamentally different and fighting `ort` to bridge
-# them across vendors gave us segfaults and zero performance wins.
-# Each accelerated path lives in the relevant runtime module
-# (`inference/runtimes/onnx/` for ORT-CUDA, `inference/runtimes/llama_cpp/`
-# for llama.cpp CUDA layer offload, future `inference/runtimes/mlx/` for
-# Apple Silicon) and uses the runtime each vendor actually optimises for.
+# Hardware-acceleration features. voixtin ships two GPU paths today:
+# NVIDIA via CUDA on Linux/Windows, and Apple Silicon via Metal on
+# macOS. Both flow through `llama-cpp-2`'s respective backend
+# features using `?/` weak-dep syntax: `--features cuda` (or
+# `metal`) is a no-op when `arch-llama-cpp` isn't enabled, rather
+# than a hard error. Future ORT-CUDA wiring will add a second entry
+# here once `runtimes/onnx/session.rs` is extracted.
 #
-# `cuda` and `mlx` are mutually exclusive at runtime — pick one per
-# build. CPU-only (default) stays available for laptops without
-# either acceleration target.
-#
-# `cuda` flows into `llama-cpp-2`'s own `cuda` feature using the `?/`
-# weak-dep syntax: it only forwards when `arch-llama-cpp` is also on
-# (so `--features cuda` alone on a build without llama.cpp is a no-op
-# rather than a hard error). Future ORT-CUDA wiring will add a second
-# entry here once `runtimes/onnx/session.rs` is extracted.
-#
-# Pair with `n_gpu_layers = 99` on the LLM settings (handled in
-# `settings/llm.rs`'s default — bumps to 99 when the cuda feature is
-# on so layers actually offload).
+# Pair with `n_gpu_layers = 99` on the LLM settings (the engine
+# driver bumps to 99 when either feature is active, see
+# `app/src-tauri/src/engine_driver.rs`). For Apple-side accel of
+# STT/TTS we use ORT's CoreMLExecutionProvider directly — that's
+# target-conditional (macOS always) and unrelated to these flags.
 cuda = ["llama-cpp-2?/cuda"]
-mlx = []   # mlx-rs bridges; macOS-only, gated at use sites
+metal = ["llama-cpp-2?/metal"]
 
 # Voice Processing I/O — Apple's hardware AEC + AGC + noise-suppression
 # Audio Unit (`kAudioUnitSubType_VoiceProcessingIO`), driven via
@@ -222,14 +216,16 @@ core_affinity = "0.8"
 # Tiny dep, no compile-time hit beyond a derive macro.
 thiserror = "1.0"
 # whisper.cpp backend (gated behind `arch-whisper-cpp`). Optional to keep
-# ggml out of the default binary so `arch-llama-cpp` links cleanly.
+# ggml out of the default binary on builds that don't need it. Per-target
+# feature add: `metal` on macOS so the Metal backend is compiled in. CUDA
+# enable for whisper-rs is handled via the `cuda` feature on this crate.
 whisper-rs = { version = "0.16.0", optional = true }
 ort = "2.0.0-rc.12" # Silero VAD + Whisper ONNX
 # llama.cpp backend (gated behind `arch-llama-cpp`). `default-features = false`
 # avoids pulling OpenMP + Android stdcxx on Windows/MSVC; the `sampler` feature
 # exposes the high-level `LlamaSampler` chain builder we use for
 # temperature / top-k / top-p / repeat-penalty.
-llama-cpp-2 = { version = "0.1.144", optional = true, default-features = false, features = ["sampler"] }
+llama-cpp-2 = { version = "0.1.146", optional = true, default-features = false, features = ["sampler", "dynamic-link"] }
 # `encoding_rs` is what `llama-cpp-2`'s `token_to_piece` takes its
 # decoder from. Pulled in alongside the llama.cpp feature so the
 # streaming loop can hand each piece to a UTF-8 decoder.
@@ -290,6 +286,20 @@ async-trait = { version = "0.1", optional = true }
 # bindings, mac target only). Feature flags on `objc2-avf-audio` are
 # narrowed to the AVAudioEngine surface VPIO actually uses.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Pull in the `coreml` feature of `ort` on macOS targets so the
+# Whisper ONNX backend can attach `CoreMLExecutionProvider` and
+# dispatch encoder/decoder ops to the ANE / GPU / CPU per the
+# routing in `core/src/inference/runtimes/onnx/session.rs`. Cargo
+# merges feature lists additively across dep declarations, so the
+# top-level `ort = "2.0.0-rc.12"` line still applies; this just
+# adds the macOS-only feature flag.
+ort = { version = "2.0.0-rc.12", features = ["coreml"] }
+# whisper-rs's Metal backend on macOS targets. Cargo merges features
+# across dep declarations, so this stacks with the top-level
+# `whisper-rs = { ..., optional = true }` line. Only applies when the
+# `arch-whisper-cpp` feature is also active (the optional dep is
+# skipped otherwise, so this entry is a no-op until then).
+whisper-rs = { version = "0.16.0", optional = true, features = ["metal"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = [

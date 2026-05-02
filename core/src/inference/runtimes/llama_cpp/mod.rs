@@ -70,7 +70,7 @@ use crate::inference::traits::{
 use tool_call_parser::{ParsedEvent, ToolCallParser};
 use crate::media::TokenFrame;
 use anyhow::{anyhow, Context, Result};
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -136,6 +136,15 @@ pub struct LlamaCppConfig {
     pub seed: u32,
     /// CPU thread count for decode. 0 → use the llama.cpp default,
     /// which is derived from the host logical-CPU count.
+    ///
+    /// **Note:** when `n_gpu_layers > 0` AND the crate was built with
+    /// a GPU feature (`cuda` / `metal`), the runtime overrides this
+    /// to a small value (2) regardless of what's passed. Apple's own
+    /// llama-bench scripts use `-t 1` for fully-offloaded runs
+    /// because the GPU does the work and CPU threading just adds
+    /// contention with the GCD queues Metal uses internally; the
+    /// same reasoning applies to CUDA. The user-supplied `threads`
+    /// value is honoured for pure-CPU runs only.
     pub threads: i32,
 }
 
@@ -595,7 +604,48 @@ fn worker_main(
     if let Some(n_ctx) = NonZeroU32::new(config.n_ctx) {
         ctx_params = ctx_params.with_n_ctx(Some(n_ctx));
     }
-    if config.threads > 0 {
+
+    // GPU-offload perf knobs. When `n_gpu_layers > 0` and the crate
+    // was built with a Metal / CUDA backend, llama.cpp benefits
+    // measurably from:
+    //
+    //   * Flash attention enabled — ~15–40% prefill speedup on
+    //     Apple-Silicon GPUs in our reference benchmarks; also a
+    //     prerequisite for KV-cache quantization (the FA kernel is
+    //     where the cache-quant path is wired).
+    //   * KV cache quantized to Q8_0 — halves the per-token KV
+    //     memory footprint at quality loss below noise on chat
+    //     workloads. Matters on tight unified-memory budgets
+    //     (8 / 16 GB Macs running Whisper + LLM + TTS together).
+    //   * `n_threads` capped at 2 — the GPU does the work, and
+    //     spinning host threads just contends with Metal's internal
+    //     GCD queues. Apple's llama-bench scripts use `-t 1` for
+    //     fully-offloaded runs.
+    //
+    // For pure-CPU runs (`n_gpu_layers == 0` OR the crate built
+    // without a GPU feature) we leave all of this at llama.cpp's
+    // defaults and honour `config.threads` as-is.
+    let gpu_offload_active =
+        config.n_gpu_layers > 0 && cfg!(any(feature = "cuda", feature = "metal"));
+    if gpu_offload_active {
+        // 1 = `LLAMA_FLASH_ATTN_TYPE_ENABLED` from
+        // `llama_cpp_sys_2::llama_flash_attn_type`. Hard-coding the
+        // value avoids pulling `llama-cpp-sys-2` into voixtin-core's
+        // direct deps just for one constant. Other valid values:
+        // -1 = AUTO (let llama.cpp decide), 0 = DISABLED.
+        const LLAMA_FLASH_ATTN_ENABLED: std::os::raw::c_int = 1;
+        ctx_params = ctx_params
+            .with_flash_attention_policy(LLAMA_FLASH_ATTN_ENABLED)
+            .with_type_k(KvCacheType::Q8_0)
+            .with_type_v(KvCacheType::Q8_0)
+            .with_n_threads(2)
+            .with_n_threads_batch(2);
+        log::info!(
+            "llama.cpp: GPU offload active (n_gpu_layers={}); flash_attn=ON, \
+             KV cache=Q8_0, n_threads=2",
+            config.n_gpu_layers,
+        );
+    } else if config.threads > 0 {
         ctx_params = ctx_params
             .with_n_threads(config.threads)
             .with_n_threads_batch(config.threads);

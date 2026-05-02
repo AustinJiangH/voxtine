@@ -231,6 +231,25 @@ fn main() {
                     let _ = controller.send(EngineCommand::Shutdown);
                 }
             }
+            // Known assertion `ggml-metal-device.m:612: GGML_ASSERT(
+            // [rsets->data count] == 0)` on `cargo app-metal` exit:
+            // upstream llama.cpp triaged this in issue #19137 and
+            // closed it as "not a bug" — the assert fires only when a
+            // `LlamaContext` is leaked past `exit()`. Our
+            // `LlamaCppEngine::Drop` joins the worker thread before
+            // returning, which deterministically drops the context,
+            // so this branch is a clean shutdown. If you ever DO see
+            // the assert in the wild, it means a code path bypassed
+            // `Drop` (panic in worker, `std::process::exit`, Tauri's
+            // `app.exit()` without awaiting shutdown, an `Arc` cycle
+            // pinning the engine, etc.) — fix that path, don't chase
+            // an upstream patch.
+            //
+            // Sending `EngineCommand::Shutdown` above is the trigger
+            // for that deterministic drop: it tells the engine
+            // driver thread to take the engine out of its slot and
+            // drop it, which runs `LlamaCppEngine::Drop` and joins
+            // the worker.
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

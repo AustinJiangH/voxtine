@@ -20,7 +20,15 @@ pub struct ModelsSettings {
     // `cache_dir` at build time. Override per-app or per-user via
     // settings UI; the engine never hardcodes these.
     pub vad_silero: String,
+    /// Default directory name for the ONNX Whisper bundle (used by
+    /// `SttSettings::WhisperOnnx`). Contains `encoder_model.onnx`,
+    /// `decoder_model_merged.onnx`, `tokenizer.json`,
+    /// `preprocessor_config.json`.
     pub stt_whisper_dir: String,
+    /// Default file path for the GGML Whisper model (used by
+    /// `SttSettings::WhisperCpp`). Single `.bin` file from
+    /// `ggerganov/whisper.cpp` on Hugging Face.
+    pub stt_whisper_ggml: String,
     pub llm_gguf: String,
     pub tts_kokoro: String,
     pub tts_piper_voice: String,
@@ -55,6 +63,7 @@ impl Default for ModelsSettings {
             cache_dir: platform_cache_dir().unwrap_or_else(|| PathBuf::from("models")),
             vad_silero: "silero-vad/silero_vad.onnx".to_string(),
             stt_whisper_dir: "whisper-base.en".to_string(),
+            stt_whisper_ggml: "whisper-ggml/ggml-base.en.bin".to_string(),
             llm_gguf: "llm/qwen2.5-0.5b-instruct-q4_k_m.gguf".to_string(),
             tts_kokoro: "kokoro/model_quantized.onnx".to_string(),
             tts_piper_voice: "piper/uk_UA-ukrainian_tts-medium/voice.onnx".to_string(),

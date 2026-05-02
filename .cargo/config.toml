@@ -37,14 +37,24 @@ demo-dev  = "run -p voixtin-core --example talking_demo --features arch-whisper-
 # THE Tauri-app commands. Use these — don't hand-type the cargo
 # invocation each time.
 #
-#   cargo app          → CPU-only debug build. Default. Works on
-#                        every machine.
-#   cargo app-cuda     → CUDA build. NVIDIA discrete GPU + Linux/Windows.
-#   cargo app-mlx      → MLX build. Apple Silicon macOS only.
-#   cargo app-release  → release build, CPU. Slower to compile,
-#                        ~2-3x faster at runtime.
-app          = "run --manifest-path app/src-tauri/Cargo.toml"
-app-cuda     = "run --manifest-path app/src-tauri/Cargo.toml --features cuda"
-app-mlx      = "run --manifest-path app/src-tauri/Cargo.toml --features mlx"
-app-release  = "run --release --manifest-path app/src-tauri/Cargo.toml"
+#   cargo app                CPU-only debug build. Works on every
+#                            machine. macOS builds still attach the
+#                            CoreML execution provider to Whisper
+#                            ONNX automatically (target-conditional,
+#                            no flag needed).
+#   cargo app-cuda           Adds llama.cpp CUDA backend. NVIDIA
+#                            discrete GPU on Linux/Windows.
+#   cargo app-metal          Adds llama.cpp Metal backend. Apple
+#                            Silicon macOS only. Engine driver
+#                            bumps `n_gpu_layers` to 99 so all
+#                            layers offload to GPU. Use this for
+#                            day-to-day Mac dev.
+#   cargo app-release        Release build, CPU baseline. Slower to
+#                            compile, ~2-3x faster at runtime.
+#   cargo app-metal-release  Release build with Metal backend on.
+app                = "run --manifest-path app/src-tauri/Cargo.toml"
+app-cuda           = "run --manifest-path app/src-tauri/Cargo.toml --features cuda"
+app-metal          = "run --manifest-path app/src-tauri/Cargo.toml --features metal"
+app-release        = "run --release --manifest-path app/src-tauri/Cargo.toml"
+app-metal-release  = "run --release --manifest-path app/src-tauri/Cargo.toml --features metal"
 

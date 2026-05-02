@@ -28,12 +28,32 @@ type ModelChoice = {
 
 const STT_CHOICES: ModelChoice[] = [
   {
-    id: "whisper-base-en",
-    label: "Whisper base.en",
-    selectLabel: "Whisper base.en — fast, English-only",
+    id: "whisper-base-en-ggml",
+    label: "Whisper base.en (GGML, Metal)",
+    selectLabel: "Whisper base.en — fast, GGML + Metal",
     description:
-      "Smallest English-only Whisper model. Practical on CPU and fast to transcribe. Good for dictation on low-power hardware.",
-    traits: ["Fast", "English", "CPU-friendly"],
+      "Smallest English-only Whisper. Runs encoder + decoder on the Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default for fast dictation on Apple Silicon.",
+    traits: ["Fastest", "English", "Apple Silicon GPU"],
+    assetIds: ["whisper_ggml", "silero_vad"],
+    settings: { stt: "whisper-ggml/ggml-base.en.bin", vad: "" },
+  },
+  {
+    id: "whisper-large-v3-turbo-ggml",
+    label: "Whisper large-v3-turbo (GGML, Metal)",
+    selectLabel: "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal",
+    description:
+      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Runs on Apple Silicon GPU. Pick this on a powerful machine.",
+    traits: ["Accurate", "Multilingual", "Apple Silicon GPU"],
+    assetIds: ["whisper_ltv_ggml", "silero_vad"],
+    settings: { stt: "whisper-ggml/ggml-large-v3-turbo.bin", vad: "" },
+  },
+  {
+    id: "whisper-base-en",
+    label: "Whisper base.en (ONNX, fallback)",
+    selectLabel: "Whisper base.en — fast, ONNX (CoreML EP)",
+    description:
+      "ONNX variant of base.en. Encoder runs on the ANE via ORT's CoreML execution provider; decoder on CPU. Use as a fallback if whisper.cpp misbehaves on this machine.",
+    traits: ["Fast", "English", "ANE encoder"],
     assetIds: [
       "whisper_encoder",
       "whisper_decoder",
@@ -47,11 +67,11 @@ const STT_CHOICES: ModelChoice[] = [
   },
   {
     id: "whisper-large-v3-turbo",
-    label: "Whisper large-v3-turbo",
-    selectLabel: "Whisper large-v3-turbo — accurate, multilingual",
+    label: "Whisper large-v3-turbo (ONNX, fallback)",
+    selectLabel: "Whisper large-v3-turbo — accurate, ONNX (CoreML EP)",
     description:
-      "Distilled from large-v3. Near-large accuracy at much lower compute cost. Handles accents and multilingual input better than base.",
-    traits: ["Accurate", "Multilingual", "Moderate CPU"],
+      "ONNX large-v3-turbo. Encoder on ANE, decoder on CPU. Fallback when whisper.cpp's GGML variant isn't viable.",
+    traits: ["Accurate", "Multilingual", "ANE encoder"],
     assetIds: [
       "whisper_ltv_encoder",
       "whisper_ltv_decoder",
@@ -173,7 +193,7 @@ type LoadState =
   | { kind: "error"; message: string };
 
 export function ModelDownloadPage() {
-  const { engine, conversation } = useEngineCtx();
+  const { engine, conversation, modelGate } = useEngineCtx();
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [sttId, setSttId] = useState(STT_CHOICES[0].id);
   const [llmId, setLlmId] = useState(LLM_CHOICES[0].id);
@@ -282,6 +302,11 @@ export function ModelDownloadPage() {
           ? { ...prev, settings: next, cache: finalCache }
           : prev,
       );
+      // Keep the EngineProvider's gate state in sync. AutoInit reads
+      // the gate's `requiredAllPresent`; without this refresh the
+      // engine won't auto-warm even though the missing model just
+      // landed on disk.
+      await modelGate.refresh();
       if (
         conversation.status.kind === "uninitialized" ||
         conversation.status.kind === "error"
@@ -307,6 +332,32 @@ export function ModelDownloadPage() {
       setState((prev) =>
         prev.kind === "loaded" ? { ...prev, cache } : prev,
       );
+      // Drop any stale download-progress bars + section-error
+      // strings for the deleted assets so the panel doesn't keep
+      // showing "100% — done" next to a now-missing model.
+      const deletedSectionIds = new Set(
+        assetIds
+          .map((id) => ASSET_SECTION_MAP.get(id))
+          .filter((s): s is string => !!s),
+      );
+      if (deletedSectionIds.size > 0) {
+        setSectionProgress((prev) => {
+          const next = { ...prev };
+          for (const sid of deletedSectionIds) delete next[sid];
+          return next;
+        });
+        setSectionError((prev) => {
+          const next = { ...prev };
+          for (const sid of deletedSectionIds) delete next[sid];
+          return next;
+        });
+      }
+      // Refresh the EngineProvider's gate. Deleting a required
+      // model flips `requiredAllPresent` to false, which the Apply
+      // banner reads to disable its button — without this refresh
+      // the banner stays green and the user could click Apply on a
+      // broken setup.
+      await modelGate.refresh();
     } catch (e) {
       setDeleteError(String(e));
     }
@@ -500,7 +551,9 @@ function ChoicePanel({
             }))}
           />
         </div>
-        {isActive ? (
+        {isActive && missingCount === 0 ? (
+          // Truly active: settings point here AND every asset is on
+          // disk. The button is hidden because there's nothing to do.
           <span className="shrink-0 text-[11px] font-medium text-[var(--color-ok)]">
             Active
           </span>
@@ -509,11 +562,23 @@ function ChoicePanel({
             onClick={onApply}
             disabled={downloading}
             className="shrink-0 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
+            title={
+              isActive && missingCount > 0
+                ? "Selected — but files are missing. Click to download."
+                : missingCount > 0
+                  ? "Download the files for this choice"
+                  : "Switch to this choice"
+            }
           >
             {downloading
               ? "Downloading…"
               : missingCount > 0
-                ? "Download"
+                ? // "Active but incomplete" path: settings already point
+                  // here, files just aren't on disk. Tell the user the
+                  // download is what's needed, not a re-pick.
+                  isActive
+                  ? `Download (${missingCount} missing)`
+                  : "Download"
                 : "Use"}
           </button>
         )}

@@ -204,15 +204,42 @@ pub fn open_models_dir() -> Result<(), String> {
 pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, String> {
     let root = settings::default_models_root();
     let catalog = settings::default_model_assets();
+    // Track parent dirs we touched so we can also wipe sibling
+    // CoreML caches on macOS. The Whisper backend writes compiled
+    // `.mlmodelc` bundles to `<model_dir>/.coreml-cache/` and CoreML
+    // does not key its bundles on source-ONNX content hash by
+    // default — replacing the underlying ONNX without clearing the
+    // cache risks loading a stale `.mlmodelc` against new weights.
+    let mut touched_parents: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     for id in &asset_ids {
         let asset = catalog
             .iter()
             .find(|a| a.id == id.as_str())
             .ok_or_else(|| format!("unknown asset id: {id}"))?;
         let path = root.join(asset.path);
+        if let Some(parent) = path.parent() {
+            touched_parents.insert(parent.to_path_buf());
+        }
         if path.is_file() {
             std::fs::remove_file(&path)
                 .map_err(|e| format!("deleting {}: {e}", asset.path))?;
+        }
+    }
+    for parent in &touched_parents {
+        let coreml_cache = parent.join(".coreml-cache");
+        if coreml_cache.is_dir() {
+            if let Err(e) = std::fs::remove_dir_all(&coreml_cache) {
+                log::warn!(
+                    "delete_model_assets: failed to clear CoreML cache at {:?}: {e}",
+                    coreml_cache,
+                );
+            } else {
+                log::info!(
+                    "delete_model_assets: cleared CoreML cache at {:?}",
+                    coreml_cache,
+                );
+            }
         }
     }
     Ok(settings::model_cache_status())

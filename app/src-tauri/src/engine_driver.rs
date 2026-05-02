@@ -434,7 +434,12 @@ async fn build_and_install<R: tauri::Runtime>(
 /// already has working in the demo.
 struct ResolvedPaths {
     models_root: std::path::PathBuf,
-    whisper_dir: std::path::PathBuf,
+    /// User-chosen Whisper model. Either a directory (ONNX bundle —
+    /// e.g. `whisper-base.en/`) or a `.bin` file (GGML — e.g.
+    /// `whisper-ggml/ggml-large-v3-turbo.bin`). The engine driver
+    /// inspects the path's extension to pick `WhisperCpp` (`.bin`)
+    /// vs `WhisperOnnx` (directory).
+    stt_whisper: std::path::PathBuf,
     vad_file: std::path::PathBuf,
     llm_file: std::path::PathBuf,
     piper_voice: std::path::PathBuf,
@@ -486,7 +491,18 @@ fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPath
     };
 
     Ok(ResolvedPaths {
-        whisper_dir: pick(&models.stt, "VOIXTIN_WHISPER_DIR", "whisper-base.en"),
+        // One STT slot. The `models.stt` value can name either an
+        // ONNX directory (e.g. `whisper-base.en` or
+        // `whisper-large-v3-turbo`) or a GGML file (e.g.
+        // `whisper-ggml/ggml-base.en.bin`). The default points at the
+        // GGML base.en path; existing settings.toml files that name
+        // an ONNX directory are honoured and route to the WhisperOnnx
+        // backend instead — see `build_engine_settings`.
+        stt_whisper: pick(
+            &models.stt,
+            "VOIXTIN_WHISPER_MODEL",
+            "whisper-ggml/ggml-base.en.bin",
+        ),
         vad_file: pick(&models.vad, "VOIXTIN_VAD_FILE", "silero-vad/silero_vad.onnx"),
         llm_file: pick(
             &models.llm,
@@ -756,17 +772,66 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
         min_silence_ms: None,
         min_speech_frames: None,
     };
-    let stt = SttSettings::WhisperOnnx {
-        model: Some(paths.whisper_dir.clone()),
-        sample_rate: 16_000,
-        use_gpu: false,
-        initial_prompt: None,
-        intra_op_threads: None, // runtime allocator fills this
+    // STT routing: pick WhisperCpp (whisper.cpp + Metal) when
+    // `models.stt` resolves to a `.bin` file, else WhisperOnnx
+    // (ORT + CoreML EP) for directory-named ONNX bundles. This
+    // honours whatever the user picked in the Models page —
+    // whisper-base.en GGML, whisper-large-v3-turbo GGML, or either
+    // ONNX variant — without forcing a backend choice on them.
+    //
+    // Default (empty/no settings) lands at `whisper-ggml/ggml-base.en.bin`
+    // (see `resolve_paths`) so a fresh install gets the fast Metal
+    // path automatically.
+    let stt_is_ggml = paths
+        .stt_whisper
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false);
+    let stt = if stt_is_ggml {
+        log::info!(
+            "engine: STT routing -> WhisperCpp (.bin file at {:?})",
+            paths.stt_whisper,
+        );
+        SttSettings::WhisperCpp {
+            model: Some(paths.stt_whisper.clone()),
+            sample_rate: 16_000,
+            // `use_gpu` flips both `WhisperContextParameters.use_gpu`
+            // and `flash_attn` in `runtime_cpp.rs`. True on macOS so
+            // Metal engages.
+            use_gpu: cfg!(target_os = "macos"),
+            initial_prompt: None,
+        }
+    } else {
+        log::info!(
+            "engine: STT routing -> WhisperOnnx (directory at {:?})",
+            paths.stt_whisper,
+        );
+        SttSettings::WhisperOnnx {
+            model: Some(paths.stt_whisper.clone()),
+            sample_rate: 16_000,
+            use_gpu: cfg!(target_os = "macos"),
+            initial_prompt: None,
+            intra_op_threads: None,
+        }
+    };
+    // GPU layer offload. 99 is "offload everything llama.cpp can"; on
+    // models with fewer layers (like our 49-layer one) llama.cpp caps
+    // it to the actual layer count, so 99 is safe shorthand for "all".
+    // Gated on the build's hardware-acceleration feature so the cargo
+    // alias is the single source of truth:
+    //   cargo app          → 0 (CPU only on every platform)
+    //   cargo app-cuda     → 99 (NVIDIA, llama.cpp/cuda backend)
+    //   cargo app-metal    → 99 (Apple Silicon, llama.cpp/metal backend)
+    let n_gpu_layers: u32 = if cfg!(any(feature = "cuda", feature = "metal")) {
+        99
+    } else {
+        0
     };
     let llm = LlmSettings::LlamaCpp {
         model: Some(paths.llm_file.clone()),
         n_ctx: 4096,
-        n_gpu_layers: 0,
+        n_gpu_layers,
         seed: 0xFFFF_FFFF,
         threads: 0,
     };

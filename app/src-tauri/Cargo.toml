@@ -14,6 +14,17 @@ tauri-build = "2.0.0-rc"
 # MCP for tool calls, and serde for forwarding `EngineEvent` payloads
 # to the webview via Tauri's IPC.
 voixtin-core = { path = "../../core", features = [
+    # whisper.cpp is the primary STT path. With llama-cpp-2's
+    # `dynamic-link` feature on (set in core/Cargo.toml), the two
+    # crates' ggml copies live in distinct linkage namespaces — the
+    # historical "can't ship both" blocker is gone. On macOS this
+    # build pulls `whisper-rs/metal` so encoder + decoder run on the
+    # Apple Silicon GPU with flash-attention, matching the
+    # handy / WhisperKit fast path.
+    "arch-whisper-cpp",
+    # Whisper-ONNX is kept compiled in as a fallback STT path.
+    # Selectable via SttSettings::WhisperOnnx; useful when whisper.cpp
+    # misbehaves on a specific machine or for ONNX-only smoke tests.
     "arch-whisper-onnx",
     "arch-llama-cpp",
     "arch-kokoro",
@@ -88,9 +99,15 @@ tempfile = "3"
 [features]
 # Default off. The accelerated paths are vendor-specific — pick one
 # at build time:
-#   cargo app                              CPU only (default)
-#   cargo build --features cuda ...        NVIDIA CUDA build
-#   cargo build --features mlx  ...        Apple Silicon MLX build
+#   cargo app                              CPU baseline (macOS still
+#                                          gets CoreML EP for STT —
+#                                          that's target-conditional,
+#                                          not feature-gated)
+#   cargo app-cuda     (--features cuda)   NVIDIA CUDA llama.cpp
+#                                          backend, n_gpu_layers=99
+#   cargo app-metal    (--features metal)  Apple Silicon Metal
+#                                          llama.cpp backend,
+#                                          n_gpu_layers=99
 default = []
-cuda = ["voixtin-core/cuda"]
-mlx  = ["voixtin-core/mlx"]
+cuda  = ["voixtin-core/cuda"]
+metal = ["voixtin-core/metal"]

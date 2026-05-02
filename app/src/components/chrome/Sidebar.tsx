@@ -8,6 +8,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   MicIcon,
+  ModelsIcon,
   MoonIcon,
   SettingsIcon,
   SunIcon,
@@ -20,7 +21,7 @@ import { isMac, MacTrafficLights } from "./WindowControls";
 // item until `feat/tauri-history-page` ships actual transcript
 // persistence + listing. The `history` ViewKey is kept so the type
 // is forward-compatible.
-export type ViewKey = "talk" | "history" | "voices" | "settings";
+export type ViewKey = "talk" | "history" | "voices" | "models" | "settings";
 
 interface Props {
   collapsed: boolean;
@@ -34,6 +35,7 @@ interface Props {
 const NAV: Array<{ key: ViewKey; label: string; Icon: typeof MicIcon }> = [
   { key: "talk", label: "Talk", Icon: MicIcon },
   { key: "voices", label: "Voices", Icon: VoicesIcon },
+  { key: "models", label: "Models", Icon: ModelsIcon },
   { key: "settings", label: "Settings", Icon: SettingsIcon },
 ];
 

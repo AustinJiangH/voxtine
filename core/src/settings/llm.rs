@@ -27,9 +27,8 @@ pub enum LlmBackend {
     Mock(MistralEngine),
     #[cfg(feature = "arch-llama-cpp")]
     LlamaCpp(LlamaCppEngine),
-    // Future backends slot in the same way:
-    //   #[cfg(feature = "llm-mlx")]       Mlx(MlxEngine),
-    //   #[cfg(feature = "llm-openvino")]  OpenVino(OpenVinoEngine),
+    // Future backends slot in the same way, gated behind a per-
+    // backend `arch-*` Cargo feature when added.
 }
 
 impl LlmProvider for LlmBackend {

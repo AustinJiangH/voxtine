@@ -63,9 +63,21 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 /// Minimum interval between partial-transcript Transcribe runs.
-/// Re-exported via `Pipeline` / `BrainPipeline`'s constants — kept
-/// in lock-step with the pre-Phase-E inlined value.
-pub(crate) const PARTIAL_INTERVAL: Duration = Duration::from_millis(200);
+///
+/// History:
+/// * 200 ms originally — overloaded the worker because each partial
+///   was a full 30 s mel encode + O(n²) prefix re-feed.
+/// * 3 s as a bridge fix while the per-partial cost was still high
+///   (no KV cache, ORT-Whisper CPU EP).
+/// * **2 s now**, after GGML+Metal+flash-attention shipped on the
+///   primary path and KV-cache merged decoder shipped on the ONNX
+///   fallback. Per-partial cost is in the 50-200 ms range, so we
+///   could fire much more often — but updating the gray
+///   "you're saying X..." bubble multiple times per second is more
+///   visual noise than information. 2 s gives a partial roughly
+///   every clause boundary in natural speech, which feels live
+///   without burning encoder cycles for redundant per-frame re-runs.
+pub(crate) const PARTIAL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Speech-end context held between `SpeechEnded` (VAD-silence) and the
 /// matching `Transcribe { is_final: true }` worker result. The pipeline

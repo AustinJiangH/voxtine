@@ -10,3 +10,9 @@
 pub mod session;
 
 pub use session::{build_session, session_factory, validate_inputs};
+#[cfg(target_os = "macos")]
+pub(crate) use session::{build_session_with_coreml, CoreMlOptions};
+// `session_factory_with_coreml` is reserved for future
+// multi-architecture CoreML support — kept on the public(crate)
+// surface but referenced via its full path when needed so we don't
+// trigger unused-import warnings before a second caller lands.

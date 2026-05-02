@@ -1,18 +1,11 @@
-// Guard against combining the two ggml-backed features in one build.
-// `arch-whisper-cpp` and `arch-llama-cpp` each statically link their own
-// copy of ggml; the linker sees duplicate definitions of every
-// `ggml-quants` symbol and fails with hundreds of `error LNK2005` lines
-// on MSVC. Failing at feature-resolve time gives a readable error
-// before the 60-second build wastes everybody's time. Users who need
-// both STT and LLM in one process should stay on the default
-// `arch-whisper-onnx` (which shares ORT with the VAD, no ggml).
-#[cfg(all(feature = "arch-whisper-cpp", feature = "arch-llama-cpp"))]
-compile_error!(
-    "features `arch-whisper-cpp` and `arch-llama-cpp` cannot be enabled \
-     together: both statically link ggml and collide at link time. \
-     Use `arch-whisper-onnx` (default) alongside `arch-llama-cpp`, or \
-     drop `arch-llama-cpp` if you specifically need whisper.cpp."
-);
+// Historical compile-error blocked combining `arch-whisper-cpp` and
+// `arch-llama-cpp` because both statically linked ggml and the symbols
+// collided. Resolved as of `llama-cpp-2 0.1.146`'s `dynamic-link`
+// cargo feature (see `core/Cargo.toml::llama-cpp-2`): llama+ggml are
+// built as separate dylibs, so whisper-rs's static ggml and
+// llama-cpp-2's dynamic ggml live in distinct linkage namespaces.
+// Both features now coexist in the same binary; whisper.cpp is the
+// preferred STT path on macOS via the `metal` whisper-rs feature.
 
 pub mod audio;
 pub mod engine;

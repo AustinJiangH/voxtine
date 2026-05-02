@@ -314,7 +314,15 @@ pub fn list_cached_models() -> Vec<CachedModel> {
 
 pub fn model_cache_status() -> ModelCacheStatus {
     let root = default_models_root();
-    let required = default_model_assets()
+    // Compute the required set DYNAMICALLY from current settings: which
+    // STT path the user chose drives whether `whisper_ggml` (base.en)
+    // or `whisper_ltv_ggml` (turbo) is required, etc. Without this,
+    // the static `required: true` on a single asset will mislead the
+    // gate when the user picks a different model — they'd see "you
+    // need base.en" when they actually configured turbo.
+    let settings = load();
+    let required_ids = required_asset_ids(&settings);
+    let required: Vec<ModelAssetStatus> = default_model_assets()
         .into_iter()
         .map(|asset| {
             let disk_path = root.join(asset.path);
@@ -324,18 +332,108 @@ pub fn model_cache_status() -> ModelCacheStatus {
                 path: asset.path.to_string(),
                 url: asset.url.to_string(),
                 kind: asset.kind,
+                required: required_ids.contains(asset.id),
                 present: disk_path.is_file()
                     && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false),
                 size_bytes: disk_path.metadata().map(|m| m.len()).ok(),
             }
         })
-        .collect::<Vec<_>>();
-    let all_present = required.iter().all(|asset| asset.present);
+        .collect();
+    // `all_present` includes optional fallback assets — used to drive
+    // a "completionist" indicator on the Models page. The
+    // `required_all_present` flag is the load-bearing one: the engine
+    // can boot when every asset with `required == true` (per current
+    // settings) is on disk; alternate-backend / non-chosen assets
+    // don't gate startup.
+    let all_present = required.iter().all(|a| a.present);
+    let required_all_present = required.iter().all(|a| !a.required || a.present);
     ModelCacheStatus {
         root: root.to_string_lossy().to_string(),
         required,
         all_present,
+        required_all_present,
     }
+}
+
+/// Determine which asset IDs are actually needed for the user's
+/// current settings. Looks at:
+///
+/// * `models.stt` — either a GGML `.bin` file path (matches one
+///   asset by exact path) or an ONNX directory name (matches every
+///   asset whose path starts with `<dir>/`).
+/// * `models.llm` — exact-path match on a single GGUF asset.
+/// * `models.tts_engine` — selects the relevant TTS bundle:
+///   `kokoro` → kokoro_model + voice; `chatterbox` → all 5
+///   chatterbox assets; `piper` → piper_voice + config.
+/// * VAD: silero is unconditionally required.
+///
+/// Empty / missing settings fall back to the documented defaults
+/// (whisper-ggml base.en for STT, qwen3-4b for LLM, kokoro for TTS).
+fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'static str> {
+    use std::collections::HashSet;
+    let mut req: HashSet<&'static str> = HashSet::new();
+
+    // VAD: always required.
+    req.insert("silero_vad");
+
+    // STT: match by path. Empty → default GGML base.en.
+    let stt_choice = if settings.models.stt.trim().is_empty() {
+        "whisper-ggml/ggml-base.en.bin"
+    } else {
+        settings.models.stt.as_str()
+    };
+    let stt_dir_prefix = format!("{}/", stt_choice);
+    for asset in default_model_assets() {
+        if asset.path == stt_choice || asset.path.starts_with(&stt_dir_prefix) {
+            req.insert(asset.id);
+        }
+    }
+
+    // LLM: exact-path match. Empty → default qwen3-4b.
+    let llm_choice = if settings.models.llm.trim().is_empty() {
+        "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+    } else {
+        settings.models.llm.as_str()
+    };
+    for asset in default_model_assets() {
+        if asset.path == llm_choice {
+            req.insert(asset.id);
+        }
+    }
+
+    // TTS: pick the right bundle. Empty / unrecognised → kokoro.
+    let tts_engine = if settings.models.tts_engine.trim().is_empty() {
+        "kokoro"
+    } else {
+        settings.models.tts_engine.as_str()
+    };
+    match tts_engine {
+        "kokoro" => {
+            req.insert("kokoro_model");
+            req.insert("kokoro_voice_af_heart");
+        }
+        "chatterbox" => {
+            req.insert("chatterbox_embed_tokens");
+            req.insert("chatterbox_speech_encoder");
+            req.insert("chatterbox_language_model");
+            req.insert("chatterbox_conditional_decoder");
+            req.insert("chatterbox_tokenizer");
+        }
+        "piper" => {
+            req.insert("piper_voice");
+            req.insert("piper_voice_config");
+        }
+        _ => {
+            log::warn!(
+                "model_cache_status: unrecognised tts_engine={tts_engine:?}; \
+                 falling back to kokoro for required-asset check"
+            );
+            req.insert("kokoro_model");
+            req.insert("kokoro_voice_af_heart");
+        }
+    }
+
+    req
 }
 
 pub fn default_models_root() -> PathBuf {
@@ -352,7 +450,15 @@ pub fn default_models_root() -> PathBuf {
 pub struct ModelCacheStatus {
     pub root: String,
     pub required: Vec<ModelAssetStatus>,
+    /// True when every listed asset is on disk (including optional
+    /// fallback files). Used by the Models page for the
+    /// "everything cached" indicator.
     pub all_present: bool,
+    /// True when every asset with `required: true` is on disk. The
+    /// engine can boot when this is true; optional / fallback assets
+    /// don't gate startup. The frontend's auto-init flow gates on
+    /// THIS flag, not `all_present`.
+    pub required_all_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -362,6 +468,11 @@ pub struct ModelAssetStatus {
     pub path: String,
     pub url: String,
     pub kind: ModelKind,
+    /// `true` for assets that the default engine load actually
+    /// reads — STT/LLM/TTS/VAD models the user's current settings
+    /// resolve to. `false` for fallback / alternate-backend assets
+    /// that are downloadable but unused unless the user switches.
+    pub required: bool,
     pub present: bool,
     pub size_bytes: Option<u64>,
 }
@@ -377,18 +488,56 @@ pub struct DefaultModelAsset {
 
 pub fn default_model_assets() -> Vec<DefaultModelAsset> {
     vec![
+        // Primary STT path on macOS: whisper.cpp + Metal +
+        // flash-attention via the `arch-whisper-cpp` build. Single
+        // GGML-format file, ~150 MB, runs encoder + decoder on the
+        // Apple Silicon GPU. This is what `cargo app-metal` uses by
+        // default (see `engine_driver::build_engine_settings`).
+        DefaultModelAsset {
+            id: "whisper_ggml",
+            label: "Whisper base.en (GGML, whisper.cpp + Metal)",
+            path: "whisper-ggml/ggml-base.en.bin",
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
+            kind: ModelKind::SttWhisper,
+        },
+        // Larger GGML variant: distilled large-v3 (turbo). Multilingual,
+        // ~3x slower than base.en on Metal but materially more accurate
+        // on accented English / cross-lingual input. ~1.6 GB. Optional
+        // by default — user opts in via the Models page picker; once
+        // selected, the engine driver routes WhisperCpp at this file.
+        DefaultModelAsset {
+            id: "whisper_ltv_ggml",
+            label: "Whisper large-v3-turbo (GGML, whisper.cpp + Metal)",
+            path: "whisper-ggml/ggml-large-v3-turbo.bin",
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+            kind: ModelKind::SttWhisper,
+        },
+        // Fallback STT path: ONNX Whisper via ORT + CoreML EP. Used
+        // when whisper.cpp isn't viable on the host or when the user
+        // explicitly selects SttSettings::WhisperOnnx. Three files
+        // (encoder + merged-decoder + tokenizer + preprocessor
+        // config) — kept downloadable so the fallback is always
+        // available.
         DefaultModelAsset {
             id: "whisper_encoder",
-            label: "Whisper base.en encoder",
+            label: "Whisper base.en encoder (ONNX, fallback)",
             path: "whisper-base.en/encoder_model.onnx",
             url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model.onnx",
             kind: ModelKind::SttWhisper,
         },
         DefaultModelAsset {
+            // Merged decoder. The Optimum export with KV-cache support
+            // (`decoder_model_merged.onnx`) replaces the plain
+            // `decoder_model.onnx` because the runtime now uses
+            // `past_key_values.*` to avoid the O(n²) prefix re-feed
+            // that dominated transcribe latency. Slightly larger on
+            // disk (~140 MB vs ~85 MB) but ~3-5× faster decode.
+            // Existing installs that still have `decoder_model.onnx`
+            // are honoured by the runtime's fall-back resolution path.
             id: "whisper_decoder",
-            label: "Whisper base.en decoder",
-            path: "whisper-base.en/decoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model.onnx",
+            label: "Whisper base.en decoder (merged, KV-cache)",
+            path: "whisper-base.en/decoder_model_merged.onnx",
+            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model_merged.onnx",
             kind: ModelKind::SttWhisper,
         },
         DefaultModelAsset {

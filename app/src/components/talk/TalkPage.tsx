@@ -14,12 +14,26 @@ import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
 
-export function TalkPage() {
-  // Initialization is handled at the App level (auto-fires on mount).
-  // The mic button here is purely start/end.
-  const { engine, conversation } = useEngineCtx();
+export function TalkPage({
+  onGoToModels,
+}: {
+  /** App-shell hook: switches the visible page to the Models view.
+   * Used by the "models not ready" banner so the user can navigate
+   * to the Models page in one click. */
+  onGoToModels?: () => void;
+} = {}) {
+  // Initialization is handled at the App level (auto-fires on mount
+  // when modelGate.requiredAllPresent is true). The mic button here
+  // is purely start/end.
+  const { engine, conversation, modelGate } = useEngineCtx();
   const { start, end, pending } = engine;
   const { entries, partial, audioLevel, status } = conversation;
+
+  // Models-not-ready banner: visible only when the gate has probed
+  // (`ready`) AND something required is missing. We don't show it on
+  // the brief tick before the gate's first probe lands — that would
+  // flash the banner on every cold start while we're still checking.
+  const modelsNotReady = modelGate.ready && !modelGate.requiredAllPresent;
 
   const micState: MicState = useMemo(
     () => deriveMicState(status, partial),
@@ -63,6 +77,29 @@ export function TalkPage() {
       <div className="absolute top-3 right-4 z-10 pointer-events-auto">
         <VoicePicker />
       </div>
+      {modelsNotReady && (
+        <div className="absolute top-3 left-4 right-32 z-10 pointer-events-auto">
+          <div className="rounded-[8px] border border-[var(--color-warn)] bg-[var(--color-warn)]/10 px-3 py-2.5 flex items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="m-0 text-[13px] font-medium">
+                Required models aren't downloaded yet.
+              </p>
+              <p className="m-0 mt-0.5 text-[12px] text-[var(--color-text-secondary)]">
+                The engine can't start until you download the models for
+                your chosen STT / LLM / TTS.
+              </p>
+            </div>
+            {onGoToModels && (
+              <button
+                onClick={onGoToModels}
+                className="shrink-0 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)]"
+              >
+                Open Models
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <ConversationLog
         entries={entries}
         partial={partial}

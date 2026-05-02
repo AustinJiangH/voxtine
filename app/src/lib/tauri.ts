@@ -124,6 +124,11 @@ export type ModelAssetStatus = {
   path: string;
   url: string;
   kind: ModelKind;
+  /** True for assets the default engine load reads. False for
+   * fallback / alternate-backend assets that are downloadable but
+   * unused unless the user switches settings. AutoInit gates engine
+   * startup on `required && present` only. */
+  required: boolean;
   present: boolean;
   size_bytes: number | null;
 };
@@ -131,7 +136,13 @@ export type ModelAssetStatus = {
 export type ModelCacheStatus = {
   root: string;
   required: ModelAssetStatus[];
+  /** True when every listed asset is on disk (including optional
+   * fallback files). Surfaces a "completionist" indicator on the
+   * Models page. */
   all_present: boolean;
+  /** True when every asset with `required: true` is on disk. The
+   * engine can boot when this is true; AutoInit gates on this. */
+  required_all_present: boolean;
 };
 
 export type ModelDownloadProgress = {

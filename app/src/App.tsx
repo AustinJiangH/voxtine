@@ -16,6 +16,7 @@ import { useState } from "react";
 import { Sidebar, type ViewKey } from "./components/chrome/Sidebar";
 import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
+import { ModelDownloadPage } from "./components/models/ModelDownloadPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
 import { VoicesPage } from "./components/voices/VoicesPage";
@@ -36,6 +37,10 @@ export default function App() {
 function Shell() {
   const { isDark, toggle: toggleTheme } = useTheme();
   const { collapsed, toggle: toggleSidebar } = useSidebar();
+  // The user always lands on the Talk page. If required models are
+  // missing, the Talk page itself surfaces a banner that points at
+  // the Models page — keeps the routing user-driven instead of
+  // auto-redirecting away from the canonical default view.
   const [view, setView] = useState<ViewKey>("talk");
 
   return (
@@ -78,9 +83,10 @@ function Shell() {
          * so the two read as siblings, not as "panel + bare canvas".
          * Page components render directly inside this panel. */}
         <main className="glass-1 flex-1 min-w-0 flex flex-col overflow-hidden rounded-[12px] relative">
-          {view === "talk" && <TalkPage />}
+          {view === "talk" && <TalkPage onGoToModels={() => setView("models")} />}
           {view === "history" && <HistoryPage />}
           {view === "voices" && <VoicesPage />}
+          {view === "models" && <ModelDownloadPage />}
           {view === "settings" && <SettingsPage />}
         </main>
       </div>

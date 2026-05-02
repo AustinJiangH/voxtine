@@ -201,12 +201,21 @@ impl SttSettings {
                 use_gpu,
                 initial_prompt,
             } => {
-                let path = resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_dir)?;
+                // GGML format: a single `.bin` file. Distinct from
+                // the ONNX-Whisper `stt_whisper_dir` (which is a
+                // directory of three+ ONNX files).
+                let path = resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_ggml)?;
                 let engine = WhisperEngine::new(SttConfig {
                     model_path: path.to_string_lossy().into_owned(),
                     sample_rate: *sample_rate,
                     use_gpu: *use_gpu,
                     initial_prompt: initial_prompt.clone(),
+                    // intra_op_threads is an ORT-specific knob; the
+                    // whisper.cpp backend uses its own per-call
+                    // `n_threads` (set inside `runtime_cpp.rs::transcribe`
+                    // based on `is_final`). Pass None so the field is
+                    // populated but unused on this path.
+                    intra_op_threads: None,
                 })?;
                 Ok(SttBackend::WhisperCpp(engine))
             }

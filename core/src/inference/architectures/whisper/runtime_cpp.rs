@@ -1,10 +1,22 @@
 //! whisper.cpp-backed STT (via the `whisper-rs` crate).
 //!
-//! Gated behind the `arch-whisper-cpp` Cargo feature. This backend
-//! statically links ggml; combining it with `arch-llama-cpp` in the
-//! same binary produces duplicate-symbol link errors on MSVC. If you
-//! need both STT and LLM in the same process, use the default ONNX
-//! Whisper backend (`arch-whisper-onnx`) instead.
+//! Gated behind the `arch-whisper-cpp` Cargo feature. Historically
+//! this backend was opt-in only because `whisper-rs` and
+//! `llama-cpp-2` each statically embedded their own copy of `ggml`
+//! and the symbols collided at link time. As of `llama-cpp-2 0.1.146`
+//! we enable the `dynamic-link` cargo feature which builds llama+ggml
+//! as separate dylibs (`BUILD_SHARED_LIBS=ON` + `GGML_BACKEND_DL=ON`);
+//! the two ggml copies (whisper-rs's static one and llama-cpp-2's
+//! dynamic one) live in distinct linkage namespaces and don't
+//! collide.
+//!
+//! On macOS this build pulls `whisper-rs/metal`, which compiles in
+//! whisper.cpp's Metal backend. We additionally set `use_gpu = true`
+//! and `flash_attn = true` on the context so the encoder + decoder
+//! run on the Apple Silicon GPU with the flash-attention kernel — the
+//! handy / WhisperKit-style configuration. Per published M-series
+//! benchmarks this is roughly 10-20× realtime on `base.en` and the
+//! perceived "sub-100 ms STT" experience for short utterances.
 
 #![cfg(feature = "arch-whisper-cpp")]
 
@@ -35,9 +47,23 @@ impl WhisperEngine {
             anyhow::bail!("Whisper model not found at {}", config.model_path);
         }
 
-        let params = WhisperContextParameters::default();
+        let mut params = WhisperContextParameters::default();
+        // Engage the Metal (macOS) / CUDA (other platforms) backend
+        // when whisper-rs was built with the corresponding feature.
+        // `use_gpu = true` + `flash_attn = true` is the
+        // handy / WhisperKit-style fast path on Apple Silicon.
+        // `config.use_gpu` is the user's per-engine toggle (defaults
+        // to true on macOS; see `app/src-tauri/src/engine_driver.rs`).
+        params.use_gpu = config.use_gpu;
+        params.flash_attn = config.use_gpu;
         let ctx = WhisperContext::new_with_params(&config.model_path, params)
             .context("Failed to load Whisper model")?;
+        log::info!(
+            "WhisperEngine: loaded model={} use_gpu={} flash_attn={}",
+            config.model_path,
+            config.use_gpu,
+            config.use_gpu,
+        );
 
         Ok(Self {
             ctx,
@@ -92,22 +118,34 @@ impl SttProvider for WhisperEngine {
             return Ok(Transcript::now(String::new(), is_final));
         }
 
-        // Greedy for fast partial passes; beam search for the final, high-quality pass.
+        // Greedy for fast partial passes; beam search for the final,
+        // high-quality pass. Beam=3 matches handy / transcribe-rs;
+        // beam=5 was the historical voixtin choice but 3 is the
+        // production default and runs ~30-40% faster with negligible
+        // quality loss.
         let strategy = if is_final {
             SamplingStrategy::BeamSearch {
-                beam_size: 5,
+                beam_size: 3,
                 patience: -1.0,
             }
         } else {
             SamplingStrategy::Greedy { best_of: 1 }
         };
         let mut params = FullParams::new(strategy);
+        // GPU offload does the work; spinning lots of host threads
+        // contends with Metal's GCD queues. Keep modest (handy uses 4
+        // for finals, 2 for partials).
         params.set_n_threads(if is_final { 4 } else { 2 });
         params.set_language(Some("en"));
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        // Each transcribe call covers a complete VAD-bounded utterance;
+        // there's no sliding-context dependency on the previous one.
+        // Disabling cross-call context speeds finals up and matches
+        // handy's push-to-talk semantics.
+        params.set_no_context(true);
         if let Some(prompt) = self.config.initial_prompt.as_deref() {
             params.set_initial_prompt(prompt);
         }
