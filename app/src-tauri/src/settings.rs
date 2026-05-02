@@ -170,8 +170,25 @@ fn default_greeting() -> String {
 }
 
 fn default_system_prompt() -> String {
-    "You are a helpful, concise voice assistant. Keep replies short \
-     and conversational; the user is listening, not reading."
+    // The reply is read aloud by a TTS engine, not rendered as text.
+    // Anything that's purely visual formatting (markdown, bullet
+    // lists, code fences, headers) gets read literally by the synth
+    // — "asterisk asterisk bold asterisk asterisk" — and breaks the
+    // illusion of a conversation. Spell the constraint out so the
+    // model doesn't reach for those by default.
+    "You are a helpful, concise voice assistant. Your reply is read \
+     aloud by a text-to-speech engine, so write the way you would \
+     speak. Keep replies short and conversational; the user is \
+     listening, not reading.\n\
+     \n\
+     Plain text only. No markdown of any kind: no **bold**, no \
+     *italics*, no `code`, no code fences, no headers, no bullet \
+     lists, no numbered lists, no tables, no horizontal rules. No \
+     emoji. Do not spell out URLs, file paths, or long alphanumeric \
+     IDs. Write numbers, symbols, and units as a person would say \
+     them (\"fifty percent\" not \"50%\", \"and\" not \"&\"). If you \
+     need to enumerate items, weave them into sentences (\"first… \
+     second… and finally…\") instead of using a list."
         .into()
 }
 
