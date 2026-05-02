@@ -294,12 +294,19 @@ async-trait = { version = "0.1", optional = true }
 # top-level `ort = "2.0.0-rc.12"` line still applies; this just
 # adds the macOS-only feature flag.
 ort = { version = "2.0.0-rc.12", features = ["coreml"] }
-# whisper-rs's Metal backend on macOS targets. Cargo merges features
-# across dep declarations, so this stacks with the top-level
+# whisper-rs's Metal + CoreML backends on macOS targets. Cargo merges
+# features across dep declarations, so this stacks with the top-level
 # `whisper-rs = { ..., optional = true }` line. Only applies when the
 # `arch-whisper-cpp` feature is also active (the optional dep is
 # skipped otherwise, so this entry is a no-op until then).
-whisper-rs = { version = "0.16.0", optional = true, features = ["metal"] }
+#
+# `coreml` builds whisper.cpp with `WHISPER_COREML=1` so the encoder
+# can run on the Apple Neural Engine via a `.mlmodelc` bundle next to
+# the GGML weights. Decoder still runs on Metal (set via
+# `WhisperContextParameters.use_gpu = true`). whisper.cpp auto-detects
+# the `<basename>-encoder.mlmodelc/` directory at load time; if it's
+# missing, falls back to Metal-only encoder transparently.
+whisper-rs = { version = "0.16.0", optional = true, features = ["metal", "coreml"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = [

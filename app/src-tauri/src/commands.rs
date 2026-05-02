@@ -225,6 +225,17 @@ pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, S
             std::fs::remove_file(&path)
                 .map_err(|e| format!("deleting {}: {e}", asset.path))?;
         }
+        // Zip-bundle assets: the on-disk artifact is the extracted
+        // directory (zip itself is removed post-extract). Strip the
+        // `.zip` suffix and remove that directory if present.
+        if asset.path.ends_with(".zip") {
+            let unpacked = root.join(asset.path.trim_end_matches(".zip"));
+            if unpacked.is_dir() {
+                std::fs::remove_dir_all(&unpacked).map_err(|e| {
+                    format!("deleting unpacked bundle {unpacked:?}: {e}")
+                })?;
+            }
+        }
     }
     for parent in &touched_parents {
         let coreml_cache = parent.join(".coreml-cache");
@@ -404,6 +415,29 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
             .map_err(|e| format!("installing downloaded model {dest:?}: {e}"))?;
 
         let final_bytes = dest.metadata().map(|m| m.len()).unwrap_or(bytes_total);
+
+        // Zip-bundle assets (asset path ends in `.zip`): extract
+        // adjacent to the zip and remove the zip file. The asset's
+        // present-check looks at the extracted directory, not the
+        // zip — so leaving the zip on disk would only waste space.
+        // whisper.cpp's CoreML support expects `.mlmodelc/`
+        // directories, not zips.
+        if asset.path.ends_with(".zip") {
+            if let Err(e) = extract_zip_in_place(&dest) {
+                emit_progress(
+                    &app,
+                    asset,
+                    "error",
+                    idx,
+                    total,
+                    final_bytes,
+                    bytes_total,
+                    Some(format!("zip extraction failed: {e}")),
+                );
+                return Err(format!("extracting {dest:?}: {e}"));
+            }
+        }
+
         emit_progress(
             &app,
             asset,
@@ -423,6 +457,84 @@ fn partial_path(dest: &std::path::Path) -> std::path::PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".partial");
     std::path::PathBuf::from(os)
+}
+
+/// Extract a zip file in place: writes contents to the zip's parent
+/// directory, then removes the zip itself. Used for `.mlmodelc.zip`
+/// model bundles (whisper.cpp's CoreML encoder format) where the
+/// runtime expects an unpacked `.mlmodelc/` directory adjacent to
+/// the GGML weights file.
+///
+/// Defensive against zip-slip (malicious archives that try to escape
+/// the destination via `../` paths). Each entry's path is verified
+/// to be under the parent directory before writing.
+fn extract_zip_in_place(zip_path: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+
+    let parent = zip_path
+        .parent()
+        .ok_or_else(|| format!("zip has no parent directory: {zip_path:?}"))?
+        .to_path_buf();
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("canonicalize parent {parent:?}: {e}"))?;
+
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("open zip {zip_path:?}: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("read zip archive {zip_path:?}: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry {i}: {e}"))?;
+        let rel = match entry.enclosed_name() {
+            Some(p) => p.to_path_buf(),
+            None => continue, // skip absolute / parent-traversing entries
+        };
+        let out_path = parent.join(&rel);
+
+        // Zip-slip guard: ensure the resolved path stays under the
+        // parent. We can't `canonicalize()` non-existent paths, so
+        // walk the components and reject any `..`.
+        if rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(format!("zip entry escapes destination: {rel:?}"));
+        }
+        // Also verify the joined path's prefix (after canonicalising
+        // the existing parent) — belt and suspenders for symlinked
+        // parents.
+        if !out_path.starts_with(&canonical_parent)
+            && !out_path.starts_with(&parent)
+        {
+            return Err(format!("zip entry outside destination: {out_path:?}"));
+        }
+
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| format!("mkdir {out_path:?}: {e}"))?;
+        } else {
+            if let Some(parent_dir) = out_path.parent() {
+                std::fs::create_dir_all(parent_dir)
+                    .map_err(|e| format!("mkdir {parent_dir:?}: {e}"))?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)
+                .map_err(|e| format!("create {out_path:?}: {e}"))?;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("read zip entry {rel:?}: {e}"))?;
+            std::io::Write::write_all(&mut out_file, &buf)
+                .map_err(|e| format!("write {out_path:?}: {e}"))?;
+        }
+    }
+
+    std::fs::remove_file(zip_path)
+        .map_err(|e| format!("remove zip after extract {zip_path:?}: {e}"))?;
+    log::info!(
+        "extract_zip_in_place: {} entries extracted under {parent:?}",
+        archive.len(),
+    );
+    Ok(())
 }
 
 fn emit_progress<R: tauri::Runtime>(

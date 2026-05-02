@@ -325,7 +325,27 @@ pub fn model_cache_status() -> ModelCacheStatus {
     let required: Vec<ModelAssetStatus> = default_model_assets()
         .into_iter()
         .map(|asset| {
-            let disk_path = root.join(asset.path);
+            // Zip-bundle assets (path ends `.zip`): the downloader
+            // extracts adjacent and deletes the zip, so the live
+            // artifact on disk is the unpacked directory. Strip the
+            // `.zip` suffix and check the directory's existence.
+            let is_zip_bundle = asset.path.ends_with(".zip");
+            let disk_path = if is_zip_bundle {
+                root.join(asset.path.trim_end_matches(".zip"))
+            } else {
+                root.join(asset.path)
+            };
+            let present = if is_zip_bundle {
+                disk_path.is_dir()
+            } else {
+                disk_path.is_file()
+                    && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            };
+            let size_bytes = if is_zip_bundle {
+                disk_dir_size(&disk_path)
+            } else {
+                disk_path.metadata().map(|m| m.len()).ok()
+            };
             ModelAssetStatus {
                 id: asset.id.to_string(),
                 label: asset.label.to_string(),
@@ -333,9 +353,8 @@ pub fn model_cache_status() -> ModelCacheStatus {
                 url: asset.url.to_string(),
                 kind: asset.kind,
                 required: required_ids.contains(asset.id),
-                present: disk_path.is_file()
-                    && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false),
-                size_bytes: disk_path.metadata().map(|m| m.len()).ok(),
+                present,
+                size_bytes,
             }
         })
         .collect();
@@ -388,6 +407,18 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
             req.insert(asset.id);
         }
     }
+    // Optional ANE encoder bundles: the matching `.mlmodelc.zip`
+    // companion to a GGML file isn't strictly required (whisper.cpp
+    // falls back to its Metal encoder if the bundle is missing), but
+    // marking it required when the user has the matching GGML
+    // selected nudges them to download it for the ~3× encoder
+    // speedup. If we wanted it strictly optional, we'd handle that
+    // here — for now, ANE is part of the "everything is fast" story.
+    if stt_choice == "whisper-ggml/ggml-base.en.bin" {
+        req.insert("whisper_ggml_coreml");
+    } else if stt_choice == "whisper-ggml/ggml-large-v3-turbo.bin" {
+        req.insert("whisper_ltv_ggml_coreml");
+    }
 
     // LLM: exact-path match. Empty → default qwen3-4b.
     let llm_choice = if settings.models.llm.trim().is_empty() {
@@ -434,6 +465,36 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     }
 
     req
+}
+
+/// Total size in bytes of every regular file under `dir`, summed
+/// recursively. Used for the "size on disk" indicator of a
+/// zip-extracted bundle (e.g. an unpacked `.mlmodelc/` directory).
+/// Returns `None` if the directory can't be read; partial-walk
+/// errors during traversal are silently skipped (the indicator is
+/// best-effort).
+fn disk_dir_size(dir: &std::path::Path) -> Option<u64> {
+    if !dir.is_dir() {
+        return None;
+    }
+    fn walk(p: &std::path::Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(p) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else if meta.is_file() {
+                *total += meta.len();
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(dir, &mut total);
+    Some(total)
 }
 
 pub fn default_models_root() -> PathBuf {
@@ -500,6 +561,22 @@ pub fn default_model_assets() -> Vec<DefaultModelAsset> {
             url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
             kind: ModelKind::SttWhisper,
         },
+        // ANE encoder bundle for base.en. Optional companion to
+        // `whisper_ggml`. When present in the same directory as the
+        // GGML file, whisper.cpp (built with `WHISPER_COREML=1` via
+        // our `whisper-rs/coreml` feature) auto-detects it and runs
+        // the encoder on the Apple Neural Engine instead of Metal —
+        // ~3× encoder speedup per Apple's published numbers. The
+        // download path ends in `.zip`; the model downloader extracts
+        // it adjacent to itself and removes the zip. The
+        // present-check looks at the unpacked `.mlmodelc/` directory.
+        DefaultModelAsset {
+            id: "whisper_ggml_coreml",
+            label: "Whisper base.en — Apple Neural Engine encoder (CoreML)",
+            path: "whisper-ggml/ggml-base.en-encoder.mlmodelc.zip",
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-encoder.mlmodelc.zip",
+            kind: ModelKind::SttWhisper,
+        },
         // Larger GGML variant: distilled large-v3 (turbo). Multilingual,
         // ~3x slower than base.en on Metal but materially more accurate
         // on accented English / cross-lingual input. ~1.6 GB. Optional
@@ -510,6 +587,17 @@ pub fn default_model_assets() -> Vec<DefaultModelAsset> {
             label: "Whisper large-v3-turbo (GGML, whisper.cpp + Metal)",
             path: "whisper-ggml/ggml-large-v3-turbo.bin",
             url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+            kind: ModelKind::SttWhisper,
+        },
+        // ANE encoder bundle for large-v3-turbo. Same role as
+        // `whisper_ggml_coreml` but for the larger model — the
+        // encoder cost is more visible on turbo so the ANE win is
+        // proportionally larger.
+        DefaultModelAsset {
+            id: "whisper_ltv_ggml_coreml",
+            label: "Whisper large-v3-turbo — Apple Neural Engine encoder (CoreML)",
+            path: "whisper-ggml/ggml-large-v3-turbo-encoder.mlmodelc.zip",
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip",
             kind: ModelKind::SttWhisper,
         },
         // Fallback STT path: ONNX Whisper via ORT + CoreML EP. Used

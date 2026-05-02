@@ -71,6 +71,12 @@ tracing-appender = "0.2"
 # ~/Library/Application Support/voixtin on macOS).
 toml = "0.8"
 dirs = "5"
+# Zip extraction for `.mlmodelc.zip` model bundles (whisper.cpp's ANE
+# encoder format). After curl downloads the zip, we extract it next
+# to itself and remove the zip file. `default-features = false` skips
+# the optional crypto/aes deps we don't need for these unencrypted
+# Apple-distributed bundles.
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
 # Native OS-level translucency. macOS: NSVisualEffectView via the
 # private "vibrancy" API. Windows 11+: Mica / Acrylic via the modern
