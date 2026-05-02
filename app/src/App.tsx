@@ -12,7 +12,7 @@
 // TalkPage (mic + transcript), Settings (engine status hint) all
 // read from the same listener instance.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Sidebar, type ViewKey } from "./components/chrome/Sidebar";
 import { isMac, WinControls } from "./components/chrome/WindowControls";
 import { HistoryPage } from "./components/history/HistoryPage";
@@ -21,7 +21,7 @@ import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
 import { VoicesPage } from "./components/voices/VoicesPage";
 import { AutoInit } from "./hooks/AutoInit";
-import { EngineProvider } from "./hooks/EngineProvider";
+import { EngineProvider, useEngineCtx } from "./hooks/EngineProvider";
 import { useSidebar } from "./hooks/useSidebar";
 import { useTheme } from "./hooks/useTheme";
 
@@ -37,11 +37,25 @@ export default function App() {
 function Shell() {
   const { isDark, toggle: toggleTheme } = useTheme();
   const { collapsed, toggle: toggleSidebar } = useSidebar();
-  // The user always lands on the Talk page. If required models are
-  // missing, the Talk page itself surfaces a banner that points at
-  // the Models page — keeps the routing user-driven instead of
-  // auto-redirecting away from the canonical default view.
+  const { modelGate } = useEngineCtx();
   const [view, setView] = useState<ViewKey>("talk");
+
+  // First-load redirect: the canonical view is Talk, but if required
+  // models aren't on disk yet there's nothing to talk to. Drop the
+  // user on the Models page so they can download what's missing.
+  // One-shot — fires once after the gate's first probe lands.
+  // Subsequent navigation is user-driven (sidebar). If they manually
+  // navigate back to Talk while models are still missing, the
+  // dialog inside TalkPage handles that case.
+  const redirectedRef = useRef(false);
+  useEffect(() => {
+    if (redirectedRef.current) return;
+    if (!modelGate.ready) return;
+    redirectedRef.current = true;
+    if (!modelGate.requiredAllPresent) {
+      setView("models");
+    }
+  }, [modelGate.ready, modelGate.requiredAllPresent]);
 
   return (
     <>
