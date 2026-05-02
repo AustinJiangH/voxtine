@@ -193,30 +193,27 @@ const TTS_CHOICES: ModelChoice[] = [
 
 // Build a static asset-id → sectionId map for routing progress events.
 //
-// TTS engine selection lives on the Voices page now — this page is the
-// single home for "download and pick the STT and LLM bundles", but
-// "pick a TTS engine and voice" is one decision and belongs in one
-// place. `TTS_CHOICES` is still defined above because the Voices
-// page imports it to know which engine bundles exist + which assets
-// each one needs; it just isn't surfaced in the picker section here.
+// All three sections (STT / LLM / TTS) live on this page — Models is
+// the single home for "what files are on disk." For STT and LLM,
+// Apply both downloads files AND switches the engine to that
+// bundle. For TTS, Apply ONLY downloads — engine + voice selection
+// happens on the Voices page (which scopes itself to whatever's
+// been downloaded here). Keeps the two responsibilities clean:
+// Models = installation, Voices = selection.
 const ALL_SECTION_CONFIGS = [
   { sectionId: "stt", sectionLabel: "STT", label: "Speech to text", choices: STT_CHOICES },
   { sectionId: "llm", sectionLabel: "LLM", label: "Assistant", choices: LLM_CHOICES },
+  { sectionId: "tts", sectionLabel: "TTS", label: "Text to speech", choices: TTS_CHOICES },
 ] as const;
 
-// TTS asset → bundle map (for the Downloaded list at the bottom of
-// this page, which still shows TTS-bundle entries the user has
-// installed and lets them delete those files). The picker section
-// at the top intentionally excludes TTS.
-const TTS_SECTION_CONFIG = {
-  sectionId: "tts",
-  sectionLabel: "TTS",
-  label: "Text to speech",
-  choices: TTS_CHOICES,
-} as const;
+/// Sections whose Apply button only downloads files (doesn't write
+/// the bundle's `settings` patch or trigger an engine reinit).
+/// TTS engine selection lives on the Voices page; the Models page
+/// just gets the bytes onto disk.
+const DOWNLOAD_ONLY_SECTIONS = new Set<string>(["tts"]);
 
 const ASSET_SECTION_MAP = new Map<string, string>();
-[...ALL_SECTION_CONFIGS, TTS_SECTION_CONFIG].forEach(({ sectionId, choices }) => {
+ALL_SECTION_CONFIGS.forEach(({ sectionId, choices }) => {
   choices.forEach((choice) => {
     choice.assetIds.forEach((id) => ASSET_SECTION_MAP.set(id, sectionId));
   });
@@ -325,6 +322,20 @@ export function ModelDownloadPage() {
         // progress bar itself is no longer meaningful.
         clearSectionProgress(sectionId);
       }
+      // Download-only sections (TTS today) just want files on disk;
+      // engine activation happens elsewhere (Voices page). Skip
+      // settings persistence + engine reinit for those, but still
+      // refresh the cache state so the bundle's "Downloaded"
+      // affordance flips immediately.
+      if (DOWNLOAD_ONLY_SECTIONS.has(sectionId)) {
+        const finalCache = await getModelCacheStatus();
+        setState((prev) =>
+          prev.kind === "loaded" ? { ...prev, cache: finalCache } : prev,
+        );
+        await modelGate.refresh();
+        return;
+      }
+
       const current = await getSettings();
       const next: AppSettings = {
         ...current,
@@ -343,19 +354,7 @@ export function ModelDownloadPage() {
       // landed on disk.
       await modelGate.refresh();
       // Apply the new model choice to the engine. If nothing is
-      // running yet, do a cold initialize. Otherwise reinitialize —
-      // the driver tears the live engine down and rebuilds it with
-      // the freshly-persisted settings, so swapping TTS from Kokoro
-      // → Chatterbox actually changes what comes out of the
-      // speaker. Without this, the new choice would only take
-      // effect at the next app restart, which is what the user just
-      // hit ("set to chatterbox, still uses kokoro").
-      //
-      // `loading` also routes to reinitialize: the driver processes
-      // commands sequentially, so a reinit queued mid-load runs
-      // after the in-flight build finishes — and the in-flight
-      // build was started against the *old* settings, so we still
-      // need a rebuild against the new ones.
+      // running yet, do a cold initialize. Otherwise reinitialize.
       const status = conversation.status.kind;
       if (status === "uninitialized" || status === "error") {
         await engine.initialize({});
@@ -437,10 +436,8 @@ export function ModelDownloadPage() {
   };
 
   // Bundles with at least one file on disk — shown in the Downloaded
-  // section. Includes TTS bundles even though the picker section
-  // doesn't expose them, so users can still see / delete files for
-  // engines they downloaded earlier.
-  const downloadedBundles = [...ALL_SECTION_CONFIGS, TTS_SECTION_CONFIG].flatMap(
+  // section.
+  const downloadedBundles = ALL_SECTION_CONFIGS.flatMap(
     ({ sectionLabel, choices }) =>
       (choices as ModelChoice[]).flatMap((choice) => {
         const presentAssets = choice.assetIds
@@ -480,14 +477,6 @@ export function ModelDownloadPage() {
         </button>
       </div>
 
-      <p className="mb-4 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] px-3 py-2 text-[12px] text-[var(--color-text-secondary)] leading-snug">
-        Text-to-speech engines and voices are managed on the{" "}
-        <span className="font-semibold text-[var(--color-text-primary)]">
-          Voices
-        </span>{" "}
-        page — pick the engine and voice in one place there.
-      </p>
-
       <div className="grid gap-3">
         {ALL_SECTION_CONFIGS.map(({ sectionId, label, choices }) => {
           const value = selectionState[sectionId];
@@ -507,6 +496,7 @@ export function ModelDownloadPage() {
               choices={choices as ModelChoice[]}
               missingCount={missingCount}
               isActive={isActive}
+              downloadOnly={DOWNLOAD_ONLY_SECTIONS.has(sectionId)}
               downloading={downloading}
               progress={sectionProgress[sectionId] ?? null}
               error={sectionError[sectionId] ?? ""}
@@ -576,6 +566,7 @@ function ChoicePanel({
   choices,
   missingCount,
   isActive,
+  downloadOnly,
   downloading,
   progress,
   error,
@@ -587,6 +578,11 @@ function ChoicePanel({
   choices: ModelChoice[];
   missingCount: number;
   isActive: boolean;
+  /// True for sections whose Apply only downloads — no settings
+  /// patch, no engine reinit. Suppresses the "Active" badge (engine
+  /// status is meaningful elsewhere) and changes the post-download
+  /// button label so it doesn't claim to "Use" the choice.
+  downloadOnly: boolean;
   downloading: boolean;
   progress: ModelDownloadProgress | null;
   error: string;
@@ -594,6 +590,9 @@ function ChoicePanel({
   onApply: () => void;
 }) {
   const choice = mustFind(choices, value);
+  const fullyDownloaded = missingCount === 0;
+  const showActiveBadge = !downloadOnly && isActive && fullyDownloaded;
+  const showDownloadedBadge = downloadOnly && fullyDownloaded;
 
   return (
     <section className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-3">
@@ -611,11 +610,17 @@ function ChoicePanel({
             }))}
           />
         </div>
-        {isActive && missingCount === 0 ? (
-          // Truly active: settings point here AND every asset is on
-          // disk. The button is hidden because there's nothing to do.
+        {showActiveBadge ? (
           <span className="shrink-0 text-[11px] font-medium text-[var(--color-ok)]">
             Active
+          </span>
+        ) : showDownloadedBadge ? (
+          // TTS bundles surface as "Downloaded" rather than "Active"
+          // here — picking the engine to actually run lives on the
+          // Voices page. Bare label, no button: the bytes are on disk
+          // and there's nothing more to do from this page.
+          <span className="shrink-0 text-[11px] font-medium text-[var(--color-text-tertiary)]">
+            Downloaded
           </span>
         ) : (
           <button
@@ -623,23 +628,26 @@ function ChoicePanel({
             disabled={downloading}
             className="shrink-0 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
             title={
-              isActive && missingCount > 0
-                ? "Selected — but files are missing. Click to download."
-                : missingCount > 0
-                  ? "Download the files for this choice"
-                  : "Switch to this choice"
+              downloadOnly
+                ? "Download the files for this choice (engine activation lives on the Voices page)"
+                : isActive && missingCount > 0
+                  ? "Selected — but files are missing. Click to download."
+                  : missingCount > 0
+                    ? "Download the files for this choice"
+                    : "Switch to this choice"
             }
           >
             {downloading
               ? "Downloading…"
               : missingCount > 0
-                ? // "Active but incomplete" path: settings already point
-                  // here, files just aren't on disk. Tell the user the
-                  // download is what's needed, not a re-pick.
-                  isActive
+                ? downloadOnly
                   ? `Download (${missingCount} missing)`
-                  : "Download"
-                : "Use"}
+                  : isActive
+                    ? `Download (${missingCount} missing)`
+                    : "Download"
+                : downloadOnly
+                  ? "Download"
+                  : "Use"}
           </button>
         )}
       </div>

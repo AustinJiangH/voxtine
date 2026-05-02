@@ -352,108 +352,94 @@ function EngineSection({
   const presentIds = new Set(
     cache.required.filter((a) => a.present).map((a) => a.id),
   );
+  const downloadedEngines = ENGINES.filter((e) =>
+    e.bundleAssetIds.every((id) => presentIds.has(id)),
+  );
+  // Selected = the dropdown's draft value. Defaults to whatever's
+  // currently persisted (so "what the engine is running" is the
+  // first thing the user sees) and falls back to the first
+  // downloaded engine if the persisted setting refers to something
+  // we don't have on disk anymore.
+  const initialSelected =
+    downloadedEngines.find((e) => e.ttsEngineValue === activeEngine) ??
+    downloadedEngines[0] ??
+    null;
+  const [selectedKey, setSelectedKey] = useState<EngineKey | null>(
+    initialSelected?.key ?? null,
+  );
+  // Keep the dropdown in sync if the persisted engine changes
+  // out-of-band (e.g. the user activated a voice, which writes
+  // tts_engine to match the voice's engine).
+  useEffect(() => {
+    const match = downloadedEngines.find(
+      (e) => e.ttsEngineValue === activeEngine,
+    );
+    if (match) setSelectedKey(match.key);
+  }, [activeEngine, downloadedEngines]);
+
+  if (downloadedEngines.length === 0) {
+    return (
+      <section className="mb-6">
+        <div className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--color-text-tertiary)]">
+          Engine
+        </div>
+        <div className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] px-3 py-3 text-[13px] text-[var(--color-text-secondary)]">
+          No TTS engines downloaded yet. Install one on the{" "}
+          <span className="font-semibold text-[var(--color-text-primary)]">
+            Models
+          </span>{" "}
+          page to get started.
+        </div>
+      </section>
+    );
+  }
+
+  const selected =
+    downloadedEngines.find((e) => e.key === selectedKey) ??
+    downloadedEngines[0];
+  const isActive = selected.ttsEngineValue === activeEngine;
+  const isBusy = busy === `engine:${selected.key}`;
+
   return (
     <section className="mb-6">
       <div className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--color-text-tertiary)]">
         Engine
       </div>
-      <div className="grid gap-2">
-        {ENGINES.map((engine) => {
-          const downloaded = engine.bundleAssetIds.every((id) =>
-            presentIds.has(id),
-          );
-          const isActive = engine.ttsEngineValue === activeEngine;
-          const isBusy = busy === `engine:${engine.key}`;
-          return (
-            <EngineRow
-              key={engine.key}
-              engine={engine}
-              downloaded={downloaded}
-              isActive={isActive}
-              busy={isBusy}
-              onActivate={() => onActivate(engine)}
-            />
-          );
-        })}
-      </div>
-    </section>
-  );
-}
-
-function EngineRow({
-  engine,
-  downloaded,
-  isActive,
-  busy,
-  onActivate,
-}: {
-  engine: EngineCard;
-  downloaded: boolean;
-  isActive: boolean;
-  busy: boolean;
-  onActivate: () => void;
-}) {
-  return (
-    <div
-      className={`p-3 rounded-[10px] border bg-[var(--color-surface-0)] flex items-center gap-3 ${
-        isActive
-          ? "border-[var(--color-accent)] shadow-[0_0_0_1px_var(--color-accent)]"
-          : "border-[var(--color-hairline)]"
-      }`}
-    >
-      <div className="flex-1 min-w-0">
-        <div className="flex items-baseline gap-2">
-          <span className="text-[14px] font-semibold text-[var(--color-text-primary)]">
-            {engine.label}
-          </span>
-          {engine.cloning && (
-            <span className="text-[10px] uppercase tracking-[0.06em] font-semibold text-[var(--color-text-tertiary)]">
-              Cloning
-            </span>
-          )}
-          {isActive && (
-            <span className="text-[10px] uppercase tracking-[0.06em] font-semibold text-[var(--color-accent)]">
+      <div className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-3 flex flex-col gap-2.5">
+        <div className="flex items-center gap-2">
+          <select
+            value={selected.key}
+            onChange={(e) => setSelectedKey(e.target.value as EngineKey)}
+            className="flex-1 px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] transition-[border-color,box-shadow] duration-150"
+          >
+            {downloadedEngines.map((engine) => (
+              <option key={engine.key} value={engine.key}>
+                {engine.label}
+                {engine.cloning ? " — cloning" : ""}
+                {engine.ttsEngineValue === activeEngine ? "  •  active" : ""}
+              </option>
+            ))}
+          </select>
+          {isActive ? (
+            <span className="shrink-0 text-[11px] font-medium text-[var(--color-ok)] inline-flex items-center gap-1">
+              <CheckIcon width={12} height={12} />
               Active
             </span>
+          ) : (
+            <button
+              onClick={() => onActivate(selected)}
+              disabled={isBusy}
+              className="shrink-0 px-3 py-1.5 rounded-[8px] bg-[var(--color-accent)] text-white text-[12px] font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
+            >
+              {isBusy ? "Activating…" : "Use"}
+            </button>
           )}
         </div>
-        <p className="m-0 mt-0.5 text-[12px] text-[var(--color-text-secondary)] leading-snug">
-          {engine.description}
+        <p className="m-0 text-[12px] text-[var(--color-text-secondary)] leading-snug">
+          {selected.description}
         </p>
-        {!downloaded && (
-          <p className="m-0 mt-1 text-[11px] text-[var(--color-warn)]">
-            Not downloaded — install on the Models page first.
-          </p>
-        )}
       </div>
-      <button
-        onClick={onActivate}
-        disabled={busy || isActive || !downloaded}
-        title={
-          !downloaded
-            ? "Download this engine on the Models page first"
-            : isActive
-              ? "Already active"
-              : "Activate this engine"
-        }
-        className={`px-3 py-1.5 rounded-[8px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-50 ${
-          isActive
-            ? "text-[var(--color-accent)] bg-[var(--color-accent-soft)] cursor-default"
-            : "text-[var(--color-text-secondary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)]"
-        }`}
-      >
-        {isActive ? (
-          <>
-            <CheckIcon width={13} height={13} />
-            Active
-          </>
-        ) : busy ? (
-          "Activating…"
-        ) : (
-          "Use"
-        )}
-      </button>
-    </div>
+    </section>
   );
 }
 
