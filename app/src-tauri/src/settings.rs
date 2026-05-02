@@ -442,7 +442,7 @@ pub fn model_cache_status() -> ModelCacheStatus {
     let settings = load();
     let required_ids = required_asset_ids(&settings);
     let required: Vec<ModelAssetStatus> = default_model_assets()
-        .into_iter()
+        .iter()
         .map(|asset| {
             // Zip-bundle assets (path ends `.zip`): the downloader
             // extracts adjacent and deletes the zip, so the live
@@ -452,7 +452,7 @@ pub fn model_cache_status() -> ModelCacheStatus {
             let disk_path = if is_zip_bundle {
                 root.join(asset.path.trim_end_matches(".zip"))
             } else {
-                root.join(asset.path)
+                root.join(&asset.path)
             };
             let present = if is_zip_bundle {
                 disk_path.is_dir()
@@ -466,12 +466,12 @@ pub fn model_cache_status() -> ModelCacheStatus {
                 disk_path.metadata().map(|m| m.len()).ok()
             };
             ModelAssetStatus {
-                id: asset.id.to_string(),
-                label: asset.label.to_string(),
-                path: asset.path.to_string(),
-                url: asset.url.to_string(),
+                id: asset.id.clone(),
+                label: asset.label.clone(),
+                path: asset.path.clone(),
+                url: asset.url.clone(),
                 kind: asset.kind,
-                required: required_ids.contains(asset.id),
+                required: required_ids.contains(asset.id.as_str()),
                 present,
                 size_bytes,
             }
@@ -523,7 +523,7 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     let stt_dir_prefix = format!("{}/", stt_choice);
     for asset in default_model_assets() {
         if asset.path == stt_choice || asset.path.starts_with(&stt_dir_prefix) {
-            req.insert(asset.id);
+            req.insert(asset.id.as_str());
         }
     }
     // ANE encoder companion (`.mlmodelc.zip`) is part of the bundle
@@ -549,7 +549,7 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     };
     for asset in default_model_assets() {
         if asset.path == llm_choice {
-            req.insert(asset.id);
+            req.insert(asset.id.as_str());
         }
     }
 
@@ -659,265 +659,19 @@ pub struct ModelAssetStatus {
     pub size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct DefaultModelAsset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub path: &'static str,
-    pub url: &'static str,
-    pub kind: ModelKind,
-}
+/// Re-export of [`voixtin_core::catalog::ModelAsset`] under the
+/// historical name. The catalog itself lives in core
+/// (`core/model_catalog.toml`) so any consumer of `voixtin-core` —
+/// CLI, integration tests, alternate frontends — can discover the
+/// same set of supported models. The Tauri app is just one consumer.
+pub type DefaultModelAsset = voixtin_core::catalog::ModelAsset;
 
-pub fn default_model_assets() -> Vec<DefaultModelAsset> {
-    vec![
-        // Primary STT path on macOS: whisper.cpp + Metal +
-        // flash-attention via the `arch-whisper-cpp` build. Single
-        // GGML-format file, ~150 MB, runs encoder + decoder on the
-        // Apple Silicon GPU. This is what `cargo app-metal` uses by
-        // default (see `engine_driver::build_engine_settings`).
-        DefaultModelAsset {
-            id: "whisper_ggml",
-            label: "Whisper base.en (GGML, whisper.cpp + Metal)",
-            path: "whisper-ggml/ggml-base.en.bin",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-            kind: ModelKind::SttWhisper,
-        },
-        // ANE encoder bundle for base.en. Optional companion to
-        // `whisper_ggml`. When present in the same directory as the
-        // GGML file, whisper.cpp (built with `WHISPER_COREML=1` via
-        // our `whisper-rs/coreml` feature) auto-detects it and runs
-        // the encoder on the Apple Neural Engine instead of Metal —
-        // ~3× encoder speedup per Apple's published numbers. The
-        // download path ends in `.zip`; the model downloader extracts
-        // it adjacent to itself and removes the zip. The
-        // present-check looks at the unpacked `.mlmodelc/` directory.
-        DefaultModelAsset {
-            id: "whisper_ggml_coreml",
-            label: "Whisper base.en — Apple Neural Engine encoder (CoreML)",
-            path: "whisper-ggml/ggml-base.en-encoder.mlmodelc.zip",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-encoder.mlmodelc.zip",
-            kind: ModelKind::SttWhisper,
-        },
-        // Larger GGML variant: distilled large-v3 (turbo). Multilingual,
-        // ~3x slower than base.en on Metal but materially more accurate
-        // on accented English / cross-lingual input. ~1.6 GB. Optional
-        // by default — user opts in via the Models page picker; once
-        // selected, the engine driver routes WhisperCpp at this file.
-        DefaultModelAsset {
-            id: "whisper_ltv_ggml",
-            label: "Whisper large-v3-turbo (GGML, whisper.cpp + Metal)",
-            path: "whisper-ggml/ggml-large-v3-turbo.bin",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-            kind: ModelKind::SttWhisper,
-        },
-        // ANE encoder bundle for large-v3-turbo. Same role as
-        // `whisper_ggml_coreml` but for the larger model — the
-        // encoder cost is more visible on turbo so the ANE win is
-        // proportionally larger.
-        DefaultModelAsset {
-            id: "whisper_ltv_ggml_coreml",
-            label: "Whisper large-v3-turbo — Apple Neural Engine encoder (CoreML)",
-            path: "whisper-ggml/ggml-large-v3-turbo-encoder.mlmodelc.zip",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip",
-            kind: ModelKind::SttWhisper,
-        },
-        // Fallback STT path: ONNX Whisper via ORT + CoreML EP. Used
-        // when whisper.cpp isn't viable on the host or when the user
-        // explicitly selects SttSettings::WhisperOnnx. Three files
-        // (encoder + merged-decoder + tokenizer + preprocessor
-        // config) — kept downloadable so the fallback is always
-        // available.
-        DefaultModelAsset {
-            id: "whisper_encoder",
-            label: "Whisper base.en encoder (ONNX, fallback)",
-            path: "whisper-base.en/encoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            // Merged decoder. The Optimum export with KV-cache support
-            // (`decoder_model_merged.onnx`) replaces the plain
-            // `decoder_model.onnx` because the runtime now uses
-            // `past_key_values.*` to avoid the O(n²) prefix re-feed
-            // that dominated transcribe latency. Slightly larger on
-            // disk (~140 MB vs ~85 MB) but ~3-5× faster decode.
-            // Existing installs that still have `decoder_model.onnx`
-            // are honoured by the runtime's fall-back resolution path.
-            id: "whisper_decoder",
-            label: "Whisper base.en decoder (merged, KV-cache)",
-            path: "whisper-base.en/decoder_model_merged.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model_merged.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_tokenizer",
-            label: "Whisper base.en tokenizer",
-            path: "whisper-base.en/tokenizer.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/tokenizer.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_preprocessor",
-            label: "Whisper base.en preprocessor config",
-            path: "whisper-base.en/preprocessor_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/preprocessor_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_config",
-            label: "Whisper base.en config",
-            path: "whisper-base.en/config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_generation_config",
-            label: "Whisper base.en generation config",
-            path: "whisper-base.en/generation_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/generation_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "silero_vad",
-            label: "Silero VAD",
-            path: "silero-vad/silero_vad.onnx",
-            url: "https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx",
-            kind: ModelKind::Vad,
-        },
-        DefaultModelAsset {
-            id: "kokoro_model",
-            label: "Kokoro 82M quantized model",
-            path: "kokoro/model_quantized.onnx",
-            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-            kind: ModelKind::TtsKokoro,
-        },
-        DefaultModelAsset {
-            id: "kokoro_voice_af_heart",
-            label: "Kokoro af_heart voice",
-            path: "kokoro/voices/af_heart.bin",
-            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin",
-            kind: ModelKind::TtsKokoro,
-        },
-        DefaultModelAsset {
-            id: "piper_voice",
-            label: "Piper Ukrainian voice",
-            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx",
-            kind: ModelKind::TtsPiper,
-        },
-        DefaultModelAsset {
-            id: "piper_voice_config",
-            label: "Piper Ukrainian voice config",
-            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx.json",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx.json",
-            kind: ModelKind::TtsPiper,
-        },
-        DefaultModelAsset {
-            id: "qwen3_4b_gguf",
-            label: "Qwen3 4B Instruct GGUF",
-            path: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_8b_gguf",
-            label: "Qwen3 8B Instruct GGUF",
-            path: "llm/Qwen3-8B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_30b_a3b_gguf",
-            label: "Qwen3 30B-A3B Instruct GGUF",
-            path: "llm/Qwen3-30B-A3B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_32b_gguf",
-            label: "Qwen3 32B Instruct GGUF",
-            path: "llm/Qwen3-32B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-32B-GGUF/resolve/main/Qwen3-32B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_encoder",
-            label: "Whisper large-v3-turbo encoder",
-            path: "whisper-large-v3-turbo/encoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/encoder_model_quantized.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_decoder",
-            label: "Whisper large-v3-turbo decoder",
-            path: "whisper-large-v3-turbo/decoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/decoder_model_quantized.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_tokenizer",
-            label: "Whisper large-v3-turbo tokenizer",
-            path: "whisper-large-v3-turbo/tokenizer.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/tokenizer.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_preprocessor",
-            label: "Whisper large-v3-turbo preprocessor config",
-            path: "whisper-large-v3-turbo/preprocessor_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/preprocessor_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_config",
-            label: "Whisper large-v3-turbo config",
-            path: "whisper-large-v3-turbo/config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_gen_config",
-            label: "Whisper large-v3-turbo generation config",
-            path: "whisper-large-v3-turbo/generation_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/generation_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_embed_tokens",
-            label: "Chatterbox Turbo embed_tokens",
-            path: "chatterbox-turbo-ONNX/embed_tokens.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/embed_tokens.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_speech_encoder",
-            label: "Chatterbox Turbo speech_encoder",
-            path: "chatterbox-turbo-ONNX/speech_encoder.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/speech_encoder.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_language_model",
-            label: "Chatterbox Turbo language_model",
-            path: "chatterbox-turbo-ONNX/language_model.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/language_model.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_conditional_decoder",
-            label: "Chatterbox Turbo conditional_decoder",
-            path: "chatterbox-turbo-ONNX/conditional_decoder.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/conditional_decoder.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_tokenizer",
-            label: "Chatterbox Turbo tokenizer",
-            path: "chatterbox-turbo-ONNX/tokenizer.json",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/tokenizer.json",
-            kind: ModelKind::TtsChatterbox,
-        },
-    ]
+/// Catalog of downloadable model assets. Thin pass-through to
+/// [`voixtin_core::catalog::assets`] kept as a stable name for the
+/// rest of `voixtin-app` to call against. Add new entries by editing
+/// `core/model_catalog.toml`; no Rust change required.
+pub fn default_model_assets() -> &'static [DefaultModelAsset] {
+    voixtin_core::catalog::assets()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -932,17 +686,10 @@ pub struct CachedModel {
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelKind {
-    Llm,
-    SttWhisper,
-    TtsKokoro,
-    TtsPiper,
-    TtsChatterbox,
-    Vad,
-    Other,
-}
+/// Re-export of [`voixtin_core::catalog::ModelKind`]. Lives in core
+/// so the catalog and the engine speak the same vocabulary; the app
+/// just passes the value through to the UI as snake_case JSON.
+pub use voixtin_core::catalog::ModelKind;
 
 fn resolve_models_root() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("VOIXTIN_MODEL_DIR") {

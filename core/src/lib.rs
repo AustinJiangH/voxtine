@@ -8,6 +8,12 @@
 // preferred STT path on macOS via the `metal` whisper-rs feature.
 
 pub mod audio;
+/// Curated catalog of downloadable model assets. Gated behind the
+/// `serde` feature because parsing the embedded `model_catalog.toml`
+/// requires it; pure-Rust consumers without serde don't pay for the
+/// catalog parser they wouldn't use.
+#[cfg(feature = "serde")]
+pub mod catalog;
 pub mod engine;
 pub mod event;
 #[cfg(feature = "serde")]

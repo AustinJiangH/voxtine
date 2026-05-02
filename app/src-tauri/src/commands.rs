@@ -170,8 +170,8 @@ pub async fn download_default_models<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ModelCacheStatus, String> {
     let ids = settings::default_model_assets()
-        .into_iter()
-        .map(|asset| asset.id.to_string())
+        .iter()
+        .map(|asset| asset.id.clone())
         .collect::<Vec<_>>();
     download_model_assets_inner(app, ids).await
 }
@@ -224,7 +224,7 @@ pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, S
             .iter()
             .find(|a| a.id == id.as_str())
             .ok_or_else(|| format!("unknown asset id: {id}"))?;
-        let path = root.join(asset.path);
+        let path = root.join(&asset.path);
         if let Some(parent) = path.parent() {
             touched_parents.insert(parent.to_path_buf());
         }
@@ -292,13 +292,12 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
     let root = settings::default_models_root();
     std::fs::create_dir_all(&root).map_err(|e| format!("creating model cache {root:?}: {e}"))?;
     let catalog = settings::default_model_assets();
-    let assets = asset_ids
+    let assets: Vec<&settings::DefaultModelAsset> = asset_ids
         .iter()
         .map(|id| {
             catalog
                 .iter()
-                .find(|asset| asset.id == id)
-                .copied()
+                .find(|asset| asset.id == *id)
                 .ok_or_else(|| format!("unknown model asset id: {id}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -311,7 +310,7 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
     };
 
     for (idx, asset) in assets.iter().enumerate() {
-        let dest = root.join(asset.path);
+        let dest = root.join(&asset.path);
         let completed = idx + 1;
         if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
             emit_progress(
@@ -336,14 +335,14 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
         let _ = std::fs::remove_file(&partial);
 
         // Fetch content-length first so we can show byte progress.
-        let bytes_total = get_content_length(curl, asset.url).await.unwrap_or(0);
+        let bytes_total = get_content_length(curl, &asset.url).await.unwrap_or(0);
 
         emit_progress(&app, asset, "downloading", idx, total, 0, bytes_total, None);
 
         let mut child = Command::new(curl)
             .args(["-L", "--fail", "--show-error", "--silent", "--output"])
             .arg(&partial)
-            .arg(asset.url)
+            .arg(&asset.url)
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("starting curl for {}: {e}", asset.label))?;
@@ -354,9 +353,9 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
         // Poll the partial file size every 400ms and emit byte progress.
         let poll_partial = partial.clone();
         let poll_app = app.clone();
-        let poll_asset_id = asset.id.to_string();
-        let poll_asset_label = asset.label.to_string();
-        let poll_asset_path = asset.path.to_string();
+        let poll_asset_id = asset.id.clone();
+        let poll_asset_label = asset.label.clone();
+        let poll_asset_path = asset.path.clone();
         let poll_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let poll_done2 = poll_done.clone();
 
