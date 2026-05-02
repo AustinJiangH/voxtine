@@ -169,6 +169,20 @@ fn default_greeting() -> String {
     "Hi, how can I help you today?".into()
 }
 
+/// Previous default system prompts that we now refresh in place on
+/// load. Anyone whose saved `engine.system_prompt` exactly matches
+/// one of these is running the historical default rather than a real
+/// customisation, so we swap it for the current default. Real
+/// customisations (any string not in this list) are left alone.
+///
+/// Append the old text whenever you change `default_system_prompt`,
+/// otherwise users with the previous default stuck in their
+/// settings.toml never see the new one.
+const HISTORICAL_DEFAULT_SYSTEM_PROMPTS: &[&str] = &[
+    "You are a helpful, concise voice assistant. Keep replies short \
+     and conversational; the user is listening, not reading.",
+];
+
 fn default_system_prompt() -> String {
     // The reply is read aloud by a TTS engine, not rendered as text.
     // Anything that's purely visual formatting (markdown, bullet
@@ -286,8 +300,14 @@ pub fn load() -> AppSettings {
     };
 
     // Current schema.
-    if let Ok(s) = toml::from_str::<AppSettings>(&raw) {
+    if let Ok(mut s) = toml::from_str::<AppSettings>(&raw) {
         log::info!("settings: loaded from {path:?}");
+        if refresh_default_system_prompt(&mut s) {
+            log::info!("settings: refreshed stale default system_prompt");
+            if let Err(e) = save(&s) {
+                log::warn!("settings: persist after prompt refresh failed: {e:#}");
+            }
+        }
         return s;
     }
 
@@ -320,6 +340,25 @@ pub fn load() -> AppSettings {
          schema; using defaults (your file is preserved on disk)"
     );
     AppSettings::default()
+}
+
+/// One-shot migration: if the loaded `system_prompt` exactly matches
+/// a past default, overwrite with the current default and return
+/// true so the caller knows to persist. Real user customisations
+/// (anything not in `HISTORICAL_DEFAULT_SYSTEM_PROMPTS`) are
+/// untouched. Idempotent — once the prompt has been refreshed, the
+/// stored value matches `default_system_prompt()` and this returns
+/// false on subsequent loads.
+fn refresh_default_system_prompt(settings: &mut AppSettings) -> bool {
+    let current = settings.engine.system_prompt.as_str();
+    if HISTORICAL_DEFAULT_SYSTEM_PROMPTS
+        .iter()
+        .any(|past| *past == current)
+    {
+        settings.engine.system_prompt = default_system_prompt();
+        return true;
+    }
+    false
 }
 
 /// Persist settings to disk. Errors propagate so the UI can show a

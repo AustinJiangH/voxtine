@@ -4,21 +4,18 @@
 // restart). The header surfaces this explicitly.
 //
 // Sections:
-//   * Engine — greeting, system prompt, filler audio
-//   * Models — per-backend model paths (LLM / STT / TTS / VAD).
-//              Picker lists files found in the platform cache dir;
-//              "Default" entry falls back to env-var / built-in.
+//   * Engine — greeting, system prompt, filler audio, thinking mode
 //   * MCP servers — list of stdio MCP server entries (add / remove
 //                   / enable / edit command + args).
+//
+// Model selection lives on its own page (`/models`); this page
+// intentionally does NOT expose per-backend model paths to avoid two
+// disagreeing sources of truth for "what model is active".
 
 import { useEffect, useState } from "react";
 import {
   AppSettings,
-  CachedModel,
-  ModelKind,
-  ModelSettings,
   getSettings,
-  listCachedModels,
   updateSettings,
 } from "../../lib/tauri";
 
@@ -32,7 +29,6 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [cachedModels, setCachedModels] = useState<CachedModel[]>([]);
 
   useEffect(() => {
     let alive = true;
@@ -44,12 +40,6 @@ export function SettingsPage() {
       .catch((e: unknown) => {
         if (!alive) return;
         setState({ kind: "error", message: String(e) });
-      });
-    listCachedModels()
-      .then((ms) => alive && setCachedModels(ms))
-      .catch(() => {
-        /* missing model dir is non-fatal — picker just shows
-         * "Default" only. */
       });
     return () => {
       alive = false;
@@ -89,8 +79,6 @@ export function SettingsPage() {
   };
   const updateEngine = (patch: Partial<AppSettings["engine"]>) =>
     update({ engine: { ...state.draft.engine, ...patch } });
-  const updateModels = (patch: Partial<AppSettings["models"]>) =>
-    update({ models: { ...state.draft.models, ...patch } });
   const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
     update({ mcp: { ...state.draft.mcp, ...patch } });
 
@@ -176,17 +164,6 @@ export function SettingsPage() {
       </Section>
 
       <Section
-        label="Models"
-        hint="Empty = use the env var or built-in default. Picker lists files found in the platform cache dir (typically ~/.cache/voixtin/models)."
-      >
-        <ModelPickers
-          models={state.draft.models}
-          cached={cachedModels}
-          onChange={(patch) => updateModels(patch)}
-        />
-      </Section>
-
-      <Section
         label="MCP servers"
         hint="External tool servers launched via stdio. Engine connects on next launch."
       >
@@ -259,107 +236,6 @@ function Section({
       {children}
     </section>
   );
-}
-
-// ---- Model pickers ---------------------------------------------
-
-function ModelPickers({
-  models,
-  cached,
-  onChange,
-}: {
-  models: ModelSettings;
-  cached: CachedModel[];
-  onChange: (patch: Partial<ModelSettings>) => void;
-}) {
-  return (
-    <div className="flex flex-col gap-2">
-      <ModelPicker
-        label="LLM"
-        kind="llm"
-        value={models.llm}
-        cached={cached}
-        onChange={(v) => onChange({ llm: v })}
-      />
-      <ModelPicker
-        label="STT (Whisper)"
-        kind="stt_whisper"
-        value={models.stt}
-        cached={cached}
-        onChange={(v) => onChange({ stt: v })}
-      />
-      <ModelPicker
-        label="TTS (Kokoro)"
-        kind="tts_kokoro"
-        value={models.tts_kokoro}
-        cached={cached}
-        onChange={(v) => onChange({ tts_kokoro: v })}
-      />
-      <ModelPicker
-        label="TTS (Piper)"
-        kind="tts_piper"
-        value={models.tts_piper}
-        cached={cached}
-        onChange={(v) => onChange({ tts_piper: v })}
-      />
-      <ModelPicker
-        label="VAD (Silero)"
-        kind="vad"
-        value={models.vad}
-        cached={cached}
-        onChange={(v) => onChange({ vad: v })}
-      />
-    </div>
-  );
-}
-
-function ModelPicker({
-  label,
-  kind,
-  value,
-  cached,
-  onChange,
-}: {
-  label: string;
-  kind: ModelKind;
-  value: string;
-  cached: CachedModel[];
-  onChange: (v: string) => void;
-}) {
-  const options = cached.filter((m) => m.kind === kind);
-  return (
-    <div className="grid grid-cols-[120px_1fr] gap-3 items-center">
-      <span className="text-[12px] text-[var(--color-text-secondary)]">
-        {label}
-      </span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] transition-[border-color,box-shadow] duration-150"
-      >
-        <option value="">Default</option>
-        {options.map((m) => (
-          <option key={m.path} value={m.path}>
-            {m.path} ({formatBytes(m.size_bytes)})
-          </option>
-        ))}
-        {/* Allow keeping a custom value that isn't in the cached
-         * list (e.g. user typed a path manually in the TOML or the
-         * model was deleted from the cache after selection). */}
-        {value &&
-          !options.some((m) => m.path === value) && (
-            <option value={value}>{value} (custom)</option>
-          )}
-      </select>
-    </div>
-  );
-}
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
 // ---- MCP servers editor ----------------------------------------
