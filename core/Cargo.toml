@@ -114,21 +114,41 @@ voice-reference = ["dep:hound"]
 # break). Activates nothing today.
 llm-openvino = []
 
-# Hardware-acceleration features. voixtin ships two GPU paths today:
-# NVIDIA via CUDA on Linux/Windows, and Apple Silicon via Metal on
-# macOS. Both flow through `llama-cpp-2`'s respective backend
-# features using `?/` weak-dep syntax: `--features cuda` (or
-# `metal`) is a no-op when `arch-llama-cpp` isn't enabled, rather
-# than a hard error. Future ORT-CUDA wiring will add a second entry
-# here once `runtimes/onnx/session.rs` is extracted.
+# Hardware-acceleration features. Each forwards to BOTH `llama-cpp-2`
+# (LLM) and `whisper-rs` (STT) using `?/` weak-dep syntax: the
+# forward is a no-op for whichever crate isn't enabled, rather than
+# a hard error.
 #
-# Pair with `n_gpu_layers = 99` on the LLM settings (the engine
-# driver bumps to 99 when either feature is active, see
-# `app/src-tauri/src/engine_driver.rs`). For Apple-side accel of
-# STT/TTS we use ORT's CoreMLExecutionProvider directly — that's
-# target-conditional (macOS always) and unrelated to these flags.
-cuda = ["llama-cpp-2?/cuda"]
-metal = ["llama-cpp-2?/metal"]
+# Coverage matrix:
+# * `cuda`   — NVIDIA CUDA. Linux + Windows. Mature on both crates.
+# * `metal`  — Apple Silicon Metal. macOS only. Engaged by default
+#              on macOS targets via the target-conditional dep
+#              block; the feature flag is also wired here so
+#              `cargo app-metal` is explicit.
+# * `vulkan` — Cross-vendor GPU on Linux + Windows (AMD, Intel,
+#              NVIDIA). Use when CUDA isn't available and the user
+#              has any modern discrete or integrated GPU. Mature on
+#              llama.cpp; whisper.cpp Vulkan support is newer but
+#              functional.
+# * `rocm`   — AMD ROCm. Linux only. Smaller user base; opt-in for
+#              users on supported AMD discrete GPUs.
+#
+# Pair every GPU feature with `n_gpu_layers = 99` on the LLM settings
+# (the engine driver bumps to 99 when any of these is active, see
+# `app/src-tauri/src/engine_driver.rs`). For Apple-side STT accel
+# we ALSO use whisper-rs's `coreml` feature for ANE encoder dispatch
+# — that's macOS-target-conditional and unrelated to these flags.
+#
+# DirectML EP (Windows GPU via DirectX 12) for the ORT-Whisper
+# fallback path is reserved for a future PR — the `ort` crate
+# supports it (`ort/directml`) but our session config doesn't yet
+# attach `DirectMLExecutionProvider`. Tracked in the STT TODO doc.
+cuda   = ["llama-cpp-2?/cuda",   "whisper-rs?/cuda"]
+metal  = ["llama-cpp-2?/metal",  "whisper-rs?/metal"]
+vulkan = ["llama-cpp-2?/vulkan", "whisper-rs?/vulkan"]
+# Note name mismatch: llama-cpp-2 calls AMD support `rocm`,
+# whisper-rs calls it `hipblas`. Both target AMD GPUs via HIP.
+rocm   = ["llama-cpp-2?/rocm",   "whisper-rs?/hipblas"]
 
 # Voice Processing I/O — Apple's hardware AEC + AGC + noise-suppression
 # Audio Unit (`kAudioUnitSubType_VoiceProcessingIO`), driven via

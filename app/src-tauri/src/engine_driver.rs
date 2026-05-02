@@ -820,10 +820,17 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
     // it to the actual layer count, so 99 is safe shorthand for "all".
     // Gated on the build's hardware-acceleration feature so the cargo
     // alias is the single source of truth:
-    //   cargo app          → 0 (CPU only on every platform)
-    //   cargo app-cuda     → 99 (NVIDIA, llama.cpp/cuda backend)
-    //   cargo app-metal    → 99 (Apple Silicon, llama.cpp/metal backend)
-    let n_gpu_layers: u32 = if cfg!(any(feature = "cuda", feature = "metal")) {
+    //   cargo app           → 0 (CPU baseline, every platform)
+    //   cargo app-cuda      → 99 (NVIDIA, llama.cpp/cuda backend)
+    //   cargo app-metal     → 99 (Apple Silicon, llama.cpp/metal)
+    //   cargo app-vulkan    → 99 (cross-vendor GPU on Linux/Windows)
+    //   cargo app-rocm      → 99 (AMD ROCm on Linux)
+    let n_gpu_layers: u32 = if cfg!(any(
+        feature = "cuda",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "rocm",
+    )) {
         99
     } else {
         0

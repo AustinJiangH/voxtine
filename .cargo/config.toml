@@ -37,24 +37,38 @@ demo-dev  = "run -p voixtin-core --example talking_demo --features arch-whisper-
 # THE Tauri-app commands. Use these — don't hand-type the cargo
 # invocation each time.
 #
+# Each accelerated alias forwards a feature flag that turns BOTH
+# llama.cpp (LLM) and whisper.cpp (STT) onto the corresponding GPU
+# backend, plus bumps `n_gpu_layers = 99` in the engine driver.
+#
 #   cargo app                CPU-only debug build. Works on every
 #                            machine. macOS builds still attach the
-#                            CoreML execution provider to Whisper
-#                            ONNX automatically (target-conditional,
-#                            no flag needed).
-#   cargo app-cuda           Adds llama.cpp CUDA backend. NVIDIA
-#                            discrete GPU on Linux/Windows.
-#   cargo app-metal          Adds llama.cpp Metal backend. Apple
-#                            Silicon macOS only. Engine driver
-#                            bumps `n_gpu_layers` to 99 so all
-#                            layers offload to GPU. Use this for
-#                            day-to-day Mac dev.
-#   cargo app-release        Release build, CPU baseline. Slower to
-#                            compile, ~2-3x faster at runtime.
-#   cargo app-metal-release  Release build with Metal backend on.
+#                            CoreML execution provider to ORT-Whisper
+#                            automatically (target-conditional, no
+#                            flag needed).
+#   cargo app-cuda           NVIDIA CUDA. Linux + Windows. Discrete
+#                            NVIDIA GPU; bumps n_gpu_layers=99,
+#                            flash_attn=ON, KV cache=Q8_0.
+#   cargo app-metal          Apple Silicon Metal. macOS only.
+#                            llama.cpp + whisper.cpp on GPU; ANE
+#                            encoder via CoreML; flash_attn + Q8_0
+#                            KV. Day-to-day Mac dev.
+#   cargo app-vulkan         Cross-vendor GPU on Linux + Windows.
+#                            AMD / Intel / NVIDIA via Vulkan. Use
+#                            when CUDA isn't available. n_gpu_layers
+#                            offload only; flash_attn + KV-quant
+#                            stay at llama.cpp defaults (Vulkan
+#                            kernel maturity varies — conservative).
+#   cargo app-rocm           AMD ROCm. Linux only. Same conservative
+#                            defaults as Vulkan — n_gpu_layers offload
+#                            only.
+#   cargo app-release        Release build, CPU baseline.
+#   cargo app-metal-release  Release build, Metal backend on.
 app                = "run --manifest-path app/src-tauri/Cargo.toml"
 app-cuda           = "run --manifest-path app/src-tauri/Cargo.toml --features cuda"
 app-metal          = "run --manifest-path app/src-tauri/Cargo.toml --features metal"
+app-vulkan         = "run --manifest-path app/src-tauri/Cargo.toml --features vulkan"
+app-rocm           = "run --manifest-path app/src-tauri/Cargo.toml --features rocm"
 app-release        = "run --release --manifest-path app/src-tauri/Cargo.toml"
 app-metal-release  = "run --release --manifest-path app/src-tauri/Cargo.toml --features metal"
 
