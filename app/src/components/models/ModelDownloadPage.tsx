@@ -12,6 +12,7 @@ import {
   getSettings,
   listenModelDownloadProgress,
   openModelsDir,
+  reinitializeEngine,
   updateSettings,
 } from "../../lib/tauri";
 import { GlassSelect, GlassTooltip } from "../ui/GlassControls";
@@ -324,11 +325,25 @@ export function ModelDownloadPage() {
       // engine won't auto-warm even though the missing model just
       // landed on disk.
       await modelGate.refresh();
-      if (
-        conversation.status.kind === "uninitialized" ||
-        conversation.status.kind === "error"
-      ) {
+      // Apply the new model choice to the engine. If nothing is
+      // running yet, do a cold initialize. Otherwise reinitialize —
+      // the driver tears the live engine down and rebuilds it with
+      // the freshly-persisted settings, so swapping TTS from Kokoro
+      // → Chatterbox actually changes what comes out of the
+      // speaker. Without this, the new choice would only take
+      // effect at the next app restart, which is what the user just
+      // hit ("set to chatterbox, still uses kokoro").
+      //
+      // `loading` also routes to reinitialize: the driver processes
+      // commands sequentially, so a reinit queued mid-load runs
+      // after the in-flight build finishes — and the in-flight
+      // build was started against the *old* settings, so we still
+      // need a rebuild against the new ones.
+      const status = conversation.status.kind;
+      if (status === "uninitialized" || status === "error") {
         await engine.initialize({});
+      } else {
+        await reinitializeEngine();
       }
     } catch (e) {
       setSectionError((prev) => ({ ...prev, [sectionId]: String(e) }));
