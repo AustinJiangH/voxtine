@@ -192,14 +192,31 @@ const TTS_CHOICES: ModelChoice[] = [
 ];
 
 // Build a static asset-id → sectionId map for routing progress events.
+//
+// TTS engine selection lives on the Voices page now — this page is the
+// single home for "download and pick the STT and LLM bundles", but
+// "pick a TTS engine and voice" is one decision and belongs in one
+// place. `TTS_CHOICES` is still defined above because the Voices
+// page imports it to know which engine bundles exist + which assets
+// each one needs; it just isn't surfaced in the picker section here.
 const ALL_SECTION_CONFIGS = [
   { sectionId: "stt", sectionLabel: "STT", label: "Speech to text", choices: STT_CHOICES },
   { sectionId: "llm", sectionLabel: "LLM", label: "Assistant", choices: LLM_CHOICES },
-  { sectionId: "tts", sectionLabel: "TTS", label: "Text to speech", choices: TTS_CHOICES },
 ] as const;
 
+// TTS asset → bundle map (for the Downloaded list at the bottom of
+// this page, which still shows TTS-bundle entries the user has
+// installed and lets them delete those files). The picker section
+// at the top intentionally excludes TTS.
+const TTS_SECTION_CONFIG = {
+  sectionId: "tts",
+  sectionLabel: "TTS",
+  label: "Text to speech",
+  choices: TTS_CHOICES,
+} as const;
+
 const ASSET_SECTION_MAP = new Map<string, string>();
-ALL_SECTION_CONFIGS.forEach(({ sectionId, choices }) => {
+[...ALL_SECTION_CONFIGS, TTS_SECTION_CONFIG].forEach(({ sectionId, choices }) => {
   choices.forEach((choice) => {
     choice.assetIds.forEach((id) => ASSET_SECTION_MAP.set(id, sectionId));
   });
@@ -419,8 +436,11 @@ export function ModelDownloadPage() {
     tts: setTtsId,
   };
 
-  // Bundles with at least one file on disk — shown in the Downloaded section.
-  const downloadedBundles = ALL_SECTION_CONFIGS.flatMap(
+  // Bundles with at least one file on disk — shown in the Downloaded
+  // section. Includes TTS bundles even though the picker section
+  // doesn't expose them, so users can still see / delete files for
+  // engines they downloaded earlier.
+  const downloadedBundles = [...ALL_SECTION_CONFIGS, TTS_SECTION_CONFIG].flatMap(
     ({ sectionLabel, choices }) =>
       (choices as ModelChoice[]).flatMap((choice) => {
         const presentAssets = choice.assetIds
@@ -459,6 +479,14 @@ export function ModelDownloadPage() {
           Show in Finder
         </button>
       </div>
+
+      <p className="mb-4 rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] px-3 py-2 text-[12px] text-[var(--color-text-secondary)] leading-snug">
+        Text-to-speech engines and voices are managed on the{" "}
+        <span className="font-semibold text-[var(--color-text-primary)]">
+          Voices
+        </span>{" "}
+        page — pick the engine and voice in one place there.
+      </p>
 
       <div className="grid gap-3">
         {ALL_SECTION_CONFIGS.map(({ sectionId, label, choices }) => {
