@@ -12,23 +12,29 @@
 // intentionally does NOT expose per-backend model paths to avoid two
 // disagreeing sources of truth for "what model is active".
 
-import { useEffect, useState } from "react";
-import {
-  AppSettings,
-  getSettings,
-  updateSettings,
-} from "../../lib/tauri";
+import { useEffect, useRef, useState } from "react";
+import { AppSettings, getSettings, updateSettings } from "../../lib/tauri";
 
 type LoadState =
   | { kind: "loading" }
   | { kind: "loaded"; saved: AppSettings; draft: AppSettings }
   | { kind: "error"; message: string };
 
+type SaveStatus =
+  | { kind: "idle" }
+  | { kind: "pending" }
+  | { kind: "saving" }
+  | { kind: "saved"; at: number }
+  | { kind: "error"; message: string };
+
+// Debounce window before an edit becomes a write. Long enough that
+// typing in the system_prompt textarea coalesces into one save per
+// pause, short enough that toggles feel instant.
+const AUTO_SAVE_DEBOUNCE_MS = 400;
+
 export function SettingsPage() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
-  const [saving, setSaving] = useState(false);
-  const [savedAt, setSavedAt] = useState<number | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
 
   useEffect(() => {
     let alive = true;
@@ -45,6 +51,43 @@ export function SettingsPage() {
       alive = false;
     };
   }, []);
+
+  // Auto-save: every time `draft` diverges from `saved`, schedule a
+  // debounced write. The latest draft always wins — if the user
+  // types four characters in 100ms only the final value is sent.
+  // Keep the timer in a ref so cleanup can cancel a pending save when
+  // a fresh edit arrives or the component unmounts.
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (state.kind !== "loaded") return;
+    if (deepEqual(state.draft, state.saved)) return;
+    setSaveStatus({ kind: "pending" });
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    const draftSnapshot = state.draft;
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      setSaveStatus({ kind: "saving" });
+      updateSettings(draftSnapshot)
+        .then(() => {
+          setState((prev) =>
+            prev.kind === "loaded"
+              ? { ...prev, saved: draftSnapshot }
+              : prev,
+          );
+          setSaveStatus({ kind: "saved", at: Date.now() });
+        })
+        .catch((e: unknown) => {
+          console.error("auto-save failed", e);
+          setSaveStatus({ kind: "error", message: String(e) });
+        });
+    }, AUTO_SAVE_DEBOUNCE_MS);
+    return () => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+    };
+  }, [state]);
 
   if (state.kind === "loading") {
     return (
@@ -68,8 +111,6 @@ export function SettingsPage() {
     );
   }
 
-  const dirty = JSON.stringify(state.draft) !== JSON.stringify(state.saved);
-
   const update = (patch: Partial<AppSettings>) => {
     setState((prev) =>
       prev.kind === "loaded"
@@ -82,41 +123,16 @@ export function SettingsPage() {
   const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
     update({ mcp: { ...state.draft.mcp, ...patch } });
 
-  const save = async () => {
-    if (!dirty || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await updateSettings(state.draft);
-      setState({ kind: "loaded", saved: state.draft, draft: state.draft });
-      setSavedAt(Date.now());
-    } catch (e) {
-      console.error("save settings failed", e);
-      setSaveError(String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const reset = () => {
-    if (state.kind !== "loaded") return;
-    setState({ kind: "loaded", saved: state.saved, draft: state.saved });
-  };
-
   return (
     <Sheet>
       <header className="flex items-baseline justify-between mb-5">
         <div>
           <h2 className="m-0 mb-0.5 text-[22px] font-semibold">Settings</h2>
           <p className="m-0 text-[var(--color-text-secondary)] text-[13px]">
-            Changes apply on the next app launch.
+            Changes save automatically and apply on the next app launch.
           </p>
         </div>
-        {savedAt && !dirty && !saveError && (
-          <span className="text-[11px] text-[var(--color-ok)] font-medium">
-            Saved
-          </span>
-        )}
+        <SaveIndicator status={saveStatus} />
       </header>
 
       <Section
@@ -173,31 +189,61 @@ export function SettingsPage() {
         />
       </Section>
 
-      {(dirty || saveError) && (
-        <div className="sticky bottom-[-12px] -mx-9 mt-6 px-9 py-3 flex items-center justify-end gap-2 bg-[var(--color-surface-1)] border-t border-[var(--color-hairline)] backdrop-blur-[20px]">
-          {saveError && (
-            <span className="mr-auto text-[12px] text-[var(--color-danger)]">
-              Save failed: {saveError}
-            </span>
-          )}
-          <button
-            onClick={reset}
-            disabled={saving}
-            className="px-3.5 py-1.5 rounded-[10px] text-[12px] font-medium text-[var(--color-text-secondary)] hover:bg-[var(--color-accent-soft)] disabled:opacity-50"
-          >
-            Discard
-          </button>
-          <button
-            onClick={save}
-            disabled={saving || !dirty}
-            className="px-4 py-1.5 rounded-[10px] text-[12px] font-medium bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
-          >
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </div>
-      )}
     </Sheet>
   );
+}
+
+function SaveIndicator({ status }: { status: SaveStatus }) {
+  switch (status.kind) {
+    case "idle":
+      return null;
+    case "pending":
+    case "saving":
+      return (
+        <span className="text-[11px] font-medium text-[var(--color-text-tertiary)]">
+          Saving…
+        </span>
+      );
+    case "saved":
+      return (
+        <span className="text-[11px] font-medium text-[var(--color-ok)]">
+          Saved
+        </span>
+      );
+    case "error":
+      return (
+        <span
+          title={status.message}
+          className="text-[11px] font-medium text-[var(--color-danger)]"
+        >
+          Save failed
+        </span>
+      );
+  }
+}
+
+// Structural deep-equal that's stable for our settings shape (toml-
+// roundtrip-safe primitives + plain objects/arrays). `JSON.stringify`
+// would also work but isn't reorder-stable; keys arrive in the same
+// order from `getSettings`/`updateSettings` today, so this is just
+// belt-and-braces.
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null) return a === b;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => deepEqual(v, b[i]));
+  }
+  if (typeof a === "object") {
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const akeys = Object.keys(ao);
+    const bkeys = Object.keys(bo);
+    if (akeys.length !== bkeys.length) return false;
+    return akeys.every((k) => deepEqual(ao[k], bo[k]));
+  }
+  return false;
 }
 
 // ---- Layout primitives -----------------------------------------
