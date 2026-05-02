@@ -336,6 +336,14 @@ async fn build_and_install<R: tauri::Runtime>(
     if let Some(prompt) = config.system_prompt.as_deref().filter(|s| !s.is_empty()) {
         builder = builder.with_system_prompt(prompt);
     }
+    // Thinking-mode toggle. Precedence: per-call `config` override
+    // beats the persisted `settings.engine.thinking_enabled`. Default
+    // is false (suppress reasoning blocks for low-latency turns).
+    let thinking_enabled = config
+        .thinking_enabled
+        .unwrap_or(settings.engine.thinking_enabled);
+    builder = builder.with_thinking(thinking_enabled);
+    log::info!("engine: thinking_enabled={thinking_enabled}");
     if let Some(text) = config
         .greeting
         .as_deref()

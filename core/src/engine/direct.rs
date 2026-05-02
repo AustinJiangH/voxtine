@@ -132,6 +132,13 @@ where
     /// long synthesis waits. See
     /// [[2026-04-26 Per-Response Streaming Latency]].
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
+    /// Whether reasoning-capable LLMs (Qwen3 family etc.) emit a
+    /// `<think>...</think>` block before their answer. Default
+    /// `false` — keeps turns low-latency by suppressing the
+    /// model-side reasoning pass. When `true`, the runtime parses
+    /// reasoning out of the stream so it surfaces to the UI but
+    /// stays out of TTS. Toggle via [`Self::with_thinking`].
+    enable_thinking: bool,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -159,7 +166,17 @@ where
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
+            enable_thinking: false,
         }
+    }
+
+    /// Enable model-side reasoning blocks (`<think>...</think>`).
+    /// Default `false`. See `EngineBuilder.enable_thinking`'s doc
+    /// for the trade-off; runtime behaviour is documented on
+    /// [`crate::inference::traits::GenerationRequest::enable_thinking`].
+    pub fn with_thinking(mut self, enable: bool) -> Self {
+        self.enable_thinking = enable;
+        self
     }
 
     /// Enable a looping thinking sound that plays during the gap
@@ -507,6 +524,11 @@ where
                 max_tokens: Some(1),
                 stop: Vec::new(),
                 tools: prime_tools,
+                // Priming sends a single dummy token; thinking-mode
+                // is irrelevant either way. Pass the engine-wide
+                // value so the cache primes the same code path turns
+                // will hit.
+                enable_thinking: self.enable_thinking,
             };
             log::info!(
                 "engine: priming LLM cache (10–30s on cold cache for a 4B model)"
@@ -537,6 +559,7 @@ where
         if let Some(limit) = self.history_limit {
             pipeline = pipeline.with_history_limit(limit);
         }
+        pipeline = pipeline.with_thinking(self.enable_thinking);
         let barge = pipeline.barge_in();
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);

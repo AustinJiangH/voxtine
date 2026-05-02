@@ -151,6 +151,19 @@ pub struct GenerationRequest {
     /// `Capabilities::supports_tools` advertises whether a backend
     /// will actually act on this.
     pub tools: Vec<ToolDef>,
+    /// When `false` (the default), the engine appends a Qwen3-style
+    /// `<think>\n\n</think>\n\n` suppression marker after the
+    /// chat-template-rendered prompt so reasoning-capable models
+    /// skip the thinking step entirely. Models without
+    /// thinking-mode treat the marker as part of the assistant
+    /// turn and behave normally.
+    ///
+    /// When `true`, the prompt is left alone — the model emits its
+    /// reasoning trace inside `<think>...</think>` markers. The
+    /// runtime's [`crate::inference::runtimes::llama_cpp::ThinkParser`]
+    /// splits that off into a separate event stream so the UI can
+    /// render reasoning in its own bubble and TTS skips it.
+    pub enable_thinking: bool,
 }
 
 impl GenerationRequest {
@@ -165,6 +178,7 @@ impl GenerationRequest {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         }
     }
 

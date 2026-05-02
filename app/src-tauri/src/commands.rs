@@ -28,6 +28,10 @@ pub struct AppEngineConfig {
     pub filler_enabled: Option<bool>,
     #[serde(default)]
     pub thinking_sound_enabled: Option<bool>,
+    /// Forwarded to `EngineBuilder::with_thinking`. None falls
+    /// through to the persisted setting in `EngineSettings`.
+    #[serde(default)]
+    pub thinking_enabled: Option<bool>,
 }
 
 #[tauri::command]
@@ -80,6 +84,9 @@ async fn initialize_inner(
         thinking_sound_enabled: config
             .thinking_sound_enabled
             .or(Some(settings.engine.thinking_sound_enabled)),
+        thinking_enabled: config
+            .thinking_enabled
+            .or(Some(settings.engine.thinking_enabled)),
     };
     let (reply, rx) = oneshot::channel();
     let cmd = if reinit {

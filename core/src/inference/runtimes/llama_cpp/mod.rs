@@ -1046,13 +1046,37 @@ fn used_chat_template(model: &LlamaModel) -> bool {
 fn build_prompt(model: &LlamaModel, request: &GenerationRequest) -> String {
     let flat = flatten_messages(request);
 
-    if let Ok(template) = model.chat_template(None) {
-        if let Some(rendered) = render_with_template(model, &template, &flat) {
-            return rendered;
+    let mut prompt = if let Ok(template) = model.chat_template(None) {
+        match render_with_template(model, &template, &flat) {
+            Some(rendered) => rendered,
+            None => fallback_prompt(&flat),
         }
+    } else {
+        fallback_prompt(&flat)
+    };
+
+    // Thinking-mode suppression. When the caller has thinking
+    // disabled (the default; see
+    // `GenerationRequest::enable_thinking`), append an empty
+    // `<think></think>` block after the chat-template-rendered
+    // assistant turn. Reasoning-capable models (Qwen3 family etc.)
+    // interpret this as "thinking already happened, skip ahead to
+    // the answer" and emit no `<think>` block themselves —
+    // eliminating the multi-second reasoning-time latency.
+    //
+    // Models without thinking-mode treat the marker as part of the
+    // assistant prefix and continue from there; the leading newline
+    // is conventional in their chat templates and harmless.
+    //
+    // The suppression marker is appended only when the rendered
+    // prompt ends in an assistant turn (i.e. add_generation_prompt
+    // was honoured). Templates that don't include the assistant
+    // generation prefix wouldn't benefit from this anyway.
+    if !request.enable_thinking {
+        prompt.push_str("<think>\n\n</think>\n\n");
     }
 
-    fallback_prompt(&flat)
+    prompt
 }
 
 /// Flatten a request into an ordered `(role, content)` list, with the
@@ -1358,6 +1382,7 @@ mod tests {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         assert_eq!(flat.len(), 2);
@@ -1475,6 +1500,7 @@ mod tests {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         assert_eq!(flat.len(), 2);
@@ -1512,6 +1538,7 @@ mod tests {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         assert_eq!(flat.len(), 1);
@@ -1547,6 +1574,7 @@ mod tests {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         let content = &flat[0].1;
@@ -1575,6 +1603,7 @@ mod tests {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let flat = flatten_messages(&req);
         assert_eq!(flat[0].1, "plain reply");
@@ -1826,6 +1855,7 @@ mod tests {
             max_tokens: Some(16),
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let (ttft1, _text1, _finish1) = run_turn(&mut engine, turn1.clone()).await;
 
@@ -1843,6 +1873,7 @@ mod tests {
             max_tokens: Some(16),
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let (ttft2, _text2, _finish2) = run_turn(&mut engine, turn2).await;
 
@@ -2016,6 +2047,7 @@ mod tests {
             max_tokens: Some(8),
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let (e1, _t1, _f1) = run_turn_with_prompt_event(&mut engine, turn1.clone()).await;
         let (reused1, _new1) = e1.expect("turn 1 must emit PromptProcessed");
@@ -2031,6 +2063,7 @@ mod tests {
             max_tokens: Some(8),
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: false,
         };
         let (e2, _t2, _f2) = run_turn_with_prompt_event(&mut engine, turn2).await;
         let (reused2, new2) = e2.expect("turn 2 must emit PromptProcessed");

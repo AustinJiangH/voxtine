@@ -227,6 +227,12 @@ where
     /// `None` = unbounded; the caller is responsible for staying inside
     /// the model's context window.
     history_limit: Option<usize>,
+    /// Forward to every `GenerationRequest` we hand the LLM. False
+    /// (default) appends the suppression marker to skip
+    /// reasoning-mode entirely on capable models. True lets the
+    /// model emit `<think>...</think>` content; the runtime parses
+    /// it out so it surfaces to the UI without going to TTS.
+    enable_thinking: bool,
     /// Whether the conversation is currently active. When false, audio
     /// frames are drained (so the cpal channel doesn't backpressure)
     /// but VAD / STT / LLM / TTS work is skipped entirely. Defaults to
@@ -263,9 +269,18 @@ where
             sampling: SamplingParams::default(),
             history: Arc::new(StdMutex::new(Vec::new())),
             history_limit: None,
+            enable_thinking: false,
             conversation_active: true,
             conv_rx: None,
         }
+    }
+
+    /// Forward `enable_thinking` to every `GenerationRequest` this
+    /// pipeline produces. Default `false`. See
+    /// `GenerationRequest::enable_thinking` for what changes.
+    pub fn with_thinking(mut self, enable: bool) -> Self {
+        self.enable_thinking = enable;
+        self
     }
 
     /// Wire a conversation control channel. The engine builder calls
@@ -588,6 +603,7 @@ where
                             self.sampling.clone(),
                             self.history.clone(),
                             self.history_limit,
+                            self.enable_thinking,
                             self.transcription.bot_response_in_flight(),
                         )
                         .await?;
@@ -608,6 +624,7 @@ where
                         self.sampling.clone(),
                         self.history.clone(),
                         self.history_limit,
+                        self.enable_thinking,
                         self.transcription.bot_response_in_flight(),
                     )
                     .await?;
@@ -680,6 +697,7 @@ where
             self.sampling.clone(),
             user_message.clone(),
             self.current_tool_defs(),
+            self.enable_thinking,
         );
 
         let mut llm = self.llm.lock().await;
@@ -761,6 +779,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     sampling: SamplingParams,
     history: Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
+    enable_thinking: bool,
     bot_response_in_flight: Arc<AtomicBool>,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
@@ -785,6 +804,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         sampling,
         user_message.clone(),
         tools.clone(),
+        enable_thinking,
     );
     let (initial_tx, initial_rx) = mpsc::channel::<LlmEvent>(32);
     {
@@ -1067,6 +1087,7 @@ fn build_request_with_history(
     sampling: SamplingParams,
     user_message: Message,
     tools: Vec<crate::inference::traits::ToolDef>,
+    enable_thinking: bool,
 ) -> GenerationRequest {
     let mut messages = {
         let h = history.lock().unwrap();
@@ -1086,6 +1107,7 @@ fn build_request_with_history(
         max_tokens: None,
         stop: Vec::new(),
         tools,
+        enable_thinking,
     }
 }
 
@@ -1142,6 +1164,7 @@ fn build_continuation_request_with_segments(
         max_tokens: template.max_tokens,
         stop: template.stop.clone(),
         tools: template.tools.clone(),
+        enable_thinking: template.enable_thinking,
     }
 }
 
@@ -2618,6 +2641,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("u2".to_string()),
             Vec::new(),
+            false,
         );
         assert_eq!(req.system_prompt.as_deref(), Some("system"));
         assert_eq!(req.messages.len(), 3);
@@ -2645,6 +2669,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("u3".to_string()),
             Vec::new(),
+            false,
         );
         // 4 historical + 1 new = 5; capped to 2 keeps the last 2.
         assert_eq!(req.messages.len(), 2);
@@ -2679,6 +2704,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("hi".to_string()),
             tools.clone(),
+            false,
         );
         assert_eq!(
             req.tools.len(),

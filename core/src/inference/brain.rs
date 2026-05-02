@@ -43,6 +43,13 @@ pub struct LlmBrain<L: LlmProvider + Send + 'static> {
     /// policy via `with_history_limit`.
     history: Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
+    /// Forwarded into every `GenerationRequest` we hand the LLM.
+    /// `false` (default) suppresses model-side reasoning blocks for
+    /// reasoning-capable models so turns stay low-latency. Set
+    /// `true` via [`with_thinking`] to let the model emit a
+    /// `<think>...</think>` reasoning trace; the runtime separates
+    /// it out so the UI can render it without TTS speaking it.
+    enable_thinking: bool,
 }
 
 impl<L: LlmProvider + Send + 'static> LlmBrain<L> {
@@ -53,7 +60,16 @@ impl<L: LlmProvider + Send + 'static> LlmBrain<L> {
             sampling: SamplingParams::default(),
             history: Arc::new(StdMutex::new(Vec::new())),
             history_limit: None,
+            enable_thinking: false,
         }
+    }
+
+    /// Forward `enable_thinking` to every `GenerationRequest` this
+    /// brain produces. Default `false`. See `GenerationRequest`'s
+    /// field doc for the user-visible behaviour.
+    pub fn with_thinking(mut self, enable: bool) -> Self {
+        self.enable_thinking = enable;
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -110,6 +126,7 @@ impl<L: LlmProvider + Send + 'static> Brain for LlmBrain<L> {
             max_tokens: None,
             stop: Vec::new(),
             tools: Vec::new(),
+            enable_thinking: self.enable_thinking,
         };
 
         let llm = self.llm.clone();

@@ -82,6 +82,24 @@ pub struct EngineSettings {
     /// are set, the thinking sound wins (it covers a longer window).
     #[serde(default = "default_true")]
     pub thinking_sound_enabled: bool,
+    /// Allow the LLM to produce a `<think>...</think>` reasoning
+    /// trace before its final answer. Default `false` because
+    /// thinking blocks add multiple seconds of latency per turn —
+    /// the model emits hundreds of tokens of reasoning before the
+    /// first user-visible token of the actual answer.
+    ///
+    /// When false: the engine appends `<think>\n\n</think>\n\n` to
+    /// the assistant turn so models that support thinking-mode
+    /// (Qwen3 family, etc.) skip the reasoning step entirely.
+    /// Other models ignore the marker and behave as before.
+    ///
+    /// When true: the engine leaves the prompt alone. Reasoning
+    /// content streams to the UI in a separate "thinking" chat
+    /// bubble; only the post-`</think>` final answer is sent to
+    /// TTS, so the user sees reasoning text without hearing it
+    /// spoken.
+    #[serde(default = "default_false")]
+    pub thinking_enabled: bool,
 }
 
 /// Per-backend model paths. Empty string = "use the built-in
@@ -165,6 +183,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
@@ -172,6 +194,7 @@ impl Default for EngineSettings {
             system_prompt: default_system_prompt(),
             filler_enabled: default_filler_enabled(),
             thinking_sound_enabled: true,
+            thinking_enabled: false,
         }
     }
 }
@@ -261,6 +284,7 @@ pub fn load() -> AppSettings {
                 system_prompt: legacy.system_prompt,
                 filler_enabled: legacy.filler_enabled,
                 thinking_sound_enabled: true,
+                thinking_enabled: false,
             },
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
