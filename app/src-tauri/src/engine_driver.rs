@@ -942,6 +942,16 @@ fn build_tts_settings(
     tts_engine: &str,
 ) -> TtsSettings {
     use crate::voices::VoiceEngineKind;
+    // One-line trace of the inputs so we can tell, from the log
+    // alone, whether a Kokoro-load happened because the user picked
+    // it, because tts_engine was empty (legacy), or because of a
+    // cloning-engine fallback (warning would print just below).
+    log::info!(
+        "engine: TTS routing — tts_engine={:?}, active_voice_engine={:?}, has_reference={}",
+        tts_engine,
+        active_voice.as_ref().map(|v| format!("{:?}", v.engine)),
+        active_voice.as_ref().map(|v| v.reference.is_some()).unwrap_or(false),
+    );
     match tts_engine.trim() {
         "kokoro" => kokoro_tts(paths),
         "piper" => piper_tts(paths),
