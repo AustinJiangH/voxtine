@@ -605,29 +605,24 @@ fn worker_main(
         ctx_params = ctx_params.with_n_ctx(Some(n_ctx));
     }
 
-    // GPU-offload perf knobs. When `n_gpu_layers > 0` and the crate
-    // was built with a Metal / CUDA backend, llama.cpp benefits
-    // measurably from:
+    // GPU-offload perf knobs. Two tiers based on backend maturity:
     //
-    //   * Flash attention enabled — ~15–40% prefill speedup on
-    //     Apple-Silicon GPUs in our reference benchmarks; also a
-    //     prerequisite for KV-cache quantization (the FA kernel is
-    //     where the cache-quant path is wired).
-    //   * KV cache quantized to Q8_0 — halves the per-token KV
-    //     memory footprint at quality loss below noise on chat
-    //     workloads. Matters on tight unified-memory budgets
-    //     (8 / 16 GB Macs running Whisper + LLM + TTS together).
-    //   * `n_threads` capped at 2 — the GPU does the work, and
-    //     spinning host threads just contends with Metal's internal
-    //     GCD queues. Apple's llama-bench scripts use `-t 1` for
-    //     fully-offloaded runs.
+    // * `cuda` + `metal` — well-tested at flash-attention + KV-cache
+    //   quantization. We turn on flash_attn + Q8_0 K/V + cap
+    //   n_threads to 2.
+    // * `vulkan` + `rocm` — get n_gpu_layers offload but stay on
+    //   default flash-attn / KV-cache settings. llama.cpp's Vulkan
+    //   FA support is recent and ROCm coverage varies; conservative
+    //   defaults avoid regressions for the smaller user base on
+    //   those backends. Revisit when there's evidence the kernels
+    //   are stable.
     //
     // For pure-CPU runs (`n_gpu_layers == 0` OR the crate built
-    // without a GPU feature) we leave all of this at llama.cpp's
+    // without any GPU feature) we leave all of this at llama.cpp's
     // defaults and honour `config.threads` as-is.
-    let gpu_offload_active =
-        config.n_gpu_layers > 0 && cfg!(any(feature = "cuda", feature = "metal"));
-    if gpu_offload_active {
+    let cuda_or_metal_active = config.n_gpu_layers > 0
+        && cfg!(any(feature = "cuda", feature = "metal"));
+    if cuda_or_metal_active {
         // 1 = `LLAMA_FLASH_ATTN_TYPE_ENABLED` from
         // `llama_cpp_sys_2::llama_flash_attn_type`. Hard-coding the
         // value avoids pulling `llama-cpp-sys-2` into voixtin-core's
@@ -643,6 +638,20 @@ fn worker_main(
         log::info!(
             "llama.cpp: GPU offload active (n_gpu_layers={}); flash_attn=ON, \
              KV cache=Q8_0, n_threads=2",
+            config.n_gpu_layers,
+        );
+    } else if config.n_gpu_layers > 0 {
+        // Vulkan / ROCm path — still GPU-accelerated but with stock
+        // flash-attn / KV-cache config. n_threads stays at the user
+        // value (default 0 = llama.cpp picks based on host CPU).
+        if config.threads > 0 {
+            ctx_params = ctx_params
+                .with_n_threads(config.threads)
+                .with_n_threads_batch(config.threads);
+        }
+        log::info!(
+            "llama.cpp: GPU offload active (n_gpu_layers={}, vulkan/rocm path); \
+             flash_attn + KV-cache quant left at defaults",
             config.n_gpu_layers,
         );
     } else if config.threads > 0 {

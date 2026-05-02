@@ -105,15 +105,28 @@ tempfile = "3"
 [features]
 # Default off. The accelerated paths are vendor-specific — pick one
 # at build time:
-#   cargo app                              CPU baseline (macOS still
-#                                          gets CoreML EP for STT —
-#                                          that's target-conditional,
-#                                          not feature-gated)
-#   cargo app-cuda     (--features cuda)   NVIDIA CUDA llama.cpp
-#                                          backend, n_gpu_layers=99
-#   cargo app-metal    (--features metal)  Apple Silicon Metal
-#                                          llama.cpp backend,
-#                                          n_gpu_layers=99
+#   cargo app                              CPU baseline. Cross-platform.
+#                                          (macOS still gets CoreML EP
+#                                          for the ORT-Whisper fallback
+#                                          path; that's target-
+#                                          conditional, not feature-
+#                                          gated.)
+#   cargo app-cuda     (--features cuda)   NVIDIA CUDA. Linux + Windows.
+#                                          llama.cpp + whisper.cpp on
+#                                          GPU; n_gpu_layers=99.
+#   cargo app-metal    (--features metal)  Apple Silicon Metal.
+#                                          llama.cpp + whisper.cpp on
+#                                          GPU + ANE encoder via
+#                                          CoreML; n_gpu_layers=99.
+#   cargo app-vulkan   (--features vulkan) Cross-vendor GPU via
+#                                          Vulkan. Linux + Windows
+#                                          (AMD / Intel / NVIDIA).
+#                                          Use when CUDA isn't
+#                                          available; n_gpu_layers=99.
+#   cargo app-rocm     (--features rocm)   AMD ROCm. Linux only.
+#                                          Niche; n_gpu_layers=99.
 default = []
-cuda  = ["voixtin-core/cuda"]
-metal = ["voixtin-core/metal"]
+cuda   = ["voixtin-core/cuda"]
+metal  = ["voixtin-core/metal"]
+vulkan = ["voixtin-core/vulkan"]
+rocm   = ["voixtin-core/rocm"]
