@@ -29,22 +29,28 @@ type ModelChoice = {
 const STT_CHOICES: ModelChoice[] = [
   {
     id: "whisper-base-en-ggml",
-    label: "Whisper base.en (GGML, Metal)",
-    selectLabel: "Whisper base.en — fast, GGML + Metal",
+    label: "Whisper base.en (GGML, Metal + ANE)",
+    selectLabel: "Whisper base.en — fastest, GGML + Metal + ANE",
     description:
-      "Smallest English-only Whisper. Runs encoder + decoder on the Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default for fast dictation on Apple Silicon.",
-    traits: ["Fastest", "English", "Apple Silicon GPU"],
-    assetIds: ["whisper_ggml", "silero_vad"],
+      "Smallest English-only Whisper. Encoder runs on the Apple Neural Engine via the .mlmodelc companion (~3× faster than Metal); decoder runs on Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default on Apple Silicon.",
+    traits: ["Fastest", "English", "ANE encoder", "Metal decoder"],
+    // Includes the .mlmodelc.zip ANE encoder companion: the backend
+    // marks it `required: true` whenever this GGML is selected, so
+    // the bundle's "Active" badge mirrors the engine's startup gate
+    // (`required_all_present`). Without this, users could see
+    // "Active" while the engine refuses to boot.
+    assetIds: ["whisper_ggml", "whisper_ggml_coreml", "silero_vad"],
     settings: { stt: "whisper-ggml/ggml-base.en.bin", vad: "" },
   },
   {
     id: "whisper-large-v3-turbo-ggml",
-    label: "Whisper large-v3-turbo (GGML, Metal)",
-    selectLabel: "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal",
+    label: "Whisper large-v3-turbo (GGML, Metal + ANE)",
+    selectLabel:
+      "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal + ANE",
     description:
-      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Runs on Apple Silicon GPU. Pick this on a powerful machine.",
-    traits: ["Accurate", "Multilingual", "Apple Silicon GPU"],
-    assetIds: ["whisper_ltv_ggml", "silero_vad"],
+      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Encoder on the Apple Neural Engine (~3× faster than Metal), decoder on Apple Silicon GPU. Pick this on a powerful machine.",
+    traits: ["Accurate", "Multilingual", "ANE encoder", "Metal decoder"],
+    assetIds: ["whisper_ltv_ggml", "whisper_ltv_ggml_coreml", "silero_vad"],
     settings: { stt: "whisper-ggml/ggml-large-v3-turbo.bin", vad: "" },
   },
   {

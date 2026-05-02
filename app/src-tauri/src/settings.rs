@@ -431,13 +431,15 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
             req.insert(asset.id);
         }
     }
-    // Optional ANE encoder bundles: the matching `.mlmodelc.zip`
-    // companion to a GGML file isn't strictly required (whisper.cpp
-    // falls back to its Metal encoder if the bundle is missing), but
-    // marking it required when the user has the matching GGML
-    // selected nudges them to download it for the ~3× encoder
-    // speedup. If we wanted it strictly optional, we'd handle that
-    // here — for now, ANE is part of the "everything is fast" story.
+    // ANE encoder companion (`.mlmodelc.zip`) is part of the bundle
+    // for the matching GGML file. whisper.cpp auto-detects the
+    // unpacked `.mlmodelc/` directory next to the GGML weights and
+    // runs the encoder on the Apple Neural Engine (~3× speedup over
+    // Metal). We mark it required so the platform-default experience
+    // is the fast one — bundle Active iff ANE is on disk too. (Falls
+    // back gracefully to the Metal encoder if a user manually deletes
+    // the .mlmodelc directory, but the default install always
+    // downloads it.)
     if stt_choice == "whisper-ggml/ggml-base.en.bin" {
         req.insert("whisper_ggml_coreml");
     } else if stt_choice == "whisper-ggml/ggml-large-v3-turbo.bin" {
