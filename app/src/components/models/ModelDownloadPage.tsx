@@ -150,16 +150,27 @@ const TTS_CHOICES: ModelChoice[] = [
   },
   {
     id: "chatterbox",
-    label: "Chatterbox Turbo",
+    label: "Chatterbox Turbo (~3.1 GB)",
     selectLabel: "Chatterbox Turbo — voice cloning, English",
     description:
-      "MIT-licensed English voice cloning. After downloading, go to Voices to add a reference recording and activate Chatterbox.",
-    traits: ["Voice cloning", "English", "MIT"],
+      "MIT-licensed English voice cloning. ~3.1 GB total — each ONNX graph ships with a separate `.onnx_data` weight file that ORT auto-loads when present. After downloading, go to Voices to add a reference recording and activate Chatterbox.",
+    traits: ["Voice cloning", "English", "MIT", "3.1 GB"],
+    // The four ONNX graphs each ship as a `.onnx` (graph metadata,
+    // ~1-2 MB) plus an `.onnx_data` sidecar (the actual tensor
+    // weights, hundreds of MB to >1 GB). Without the sidecar files,
+    // ORT can load the graph but every weight tensor is empty —
+    // model produces noise. Listing both halves of each pair here
+    // is what makes the bundle's "Active" badge actually mean
+    // "model can run".
     assetIds: [
       "chatterbox_embed_tokens",
+      "chatterbox_embed_tokens_data",
       "chatterbox_speech_encoder",
+      "chatterbox_speech_encoder_data",
       "chatterbox_language_model",
+      "chatterbox_language_model_data",
       "chatterbox_conditional_decoder",
+      "chatterbox_conditional_decoder_data",
       "chatterbox_tokenizer",
     ],
     settings: { tts_engine: "chatterbox" },
