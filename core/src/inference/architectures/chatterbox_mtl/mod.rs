@@ -1332,33 +1332,33 @@ mod tests {
     // ---- env-gated integration smoke --------------------------------
 
     /// Env-gated end-to-end smoke. Mirrors the Turbo / Kokoro / Qwen3
-    /// versions. Set `VOIXTIN_CHATTERBOX_MTL_DIR` to the bundle root
+    /// versions. Set `VOXTINE_CHATTERBOX_MTL_DIR` to the bundle root
     /// (containing `tokenizer.json` + `onnx/`), plus
-    /// `VOIXTIN_CHATTERBOX_MTL_REF` to a mono ≤ 10 s WAV reference and
-    /// `VOIXTIN_CHATTERBOX_MTL_LANG` to a supported language code, then
+    /// `VOXTINE_CHATTERBOX_MTL_REF` to a mono ≤ 10 s WAV reference and
+    /// `VOXTINE_CHATTERBOX_MTL_LANG` to a supported language code, then
     /// run with
     ///
     /// ```text
-    /// cargo test -p voixtin-core --features arch-chatterbox-mtl \
+    /// cargo test -p voxtine-core --features arch-chatterbox-mtl \
     ///     env_gated_chatterbox_mtl_inference -- --include-ignored --nocapture
     /// ```
     ///
     /// Asserts the engine constructs, runs one synth call, and returns
     /// audio at 24 kHz with non-trivial peak amplitude.
     #[test]
-    #[ignore = "needs real model bundle — see VOIXTIN_CHATTERBOX_MTL_DIR env var"]
+    #[ignore = "needs real model bundle — see VOXTINE_CHATTERBOX_MTL_DIR env var"]
     fn env_gated_chatterbox_mtl_inference() {
-        let Some(model_dir) = std::env::var_os("VOIXTIN_CHATTERBOX_MTL_DIR") else {
+        let Some(model_dir) = std::env::var_os("VOXTINE_CHATTERBOX_MTL_DIR") else {
             return;
         };
-        let Some(voice_wav) = std::env::var_os("VOIXTIN_CHATTERBOX_MTL_REF") else {
+        let Some(voice_wav) = std::env::var_os("VOXTINE_CHATTERBOX_MTL_REF") else {
             panic!(
-                "VOIXTIN_CHATTERBOX_MTL_REF must be set when VOIXTIN_CHATTERBOX_MTL_DIR is set"
+                "VOXTINE_CHATTERBOX_MTL_REF must be set when VOXTINE_CHATTERBOX_MTL_DIR is set"
             );
         };
-        let lang = std::env::var("VOIXTIN_CHATTERBOX_MTL_LANG")
+        let lang = std::env::var("VOXTINE_CHATTERBOX_MTL_LANG")
             .unwrap_or_else(|_| String::from("en"));
-        let transcript = std::env::var("VOIXTIN_CHATTERBOX_MTL_TXT")
+        let transcript = std::env::var("VOXTINE_CHATTERBOX_MTL_TXT")
             .unwrap_or_else(|_| String::from(""));
         let voice = VoiceReference::load_wav(&voice_wav, transcript)
             .expect("VoiceReference::load_wav");

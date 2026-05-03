@@ -1,4 +1,4 @@
-# Voixtin | Developer Setup
+# Voxtine | Developer Setup
 
 ## Windows Development Setup
 

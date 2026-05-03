@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Voixtin app: engine commands, event listening, custom window chrome.",
+  "description": "Voxtine app: engine commands, event listening, custom window chrome.",
   "windows": ["main"],
   "permissions": [
     "core:default",

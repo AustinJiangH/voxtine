@@ -368,7 +368,7 @@ where
     ///
     /// `disable_vpio = true` forces the cpal fallback even on macOS.
     /// Useful when VPIO misbehaves on a specific machine. Replaces
-    /// the historical `VOIXTIN_DISABLE_VPIO` env var; the caller
+    /// the historical `VOXTINE_DISABLE_VPIO` env var; the caller
     /// (the Tauri app) reads its persisted setting and passes it in
     /// here so the runtime never reads process env directly.
     pub fn auto_audio_io(self, disable_vpio: bool) -> Result<Self> {

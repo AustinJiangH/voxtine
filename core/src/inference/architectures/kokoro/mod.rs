@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn resolve_onnx_path_rejects_missing() {
-        let bogus = std::env::temp_dir().join("voixtin-kokoro-nope.onnx");
+        let bogus = std::env::temp_dir().join("voxtine-kokoro-nope.onnx");
         let _ = std::fs::remove_file(&bogus);
         let err = resolve_onnx_path(&bogus).unwrap_err();
         assert!(format!("{err}").contains("does not exist"));
@@ -862,17 +862,17 @@ mod tests {
     }
 
     /// Env-gated inference smoke. Mirrors the Piper backend's
-    /// equivalent. If `VOIXTIN_KOKORO_MODEL` points at the Kokoro ONNX
+    /// equivalent. If `VOXTINE_KOKORO_MODEL` points at the Kokoro ONNX
     /// (file or directory), synthesise a short English sentence and
     /// assert the resulting audio has non-trivial amplitude. This is
     /// the regression guard for "does the voice still sound like
     /// English when fed English text."
     #[test]
     fn env_gated_inference_smoke() {
-        let Some(model) = std::env::var_os("VOIXTIN_KOKORO_MODEL") else {
+        let Some(model) = std::env::var_os("VOXTINE_KOKORO_MODEL") else {
             return;
         };
-        let voices_dir = std::env::var_os("VOIXTIN_KOKORO_VOICES").map(PathBuf::from);
+        let voices_dir = std::env::var_os("VOXTINE_KOKORO_VOICES").map(PathBuf::from);
         let cfg = KokoroConfig {
             model_path: PathBuf::from(model),
             voices_dir,

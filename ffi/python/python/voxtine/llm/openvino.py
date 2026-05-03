@@ -11,5 +11,5 @@ class OpenVinoLLM:
         raise NotImplementedError(
             "OpenVinoLLM is not yet implemented. The Rust OpenVINO "
             "backend (feat/llm-openvino-backend) needs to ship first. "
-            "Use voixtin.llm.MockLLM for smoke tests."
+            "Use voxtine.llm.MockLLM for smoke tests."
         )

@@ -11,5 +11,5 @@ class LlamaCppLLM:
         raise NotImplementedError(
             "LlamaCppLLM is not yet implemented. The Rust llama.cpp "
             "backend (feat/arch-llama-cpp-backend) needs to ship first. "
-            "Use voixtin.llm.MockLLM for smoke tests."
+            "Use voxtine.llm.MockLLM for smoke tests."
         )

@@ -8,6 +8,6 @@ doc and the planned ``feat/arch-kokoro-backend`` branch.
 class KokoroTTS:
     def __init__(self, *args, **kwargs):
         raise NotImplementedError(
-            "KokoroTTS is not yet implemented. Use voixtin.tts.SineTTS "
+            "KokoroTTS is not yet implemented. Use voxtine.tts.SineTTS "
             "for smoke tests."
         )

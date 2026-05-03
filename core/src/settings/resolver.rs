@@ -4,18 +4,18 @@
 //! Kokoro, …) needs to open a file on disk. This module centralises
 //! the "where is the file" decision so backends don't each reinvent
 //! search paths and users have one mental model for "where does
-//! voixtin look for models."
+//! voxtine look for models."
 //!
 //! Search order (first hit wins):
 //!   1. Absolute path passed verbatim.
-//!   2. Directories listed in `VOIXTIN_MODEL_PATH` (`;` separated on
+//!   2. Directories listed in `VOXTINE_MODEL_PATH` (`;` separated on
 //!      Windows, `:` on Unix).
 //!   3. `./models/` relative to CWD (legacy / dev-tree fallback).
 //!   4. Platform cache dir — see [`platform_cache_dir`]. This is the
 //!      *default* install location for downloaded models:
-//!      * Linux:   `~/.cache/voixtin/models/`
-//!      * macOS:   `~/Library/Caches/voixtin/models/`
-//!      * Windows: `%LOCALAPPDATA%\voixtin\Cache\models\`
+//!      * Linux:   `~/.cache/voxtine/models/`
+//!      * macOS:   `~/Library/Caches/voxtine/models/`
+//!      * Windows: `%LOCALAPPDATA%\voxtine\Cache\models\`
 //!   5. Any paths the caller added via `with_path`.
 //!
 //! V1 only resolves existing files. Downloading-on-first-run (via
@@ -35,7 +35,7 @@ impl ModelResolver {
     pub fn new() -> Self {
         let mut paths: Vec<PathBuf> = Vec::new();
 
-        if let Ok(env_paths) = std::env::var("VOIXTIN_MODEL_PATH") {
+        if let Ok(env_paths) = std::env::var("VOXTINE_MODEL_PATH") {
             #[cfg(windows)]
             let separator = ';';
             #[cfg(not(windows))]
@@ -117,9 +117,9 @@ impl Default for ModelResolver {
 
 /// The platform-conventional location for cached model files.
 ///
-/// * Linux:   `~/.cache/voixtin/models/` (XDG basedir convention)
-/// * macOS:   `~/Library/Caches/voixtin/models/` (Apple convention)
-/// * Windows: `%LOCALAPPDATA%\voixtin\Cache\models\`
+/// * Linux:   `~/.cache/voxtine/models/` (XDG basedir convention)
+/// * macOS:   `~/Library/Caches/voxtine/models/` (Apple convention)
+/// * Windows: `%LOCALAPPDATA%\voxtine\Cache\models\`
 ///
 /// Returns `None` only if the relevant env var (`HOME` /
 /// `LOCALAPPDATA`) is unset — vanishingly rare on a normal
@@ -129,16 +129,16 @@ pub fn platform_cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Caches/voixtin/models"))
+            .map(|h| PathBuf::from(h).join("Library/Caches/voxtine/models"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/voixtin/models"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/voxtine/models"))
     }
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("voixtin").join("Cache").join("models"))
+            .map(|base| PathBuf::from(base).join("voxtine").join("Cache").join("models"))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -153,7 +153,7 @@ mod tests {
 
     fn tempdir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "voixtin-test-{}",
+            "voxtine-test-{}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();

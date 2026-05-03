@@ -1,5 +1,5 @@
 //! Forwards `EngineEvent`s from the controller's broadcast onto the
-//! webview's `voixtin:event` Tauri event channel.
+//! webview's `voxtine:event` Tauri event channel.
 //!
 //! Spawned once at app startup. Subscribes to the controller's
 //! broadcast (which the engine-driver thread feeds from the engine's
@@ -16,8 +16,8 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, controller: SharedCont
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Err(e) = app.emit("voixtin:event", &ev) {
-                        log::warn!("emit voixtin:event failed: {e}");
+                    if let Err(e) = app.emit("voxtine:event", &ev) {
+                        log::warn!("emit voxtine:event failed: {e}");
                     }
                 }
                 Err(RecvError::Lagged(n)) => {

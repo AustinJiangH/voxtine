@@ -20,7 +20,7 @@ use tracing_subscriber::EnvFilter;
 /// rare; logging falls back to stderr-only in that case).
 fn log_dir() -> Option<PathBuf> {
     let base = dirs::config_dir()?;
-    let dir = base.join("voixtin").join("logs");
+    let dir = base.join("voxtine").join("logs");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -34,7 +34,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         // pure noise otherwise. Drop ORT to WARN by default; the
         // user can override via `RUST_LOG=ort=info,…`.
         EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("info,voixtin_core=info,ort=warn"))
+            .unwrap_or_else(|_| EnvFilter::new("info,voxtine_core=info,ort=warn"))
     };
 
     // File appender. Daily-rotated so a long-running install
@@ -42,7 +42,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     // log writes happen on a dedicated background thread.
     let (file_writer, guard) = match log_dir() {
         Some(dir) => {
-            let appender = tracing_appender::rolling::daily(dir, "voixtin.log");
+            let appender = tracing_appender::rolling::daily(dir, "voxtine.log");
             let (nb, guard) = tracing_appender::non_blocking(appender);
             (Some(nb), Some(guard))
         }
@@ -71,8 +71,8 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         // Print the log path so dev mode + the file both have it.
         // Also useful for the eventual Settings UI surface that
         // shows "Log file:" with a clickable open-folder button.
-        eprintln!("voixtin: logs at {dir:?}");
-        log::info!("voixtin: logs at {}", dir.display());
+        eprintln!("voxtine: logs at {dir:?}");
+        log::info!("voxtine: logs at {}", dir.display());
     }
 
     guard
@@ -113,16 +113,16 @@ fn boost_process_priority() {
         // a single FFI call with no aliasing concerns.
         let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
         if ok != 0 {
-            tracing::info!("voixtin: process priority raised to ABOVE_NORMAL_PRIORITY_CLASS");
+            tracing::info!("voxtine: process priority raised to ABOVE_NORMAL_PRIORITY_CLASS");
         } else {
             tracing::warn!(
-                "voixtin: SetPriorityClass(ABOVE_NORMAL) failed — process stays at default priority"
+                "voxtine: SetPriorityClass(ABOVE_NORMAL) failed — process stays at default priority"
             );
         }
     }
     #[cfg(not(windows))]
     {
-        tracing::debug!("voixtin: process-priority boost skipped (only implemented on Windows)");
+        tracing::debug!("voxtine: process-priority boost skipped (only implemented on Windows)");
     }
 }
 

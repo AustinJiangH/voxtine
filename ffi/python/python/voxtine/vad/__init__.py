@@ -1,7 +1,7 @@
-"""VAD backends for voixtin.
+"""VAD backends for voxtine.
 
 Working backends:
-* :class:`~voixtin.EnergyVAD` (re-exported from the top-level package)
+* :class:`~voxtine.EnergyVAD` (re-exported from the top-level package)
   — RMS-threshold; no model file required.
 """
 

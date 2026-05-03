@@ -1,4 +1,4 @@
-//! Audio module for voixtin
+//! Audio module for voxtine
 //!
 //! This module provides audio capture, processing, and streaming capabilities.
 

@@ -30,7 +30,7 @@ pub struct SttConfig {
     /// Force the Whisper-ONNX encoder onto the CPU EP even when
     /// `use_gpu = true`. Developer / debugging knob honoured only by
     /// `arch-whisper-onnx` on macOS; ignored on other platforms /
-    /// backends. Used to be the `VOIXTIN_DISABLE_COREML` env var;
+    /// backends. Used to be the `VOXTINE_DISABLE_COREML` env var;
     /// promoted to a typed setting so every runtime decision flows
     /// from a `Settings` value the caller built.
     pub disable_coreml: bool,

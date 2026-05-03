@@ -12,7 +12,7 @@
 //! 3. The same sourced at 24000 Hz and run through the resampler.
 //!
 //! ```bash
-//! cargo run --example play_tone -p voixtin-core
+//! cargo run --example play_tone -p voxtine-core
 //! ```
 //!
 //! Expected: three pure tones, roughly equal volume, no clicks at
@@ -24,8 +24,8 @@
 use anyhow::Result;
 use std::f32::consts::TAU;
 use std::time::Duration;
-use voixtin_core::audio::{AudioSink, CpalPlaybackSink, PlaybackConfig, Resampler};
-use voixtin_core::media::AudioFrame;
+use voxtine_core::audio::{AudioSink, CpalPlaybackSink, PlaybackConfig, Resampler};
+use voxtine_core::media::AudioFrame;
 
 fn sine(freq: f32, rate: u32, seconds: f32, amp: f32) -> Vec<f32> {
     let n = (rate as f32 * seconds) as usize;

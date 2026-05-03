@@ -1,5 +1,5 @@
 [package]
-name = "voixtin-app"
+name = "voxtine-app"
 version = "0.1.0"
 edition = "2021"
 
@@ -13,7 +13,7 @@ tauri-build = "2.0.0-rc"
 # Kokoro + Piper TTS (Kokoro preferred when models are present),
 # MCP for tool calls, and serde for forwarding `EngineEvent` payloads
 # to the webview via Tauri's IPC.
-voixtin-core = { path = "../../core", features = [
+voxtine-core = { path = "../../core", features = [
     # whisper.cpp is the primary STT path. With llama-cpp-2's
     # `dynamic-link` feature on (set in core/Cargo.toml), the two
     # crates' ggml copies live in distinct linkage namespaces — the
@@ -65,10 +65,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 # background thread so logging never stalls the engine.
 tracing-appender = "0.2"
 # TOML for settings persistence. Settings live in
-# `<config_dir>/voixtin/settings.toml`. Platform config_dir comes
+# `<config_dir>/voxtine/settings.toml`. Platform config_dir comes
 # from `dirs` so we land in the OS-conventional place
-# (%APPDATA%\voixtin on Windows, ~/.config/voixtin on Linux,
-# ~/Library/Application Support/voixtin on macOS).
+# (%APPDATA%\voxtine on Windows, ~/.config/voxtine on Linux,
+# ~/Library/Application Support/voxtine on macOS).
 toml = "0.8"
 dirs = "5"
 # Zip extraction for `.mlmodelc.zip` model bundles (whisper.cpp's ANE
@@ -91,7 +91,7 @@ window-vibrancy = "0.6"
 # (`SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)`).
 # Surface tablets in particular default to "Balanced" power plan +
 # Windows' efficiency-mode background-process throttling, both of
-# which cap voixtin's actual CPU usage well below 100%. Boosting
+# which cap voxtine's actual CPU usage well below 100%. Boosting
 # the process priority class tells the OS scheduler to prefer us
 # during contention. Tiny dep — only enabled on Windows.
 [target.'cfg(windows)'.dependencies]
@@ -126,7 +126,7 @@ tempfile = "3"
 #   cargo app-rocm     (--features rocm)   AMD ROCm. Linux only.
 #                                          Niche; n_gpu_layers=99.
 default = []
-cuda   = ["voixtin-core/cuda"]
-metal  = ["voixtin-core/metal"]
-vulkan = ["voixtin-core/vulkan"]
-rocm   = ["voixtin-core/rocm"]
+cuda   = ["voxtine-core/cuda"]
+metal  = ["voxtine-core/metal"]
+vulkan = ["voxtine-core/vulkan"]
+rocm   = ["voxtine-core/rocm"]

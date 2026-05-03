@@ -36,7 +36,7 @@
 //! Two-step lifecycle:
 //!
 //! ```no_run
-//! use voixtin_core::settings::{Settings, VadSettings, SttSettings, LlmSettings};
+//! use voxtine_core::settings::{Settings, VadSettings, SttSettings, LlmSettings};
 //!
 //! let s = Settings::default()
 //!     .with_stt(SttSettings::Mock { text: "hello".into() })
@@ -247,7 +247,7 @@ impl Settings {
 }
 
 /// Shared resolver factory: prioritise the configured cache dir, then
-/// fall back to the default search order (`$VOIXTIN_MODEL_PATH`,
+/// fall back to the default search order (`$VOXTINE_MODEL_PATH`,
 /// `./models`, platform cache dir). Keeps `build_direct` and
 /// `build_agent` in sync without each duplicating the logic.
 ///
@@ -256,7 +256,7 @@ impl Settings {
 /// `cache_dir` alone. The old direct-API path (`EngineConfig::new()`)
 /// used `ModelResolver::new()` with the full fallback order. Aligning
 /// both ladders on `new()` makes the two callers behave consistently
-/// and is more forgiving — a model present in `$VOIXTIN_MODEL_PATH`
+/// and is more forgiving — a model present in `$VOXTINE_MODEL_PATH`
 /// but not in `cache_dir` now resolves through the settings ladder
 /// where it didn't before. Pure broadening; no resolution that used
 /// to succeed now fails.

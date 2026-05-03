@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 
 export type ThemePreference = "system" | "light" | "dark";
 
-const STORAGE_KEY = "voixtin.theme";
+const STORAGE_KEY = "voxtine.theme";
 
 function readPreference(): ThemePreference {
   const raw = localStorage.getItem(STORAGE_KEY);

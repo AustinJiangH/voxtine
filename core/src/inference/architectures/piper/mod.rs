@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn resolve_voice_paths_rejects_missing() {
-        let bogus = std::env::temp_dir().join("voixtin-piper-nope.onnx");
+        let bogus = std::env::temp_dir().join("voxtine-piper-nope.onnx");
         // Ensure it does not exist.
         let _ = std::fs::remove_file(&bogus);
         let err = resolve_voice_paths(&bogus).unwrap_err();
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn load_voice_config_happy_path() {
         let dir = std::env::temp_dir().join(format!(
-            "voixtin-piper-cfg-{}-{:?}",
+            "voxtine-piper-cfg-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -749,14 +749,14 @@ mod tests {
         assert!(msg.contains("does not exist"), "got: {msg}");
     }
 
-    /// Env-gated inference smoke: if `VOIXTIN_PIPER_MODEL` points at a
+    /// Env-gated inference smoke: if `VOXTINE_PIPER_MODEL` points at a
     /// Piper voice (a .onnx file, directory, or .onnx.json), build
     /// the engine and run `synthesize("hello world")`. Assert the
     /// returned `AudioFrame` is non-empty at the configured sample
     /// rate. If the env var isn't set the test is a no-op.
     #[test]
     fn env_gated_inference_smoke() {
-        let Some(model) = std::env::var_os("VOIXTIN_PIPER_MODEL") else {
+        let Some(model) = std::env::var_os("VOXTINE_PIPER_MODEL") else {
             return;
         };
         let cfg = PiperConfig {

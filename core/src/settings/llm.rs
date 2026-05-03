@@ -80,7 +80,7 @@ pub enum LlmSettings {
     },
     /// llama.cpp-backed real inference over a GGUF file. `model` is
     /// resolved via `ModelResolver`, so an absolute path, a filename
-    /// under `VOIXTIN_MODEL_PATH`, or a filename under `./models/` all
+    /// under `VOXTINE_MODEL_PATH`, or a filename under `./models/` all
     /// work. `None` → use [`ModelsSettings::llm_gguf`].
     #[cfg(feature = "arch-llama-cpp")]
     LlamaCpp {
@@ -239,7 +239,7 @@ fn resolve_model_path(
 
 /// Pick a sensible LLM backend for the current platform from among
 /// the ones compiled in. With `arch-llama-cpp` enabled and
-/// `VOIXTIN_LLM_MODEL` pointing at a `.gguf` file, returns a llama.cpp
+/// `VOXTINE_LLM_MODEL` pointing at a `.gguf` file, returns a llama.cpp
 /// settings; otherwise falls back to the mock. Once more real backends
 /// ship (MLX on macOS, OpenVINO on Windows+Intel), this grows the
 /// per-platform probe logic described in
@@ -256,7 +256,7 @@ pub fn default_llm_for_platform() -> LlmSettings {
 
 #[cfg(feature = "arch-llama-cpp")]
 fn default_llama_cpp_settings() -> Option<LlmSettings> {
-    let raw = std::env::var("VOIXTIN_LLM_MODEL").ok()?;
+    let raw = std::env::var("VOXTINE_LLM_MODEL").ok()?;
     if !raw.to_ascii_lowercase().ends_with(".gguf") {
         return None;
     }
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(backend.capabilities().context_length, 2048);
     }
 
-    // The three tests below all read/write the VOIXTIN_LLM_MODEL env
+    // The three tests below all read/write the VOXTINE_LLM_MODEL env
     // var. `cargo test` runs tests in parallel by default, so without
     // serialisation two of these can interleave and flake (one resets
     // the var while the other is asserting on its value). The
@@ -296,11 +296,11 @@ mod tests {
         // The env var drives the llama.cpp branch; with it unset we
         // must always land on the mock regardless of which features
         // are compiled in.
-        let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
-        std::env::remove_var("VOIXTIN_LLM_MODEL");
+        let prev = std::env::var("VOXTINE_LLM_MODEL").ok();
+        std::env::remove_var("VOXTINE_LLM_MODEL");
         let s = default_llm_for_platform();
         if let Some(v) = prev {
-            std::env::set_var("VOIXTIN_LLM_MODEL", v);
+            std::env::set_var("VOXTINE_LLM_MODEL", v);
         }
         assert!(matches!(s, LlmSettings::Mock { .. }));
     }
@@ -309,12 +309,12 @@ mod tests {
     #[test]
     #[serial]
     fn default_platform_picks_llama_when_env_points_at_gguf() {
-        let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
-        std::env::set_var("VOIXTIN_LLM_MODEL", "some-model.gguf");
+        let prev = std::env::var("VOXTINE_LLM_MODEL").ok();
+        std::env::set_var("VOXTINE_LLM_MODEL", "some-model.gguf");
         let s = default_llm_for_platform();
         match prev {
-            Some(v) => std::env::set_var("VOIXTIN_LLM_MODEL", v),
-            None => std::env::remove_var("VOIXTIN_LLM_MODEL"),
+            Some(v) => std::env::set_var("VOXTINE_LLM_MODEL", v),
+            None => std::env::remove_var("VOXTINE_LLM_MODEL"),
         }
         assert!(matches!(s, LlmSettings::LlamaCpp { .. }));
     }
@@ -323,12 +323,12 @@ mod tests {
     #[test]
     #[serial]
     fn default_platform_ignores_non_gguf_env() {
-        let prev = std::env::var("VOIXTIN_LLM_MODEL").ok();
-        std::env::set_var("VOIXTIN_LLM_MODEL", "foo.bin");
+        let prev = std::env::var("VOXTINE_LLM_MODEL").ok();
+        std::env::set_var("VOXTINE_LLM_MODEL", "foo.bin");
         let s = default_llm_for_platform();
         match prev {
-            Some(v) => std::env::set_var("VOIXTIN_LLM_MODEL", v),
-            None => std::env::remove_var("VOIXTIN_LLM_MODEL"),
+            Some(v) => std::env::set_var("VOXTINE_LLM_MODEL", v),
+            None => std::env::remove_var("VOXTINE_LLM_MODEL"),
         }
         assert!(matches!(s, LlmSettings::Mock { .. }));
     }

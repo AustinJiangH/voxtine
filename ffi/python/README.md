@@ -1,6 +1,6 @@
-# voixtin — Python SDK
+# voxtine — Python SDK
 
-Python bindings for the voixtin voice engine.
+Python bindings for the voxtine voice engine.
 
 ## Install (development)
 
@@ -10,8 +10,8 @@ pip install maturin
 maturin develop --release
 ```
 
-`maturin develop` compiles the Rust extension (`voixtin._core`) and
-installs the package (pure-Python modules under `python/voixtin/`)
+`maturin develop` compiles the Rust extension (`voxtine._core`) and
+installs the package (pure-Python modules under `python/voxtine/`)
 into the active Python environment.
 
 ## Quick start
@@ -19,10 +19,10 @@ into the active Python environment.
 ### Direct mode (engine drives the LLM)
 
 ```python
-from voixtin import VoiceSession, MockSTT, MockLLM, SineTTS
+from voxtine import VoiceSession, MockSTT, MockLLM, SineTTS
 
 VoiceSession(
-    stt=MockSTT("hello voixtin"),
+    stt=MockSTT("hello voxtine"),
     llm=MockLLM(),
     tts=SineTTS(48_000),
 ).run()
@@ -31,7 +31,7 @@ VoiceSession(
 ### Agent mode (your brain drives the response)
 
 ```python
-from voixtin import VoiceSession, MockSTT, SineTTS
+from voxtine import VoiceSession, MockSTT, SineTTS
 
 
 def brain(user_text: str):
@@ -40,13 +40,13 @@ def brain(user_text: str):
 
 
 VoiceSession(
-    stt=MockSTT("hello voixtin"),
+    stt=MockSTT("hello voxtine"),
     brain=brain,
     tts=SineTTS(48_000),
 ).run()
 ```
 
-See the `python/voixtin/examples/` directory for runnable demos.
+See the `python/voxtine/examples/` directory for runnable demos.
 
 ## What's in V1
 

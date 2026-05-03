@@ -1,7 +1,7 @@
 //! Voice library — file-backed store of cloned / imported reference
 //! voices the user can pick for the active TTS engine.
 //!
-//! Layout under `<app_data>/voixtin/voices/`:
+//! Layout under `<app_data>/voxtine/voices/`:
 //!
 //! ```text
 //! voices/
@@ -496,7 +496,7 @@ fn now_iso8601() -> String {
 /// Returns `Ok(vec![])` when Voicebox isn't installed — that's the
 /// "show the user a friendly empty state" signal, not an error.
 pub fn list_voicebox_profiles() -> Result<Vec<VoiceboxProfileSummary>> {
-    use voixtin_core::inference::voice::voicebox::{discover_profiles, VoiceType};
+    use voxtine_core::inference::voice::voicebox::{discover_profiles, VoiceType};
     let profiles = discover_profiles()
         .map_err(|e| anyhow!("voicebox discover failed: {e:#}"))?;
     let mut out = Vec::with_capacity(profiles.len());
@@ -530,7 +530,7 @@ pub fn import_voicebox_profiles(
     profile_ids: &[String],
     engine: VoiceEngineKind,
 ) -> Vec<VoiceManifest> {
-    use voixtin_core::inference::voice::voicebox::{discover_profiles, import};
+    use voxtine_core::inference::voice::voicebox::{discover_profiles, import};
     let profiles = match discover_profiles() {
         Ok(p) => p,
         Err(e) => {

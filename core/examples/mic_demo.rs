@@ -1,20 +1,20 @@
 //! End-to-end mic demo, wired through `EngineBuilder`.
 //!
 //! Run with:
-//!   `cargo run --example mic_demo -p voixtin-core`
+//!   `cargo run --example mic_demo -p voxtine-core`
 //!
 //! Tip: wear headphones. The mic will otherwise pick up the sine tone
 //! from your speakers and retrigger the VAD in a tight loop.
 
 use anyhow::Result;
 use std::time::Instant;
-use voixtin_core::audio::EnergyVad;
-use voixtin_core::engine::{AgentHandler, EngineBuilder};
-use voixtin_core::inference::traits::{LlmConfig, MistralEngine};
-use voixtin_core::inference::traits::{SttProvider, Transcript};
-use voixtin_core::inference::traits::SineToneTts;
-use voixtin_core::media::AudioFrame;
-use voixtin_core::engine::pipeline::direct::TurnMetrics;
+use voxtine_core::audio::EnergyVad;
+use voxtine_core::engine::{AgentHandler, EngineBuilder};
+use voxtine_core::inference::traits::{LlmConfig, MistralEngine};
+use voxtine_core::inference::traits::{SttProvider, Transcript};
+use voxtine_core::inference::traits::SineToneTts;
+use voxtine_core::media::AudioFrame;
+use voxtine_core::engine::pipeline::direct::TurnMetrics;
 
 /// Stub STT: returns a fixed response on every finalisation. Lets the
 /// demo run without a Whisper model.
@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
     let engine = EngineBuilder::new(
         EnergyVad::new(16_000).with_threshold(0.02),
         CannedStt {
-            text: "hello voixtin".into(),
+            text: "hello voxtine".into(),
         },
         MistralEngine::new(LlmConfig {
             model_path: String::new(),
@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
     .cpal_defaults()?
     .run(DemoHandler { started_at: None })?;
 
-    eprintln!("Voixtin demo running. Speak to trigger a response. Ctrl-C to exit.");
+    eprintln!("Voxtine demo running. Speak to trigger a response. Ctrl-C to exit.");
     eprintln!(
         "(EnergyVad + CannedStt + MistralEngine mock + SineToneTts, wired via EngineBuilder.)"
     );

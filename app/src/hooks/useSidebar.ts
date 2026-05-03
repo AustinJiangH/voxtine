@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-const STORAGE_KEY = "voixtin.sidebar";
+const STORAGE_KEY = "voxtine.sidebar";
 const DEFAULT_BREAKPOINT = 820;
 
 type Mode = "expanded" | "collapsed" | "auto";

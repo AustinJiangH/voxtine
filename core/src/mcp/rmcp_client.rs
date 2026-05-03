@@ -5,7 +5,7 @@
 //! via rmcp's `.serve()`, caches the initial `tools/list`, and routes
 //! `call_tool` through rmcp's typed client API.
 //!
-//! This is the only spot in voixtin that touches rmcp directly — the
+//! This is the only spot in voxtine that touches rmcp directly — the
 //! rest of the MCP module talks to this client through the
 //! [`super::client::McpClient`] trait.
 

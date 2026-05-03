@@ -1,8 +1,8 @@
 # Re-populate the platform model cache from HuggingFace.
 #
-# Drop-in recovery script for the voixtin model layout. Downloads every
+# Drop-in recovery script for the voxtine model layout. Downloads every
 # model the default `app/src-tauri` build expects into
-# `%LOCALAPPDATA%\voixtin\Cache\models\` (the path the runtime resolver
+# `%LOCALAPPDATA%\voxtine\Cache\models\` (the path the runtime resolver
 # searches first), preserving the on-disk filenames the engine_driver
 # hardcodes.
 #
@@ -20,7 +20,7 @@
 # safely if a download is interrupted.
 
 $ErrorActionPreference = 'Stop'
-$ROOT = "$env:LOCALAPPDATA\voixtin\Cache\models"
+$ROOT = "$env:LOCALAPPDATA\voxtine\Cache\models"
 
 New-Item -ItemType Directory -Path $ROOT -Force | Out-Null
 
@@ -70,7 +70,7 @@ Download-To "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/
 
 # Restore the repo-side junction so cargo / examples that hardcode
 # `models/...` paths see the cache transparently.
-$junction = "C:\Users\ab12a\repos\voixtin\models"
+$junction = "C:\Users\ab12a\repos\voxtine\models"
 if (Test-Path -LiteralPath $junction) {
     $item = Get-Item -LiteralPath $junction -Force
     if ($item.LinkType -ne 'Junction') {

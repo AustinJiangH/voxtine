@@ -1,6 +1,6 @@
 //! One-shot CPU probe for hardware diagnostics.
 //!
-//! Runs the same probes voixtin uses internally and prints what they
+//! Runs the same probes voxtine uses internally and prints what they
 //! report. Useful for verifying core-detection on a new machine when
 //! the engine reports a thread count that doesn't match the spec
 //! sheet.

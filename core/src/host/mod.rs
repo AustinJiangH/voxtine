@@ -5,7 +5,7 @@
 //! [`crate::inference::runtimes`] (the model-execution runtime layer
 //! — llama.cpp / ONNX / future MLX). This module is **not** about
 //! model runtimes; it's about the host machine's CPU topology and
-//! how voixtin partitions it across the inference workloads.
+//! how voxtine partitions it across the inference workloads.
 //!
 //! ## What lives here
 //!
@@ -27,7 +27,7 @@
 //! with `HardwareProfile`, per-vendor target variants (DirectML /
 //! CoreML / OpenVINO / CUDA / ROCm), profile-gated EP registration,
 //! and dynamic shift across two Kokoro sessions. Removed once
-//! voixtin scoped accelerated paths to CUDA on Windows/Linux NVIDIA
+//! voxtine scoped accelerated paths to CUDA on Windows/Linux NVIDIA
 //! and MLX on macOS Apple Silicon — each lives in the relevant
 //! [`crate::inference::runtimes`] module rather than behind a
 //! shared abstraction (the two runtimes have nothing in common

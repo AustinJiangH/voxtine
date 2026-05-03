@@ -4,7 +4,7 @@
 //! Run with:
 //!
 //! ```bash
-//! cargo run --release --example talking_demo -p voixtin-core \
+//! cargo run --release --example talking_demo -p voxtine-core \
 //!     --features arch-whisper-onnx,arch-llama-cpp,arch-piper
 //! ```
 //!
@@ -16,18 +16,18 @@
 //!
 //! | Env var                 | Default                                          |
 //! |-------------------------|--------------------------------------------------|
-//! | `VOIXTIN_MODEL_DIR`     | `./models/` if it exists (dev tree), else the platform cache dir: `~/.cache/voixtin/models/` (Linux), `~/Library/Caches/voixtin/models/` (macOS), `%LOCALAPPDATA%\voixtin\Cache\models\` (Windows). Created on first use. |
-//! | `VOIXTIN_WHISPER_MODEL` | `whisper-base.en/` (a directory, not a file)  |
-//! | `VOIXTIN_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
-//! | `VOIXTIN_LLM_MODEL`     | `llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (tool-call-trained) |
-//! | `VOIXTIN_KOKORO_MODEL`  | `kokoro/model_quantized.onnx`                    |
-//! | `VOIXTIN_KOKORO_VOICE`  | `af_heart` (US female, HF default)               |
-//! | `VOIXTIN_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
-//! | `VOIXTIN_DEMO_TTS`      | `kokoro` if its ONNX exists, else `piper` if its voice exists, else `sine` |
-//! | `VOIXTIN_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
-//! | `VOIXTIN_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
-//! | `VOIXTIN_DEMO_GAIN`     | Linear capture gain (default `1.0`)             |
-//! | `VOIXTIN_INPUT_DEVICE`  | Substring to match against available input device names (default: OS default) |
+//! | `VOXTINE_MODEL_DIR`     | `./models/` if it exists (dev tree), else the platform cache dir: `~/.cache/voxtine/models/` (Linux), `~/Library/Caches/voxtine/models/` (macOS), `%LOCALAPPDATA%\voxtine\Cache\models\` (Windows). Created on first use. |
+//! | `VOXTINE_WHISPER_MODEL` | `whisper-base.en/` (a directory, not a file)  |
+//! | `VOXTINE_VAD_MODEL`     | `silero-vad/silero_vad.onnx`                    |
+//! | `VOXTINE_LLM_MODEL`     | `llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (tool-call-trained) |
+//! | `VOXTINE_KOKORO_MODEL`  | `kokoro/model_quantized.onnx`                    |
+//! | `VOXTINE_KOKORO_VOICE`  | `af_heart` (US female, HF default)               |
+//! | `VOXTINE_PIPER_VOICE`   | `piper/uk_UA-ukrainian_tts-medium/voice.onnx`   |
+//! | `VOXTINE_DEMO_TTS`      | `kokoro` if its ONNX exists, else `piper` if its voice exists, else `sine` |
+//! | `VOXTINE_VAD_START`     | Silero speech-start threshold (default `0.8`)   |
+//! | `VOXTINE_VAD_END`       | Silero speech-end threshold   (default `0.3`)   |
+//! | `VOXTINE_DEMO_GAIN`     | Linear capture gain (default `1.0`)             |
+//! | `VOXTINE_INPUT_DEVICE`  | Substring to match against available input device names (default: OS default) |
 //!
 //! Per-file env vars may hold either an absolute path (used as-is)
 //! or a relative path (joined under the resolved models root).
@@ -48,7 +48,7 @@
 //!    device cpal can see. Pick one that is NOT labelled
 //!    "Communications" / "Microphone Array (AEC)" / similar —
 //!    prefer a raw endpoint or an external USB mic.
-//! 2. Re-run with `VOIXTIN_INPUT_DEVICE="<substring of name>"`.
+//! 2. Re-run with `VOXTINE_INPUT_DEVICE="<substring of name>"`.
 //!    Match is case-insensitive and substring-based.
 //! 3. During the next TTS response, speak. `peak_amp` should spike
 //!    to 0.1+ and barge-in should flush the sink mid-response.
@@ -64,11 +64,11 @@
 //!    sample magnitude on the input).
 //! 2. If `peak_amp` is below ~0.2 even when you're speaking
 //!    normally, the mic is delivering quiet PCM. Bump the demo gain:
-//!    `VOIXTIN_DEMO_GAIN=4.0 cargo demo`. Re-check `peak_amp` —
+//!    `VOXTINE_DEMO_GAIN=4.0 cargo demo`. Re-check `peak_amp` —
 //!    aim for `0.3–0.6` on speech peaks.
 //! 3. If `peak_amp` is healthy but `max_prob` stays under the
 //!    default 0.8 threshold, drop the threshold:
-//!    `VOIXTIN_VAD_START=0.5 VOIXTIN_VAD_END=0.2 cargo demo`.
+//!    `VOXTINE_VAD_START=0.5 VOXTINE_VAD_END=0.2 cargo demo`.
 //!
 //! Download targets (HuggingFace / GitHub direct):
 //!
@@ -79,7 +79,7 @@
 //! - `onnx-community/whisper-large-v3-turbo` → `models/whisper-large-v3-turbo/`
 //!   (809M params). Best quality; multi-second transcribe latency on
 //!   CPU FP32. Auto-detects 128 mels + multilingual. Override with
-//!   `VOIXTIN_WHISPER_MODEL=whisper-large-v3-turbo` if you have a GPU
+//!   `VOXTINE_WHISPER_MODEL=whisper-large-v3-turbo` if you have a GPU
 //!   build of ORT or are willing to trade latency for accuracy.
 //! - `snakers4/silero-vad` → `src/silero_vad/data/silero_vad.onnx`
 //! - `unsloth/Qwen3-4B-Instruct-2507-GGUF` → `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`
@@ -103,7 +103,7 @@
 //!   its `phoneme_id_map`. Feeding it English yields sub-200ms bursts
 //!   of pad-token babble — audible but unintelligible. Install Kokoro
 //!   instead (or keep the Piper voice, but expect nonsense).
-//!   `VOIXTIN_DEMO_TTS=sine` still works as a clean audio-out check.
+//!   `VOXTINE_DEMO_TTS=sine` still works as a clean audio-out check.
 //! - **Wear headphones.** The VAD retriggers on its own output
 //!   otherwise (no AEC yet).
 
@@ -111,10 +111,10 @@ use anyhow::{bail, Context, Result};
 use std::env;
 use std::path::{Path, PathBuf};
 
-use voixtin_core::audio::{AudioDriverConfig, PlaybackConfig};
-use voixtin_core::engine::pipeline::direct::TurnMetrics;
-use voixtin_core::engine::AgentHandler;
-use voixtin_core::settings::{
+use voxtine_core::audio::{AudioDriverConfig, PlaybackConfig};
+use voxtine_core::engine::pipeline::direct::TurnMetrics;
+use voxtine_core::engine::AgentHandler;
+use voxtine_core::settings::{
     platform_cache_dir, LlmSettings, ModelsSettings, Settings, SttSettings, TtsSettings,
     VadSettings,
 };
@@ -125,9 +125,9 @@ use voixtin_core::settings::{
 
 /// Legacy fallback for in-tree dev: if `./models/` exists in cwd
 /// we use it. Otherwise the demo defaults to the platform cache
-/// dir (`~/.cache/voixtin/models/` on Linux, the Apple-Caches
-/// equivalent on macOS, `%LOCALAPPDATA%\voixtin\Cache\models\`
-/// on Windows). Set `VOIXTIN_MODEL_DIR` to override either.
+/// dir (`~/.cache/voxtine/models/` on Linux, the Apple-Caches
+/// equivalent on macOS, `%LOCALAPPDATA%\voxtine\Cache\models\`
+/// on Windows). Set `VOXTINE_MODEL_DIR` to override either.
 const LEGACY_MODELS_DIR: &str = "models";
 const DEFAULT_WHISPER_DIR: &str = "whisper-base.en";
 const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
@@ -136,7 +136,7 @@ const DEFAULT_VAD_FILE: &str = "silero-vad/silero_vad.onnx";
 // wasn't trained on the protocol strongly enough), so with MCP wired
 // it hallucinates results instead of calling tools. Qwen3-4B is the
 // smallest size that tool-calls reliably for the filesystem demo.
-// Override with `VOIXTIN_LLM_MODEL=<relative-or-absolute-path>` if
+// Override with `VOXTINE_LLM_MODEL=<relative-or-absolute-path>` if
 // you want a smaller/larger variant.
 const DEFAULT_LLM_FILE: &str = "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const DEFAULT_PIPER_VOICE: &str = "piper/uk_UA-ukrainian_tts-medium/voice.onnx";
@@ -156,14 +156,14 @@ struct ModelPaths {
 
 impl ModelPaths {
     fn resolve() -> Result<Self> {
-        let models_root = match env::var_os("VOIXTIN_MODEL_DIR") {
+        let models_root = match env::var_os("VOXTINE_MODEL_DIR") {
             Some(explicit) => PathBuf::from(explicit),
             None => default_models_root(),
         };
 
         // Create the cache directory on first use so a clean install
         // doesn't fail on canonicalize() with "no such file". Best-
-        // effort: an explicit VOIXTIN_MODEL_DIR pointing at a
+        // effort: an explicit VOXTINE_MODEL_DIR pointing at a
         // non-existent path will still error below — that's user input,
         // they should know about the typo.
         if !models_root.exists() {
@@ -179,11 +179,11 @@ impl ModelPaths {
             .canonicalize()
             .with_context(|| format!("models dir {:?} does not exist", models_root))?;
 
-        let whisper_dir = env_or_join(&models_root, "VOIXTIN_WHISPER_MODEL", DEFAULT_WHISPER_DIR);
-        let vad_file = env_or_join(&models_root, "VOIXTIN_VAD_MODEL", DEFAULT_VAD_FILE);
-        let llm_file = env_or_join(&models_root, "VOIXTIN_LLM_MODEL", DEFAULT_LLM_FILE);
-        let piper_voice = env_or_join(&models_root, "VOIXTIN_PIPER_VOICE", DEFAULT_PIPER_VOICE);
-        let kokoro_model = env_or_join(&models_root, "VOIXTIN_KOKORO_MODEL", DEFAULT_KOKORO_MODEL);
+        let whisper_dir = env_or_join(&models_root, "VOXTINE_WHISPER_MODEL", DEFAULT_WHISPER_DIR);
+        let vad_file = env_or_join(&models_root, "VOXTINE_VAD_MODEL", DEFAULT_VAD_FILE);
+        let llm_file = env_or_join(&models_root, "VOXTINE_LLM_MODEL", DEFAULT_LLM_FILE);
+        let piper_voice = env_or_join(&models_root, "VOXTINE_PIPER_VOICE", DEFAULT_PIPER_VOICE);
+        let kokoro_model = env_or_join(&models_root, "VOXTINE_KOKORO_MODEL", DEFAULT_KOKORO_MODEL);
 
         Ok(Self {
             models_root,
@@ -204,15 +204,15 @@ impl ModelPaths {
         let mut missing: Vec<String> = Vec::new();
         if !self.whisper_dir.is_dir() {
             missing.push(format!(
-                "  VOIXTIN_WHISPER_MODEL → {:?} (directory with encoder_model.onnx + decoder_model.onnx + tokenizer.json)",
+                "  VOXTINE_WHISPER_MODEL → {:?} (directory with encoder_model.onnx + decoder_model.onnx + tokenizer.json)",
                 self.whisper_dir
             ));
         }
         if !self.vad_file.is_file() {
-            missing.push(format!("  VOIXTIN_VAD_MODEL     → {:?}", self.vad_file));
+            missing.push(format!("  VOXTINE_VAD_MODEL     → {:?}", self.vad_file));
         }
         if !self.llm_file.is_file() {
-            missing.push(format!("  VOIXTIN_LLM_MODEL     → {:?}", self.llm_file));
+            missing.push(format!("  VOXTINE_LLM_MODEL     → {:?}", self.llm_file));
         }
         if missing.is_empty() {
             Ok(())
@@ -240,7 +240,7 @@ fn parse_env_f32(var: &str) -> Option<f32> {
     }
 }
 
-/// Pick the models root when the user hasn't set `VOIXTIN_MODEL_DIR`.
+/// Pick the models root when the user hasn't set `VOXTINE_MODEL_DIR`.
 ///
 /// Prefers `./models/` if it exists in the current working directory
 /// (the in-tree dev convention — saves checked-out repos from
@@ -366,7 +366,7 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsSettings {
     // Piper (only if a text-type voice is on disk — the Ukrainian
     // default yields babble) > sine. Sine is always a safe fallback —
     // hearable audio without any model file.
-    let env_choice = env::var("VOIXTIN_DEMO_TTS")
+    let env_choice = env::var("VOXTINE_DEMO_TTS")
         .ok()
         .map(|s| s.to_ascii_lowercase());
     let want_sine = matches!(env_choice.as_deref(), Some("sine" | "sine_tone"));
@@ -384,20 +384,20 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsSettings {
         // Explicit Kokoro request OR implicit preference (when
         // available and no override). `voice` resolves from env later
         // via the Kokoro backend itself.
-        let kokoro_voice = env::var("VOIXTIN_KOKORO_VOICE").ok();
+        let kokoro_voice = env::var("VOXTINE_KOKORO_VOICE").ok();
         return TtsSettings::Kokoro {
             model: Some(kokoro_model.to_path_buf()),
             voices_dir: None,
             voice: kokoro_voice,
             speed: 1.0,
             british_english: false,
-            max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+            max_phrase_chars: voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
         };
     }
     if want_kokoro && !kokoro_available {
         eprintln!(
-            "[warn] VOIXTIN_DEMO_TTS=kokoro but {:?} is missing — falling back to piper/sine",
+            "[warn] VOXTINE_DEMO_TTS=kokoro but {:?} is missing — falling back to piper/sine",
             kokoro_model
         );
     }
@@ -406,7 +406,7 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsSettings {
     if piper_available || want_piper {
         if !piper_available {
             eprintln!(
-                "[warn] VOIXTIN_DEMO_TTS=piper but {:?} is missing — falling back to sine",
+                "[warn] VOXTINE_DEMO_TTS=piper but {:?} is missing — falling back to sine",
                 piper_voice
             );
             return TtsSettings::Sine {
@@ -436,14 +436,14 @@ async fn main() -> Result<()> {
     // Filter honours `RUST_LOG` exactly like env_logger did. Default
     // is `info`. Examples:
     //   RUST_LOG=debug cargo demo           — every stage's timings
-    //   RUST_LOG=voixtin_core=debug cargo demo
-    //   RUST_LOG=info,voixtin_core::audio::vad=debug cargo demo
+    //   RUST_LOG=voxtine_core=debug cargo demo
+    //   RUST_LOG=info,voxtine_core::audio::vad=debug cargo demo
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_target(false) // drop "voixtin_core::inference::llama_cpp:" noise
+        .with_target(false) // drop "voxtine_core::inference::llama_cpp:" noise
         .compact()
         .init();
 
@@ -453,8 +453,8 @@ async fn main() -> Result<()> {
     let vad = VadSettings::Silero {
         model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
-        start_threshold: parse_env_f32("VOIXTIN_VAD_START"),
-        end_threshold: parse_env_f32("VOIXTIN_VAD_END"),
+        start_threshold: parse_env_f32("VOXTINE_VAD_START"),
+        end_threshold: parse_env_f32("VOXTINE_VAD_END"),
         min_silence_ms: None,
         min_speech_frames: None,
     };
@@ -476,7 +476,7 @@ async fn main() -> Result<()> {
 
     // Print the resolved configuration before building so a misread
     // env var doesn't leave the user wondering which model loaded.
-    eprintln!("voixtin talking demo");
+    eprintln!("voxtine talking demo");
     eprintln!("  models root: {:?}", paths.models_root);
     eprintln!("  VAD:  Silero  @ {:?}", paths.vad_file);
     eprintln!("  STT:  Whisper @ {:?}", paths.whisper_dir);
@@ -526,7 +526,7 @@ async fn main() -> Result<()> {
         .with_tts(tts)
         .with_models(models);
 
-    let capture_gain = parse_env_f32("VOIXTIN_DEMO_GAIN").unwrap_or(1.0);
+    let capture_gain = parse_env_f32("VOXTINE_DEMO_GAIN").unwrap_or(1.0);
     if capture_gain != 1.0 {
         eprintln!("  capture gain: {capture_gain:.2}×");
     }
@@ -535,16 +535,16 @@ async fn main() -> Result<()> {
         ..AudioDriverConfig::default()
     };
 
-    let input_device = env::var("VOIXTIN_INPUT_DEVICE").ok();
+    let input_device = env::var("VOXTINE_INPUT_DEVICE").ok();
     if let Some(name) = &input_device {
         eprintln!("  input device hint: {name:?}");
     }
 
     // Conversation lifecycle: manual-start by default so the demo
     // behaves like a real "call" — no mic work until the user explicitly
-    // starts. Set `VOIXTIN_DEMO_AUTOSTART=1` for the historical
+    // starts. Set `VOXTINE_DEMO_AUTOSTART=1` for the historical
     // immediately-hot behaviour (useful when piping input from a script).
-    let auto_start = env::var("VOIXTIN_DEMO_AUTOSTART").ok().is_some();
+    let auto_start = env::var("VOXTINE_DEMO_AUTOSTART").ok().is_some();
 
     let builder = settings.build_direct().context("building engine")?;
     let builder = if auto_start {
@@ -555,11 +555,11 @@ async fn main() -> Result<()> {
 
     // Custom system prompt override. Useful for nudging smaller models
     // to actually USE the MCP tools — set
-    // `VOIXTIN_DEMO_SYSTEM_PROMPT` to a string that explicitly teaches
+    // `VOXTINE_DEMO_SYSTEM_PROMPT` to a string that explicitly teaches
     // the model the `<tool_call>` marker format and shows examples.
     // The MCP narration guidance still appends automatically when
     // tools are configured.
-    let builder = if let Ok(prompt) = env::var("VOIXTIN_DEMO_SYSTEM_PROMPT") {
+    let builder = if let Ok(prompt) = env::var("VOXTINE_DEMO_SYSTEM_PROMPT") {
         eprintln!("  system prompt: custom ({} chars)", prompt.len());
         builder.with_system_prompt(prompt)
     } else {
@@ -567,15 +567,15 @@ async fn main() -> Result<()> {
     };
 
     // Greeting: short phrase played at every `start_conversation`.
-    // `VOIXTIN_DEMO_GREETING=<text>` for a single fixed phrase.
+    // `VOXTINE_DEMO_GREETING=<text>` for a single fixed phrase.
     // Multi-phrase variants / audio-file uploads come from a proper
     // settings UI later; the env var covers the dev demo flow.
     // Default on when no env is set is "Hi, how can I help you today?"
     // — the voice cue that the agent is ready to listen, and a
     // natural target for barge-in testing.
     let builder = {
-        use voixtin_core::audio::GreetingConfig;
-        let greeting = match env::var("VOIXTIN_DEMO_GREETING") {
+        use voxtine_core::audio::GreetingConfig;
+        let greeting = match env::var("VOXTINE_DEMO_GREETING") {
             Ok(text) if text.trim().is_empty() => {
                 eprintln!("  greeting: disabled (empty env)");
                 GreetingConfig::default()
@@ -586,7 +586,7 @@ async fn main() -> Result<()> {
             }
             Err(_) => {
                 let default = "Hi, how can I help you today?";
-                eprintln!("  greeting: {default:?} (default — set VOIXTIN_DEMO_GREETING to override or \"\" to disable)");
+                eprintln!("  greeting: {default:?} (default — set VOXTINE_DEMO_GREETING to override or \"\" to disable)");
                 GreetingConfig::text(default)
             }
         };
@@ -596,13 +596,13 @@ async fn main() -> Result<()> {
     // Filler audio: short "thinking" sound played during long silences
     // between user speech end and bot response start. Default ON with
     // the stock phrase bank — makes slow LLM turns feel alive. Set
-    // `VOIXTIN_DEMO_FILLER=off` (or `0`, `false`, `disabled`) to mute
-    // it. Set `VOIXTIN_DEMO_FILLER=<comma,separated,phrases>` to
+    // `VOXTINE_DEMO_FILLER=off` (or `0`, `false`, `disabled`) to mute
+    // it. Set `VOXTINE_DEMO_FILLER=<comma,separated,phrases>` to
     // override the phrase pool with custom text; each phrase is
     // pre-rendered at boot through whatever TTS backend is configured.
     let builder = {
-        use voixtin_core::audio::FillerConfig;
-        let filler = match env::var("VOIXTIN_DEMO_FILLER") {
+        use voxtine_core::audio::FillerConfig;
+        let filler = match env::var("VOXTINE_DEMO_FILLER") {
             Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "disabled" | "no") => {
                 eprintln!("  filler: disabled");
                 FillerConfig::default()
@@ -622,7 +622,7 @@ async fn main() -> Result<()> {
             }
             _ => {
                 eprintln!(
-                    "  filler: stock phrase bank (default — set VOIXTIN_DEMO_FILLER=off to disable)"
+                    "  filler: stock phrase bank (default — set VOXTINE_DEMO_FILLER=off to disable)"
                 );
                 FillerConfig::default_phrases()
             }
@@ -630,7 +630,7 @@ async fn main() -> Result<()> {
         builder.with_filler(filler)
     };
 
-    // MCP: if `VOIXTIN_MCP_FILESYSTEM_ROOT` is set, connect to
+    // MCP: if `VOXTINE_MCP_FILESYSTEM_ROOT` is set, connect to
     // `@modelcontextprotocol/server-filesystem` via `npx` and expose
     // its tools to the LLM. The user can say "list the files in that
     // folder" and the LLM calls `list_directory` / `read_file` / etc.
@@ -642,8 +642,8 @@ async fn main() -> Result<()> {
     // with zero config file plumbing.
     let builder = {
         let mut builder = builder;
-        if let Ok(fs_root) = env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
-            use voixtin_core::settings::{McpServerSettings, McpSettings};
+        if let Ok(fs_root) = env::var("VOXTINE_MCP_FILESYSTEM_ROOT") {
+            use voxtine_core::settings::{McpServerSettings, McpSettings};
             eprintln!("  MCP:  filesystem @ {fs_root:?} (via npx @modelcontextprotocol/server-filesystem)");
             let mcp_settings = McpSettings {
                 servers: vec![McpServerSettings::stdio("filesystem", npx_command())

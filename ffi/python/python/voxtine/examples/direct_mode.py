@@ -3,15 +3,15 @@
 Wait for VAD → STT → LLM → TTS → speakers, all through the mocks.
 Needs nothing but a microphone and working audio output.
 
-    python -m voixtin.examples.direct_mode
+    python -m voxtine.examples.direct_mode
 """
 
-from voixtin import VoiceSession, MockSTT, MockLLM, SineTTS
+from voxtine import VoiceSession, MockSTT, MockLLM, SineTTS
 
 
 def main() -> None:
     session = VoiceSession(
-        stt=MockSTT("hello voixtin"),
+        stt=MockSTT("hello voxtine"),
         llm=MockLLM(),
         tts=SineTTS(48_000),
     )

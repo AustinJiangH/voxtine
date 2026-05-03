@@ -379,7 +379,7 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
                     .map(|m| m.len())
                     .unwrap_or(0);
                 let _ = poll_app.emit(
-                    "voixtin:model-download",
+                    "voxtine:model-download",
                     ModelDownloadProgress {
                         id: poll_asset_id.clone(),
                         label: poll_asset_label.clone(),
@@ -565,7 +565,7 @@ fn emit_progress<R: tauri::Runtime>(
     message: Option<String>,
 ) {
     let _ = app.emit(
-        "voixtin:model-download",
+        "voxtine:model-download",
         ModelDownloadProgress {
             id: asset.id.to_string(),
             label: asset.label.to_string(),
@@ -582,7 +582,7 @@ fn emit_progress<R: tauri::Runtime>(
 
 // ---- Voice library commands ------------------------------------
 //
-// All of these operate on `<voixtin_data_dir>/voices/`. The path is
+// All of these operate on `<voxtine_data_dir>/voices/`. The path is
 // resolved per-call so we don't have to thread it through Tauri's
 // State — it's cheap (a few `dirs::config_dir` lookups) and keeps the
 // command bodies small.

@@ -1,7 +1,7 @@
-"""voixtin — local-first voice agent framework.
+"""voxtine — local-first voice agent framework.
 
-The compiled Rust extension lives at `voixtin._core`. Pure-Python
-submodules (``voixtin.llm``, ``voixtin.stt``, ``voixtin.tts``) wrap the
+The compiled Rust extension lives at `voxtine._core`. Pure-Python
+submodules (``voxtine.llm``, ``voxtine.stt``, ``voxtine.tts``) wrap the
 extension types with ergonomic names and provide stubs for backends
 that aren't implemented yet.
 

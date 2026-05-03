@@ -1,5 +1,5 @@
 //! Curated catalog of downloadable model assets the engine knows
-//! about — single source of truth for "what models can voixtin run,
+//! about — single source of truth for "what models can voxtine run,
 //! and where do their files come from."
 //!
 //! The data lives in `core/model_catalog.toml` (sibling to
@@ -17,7 +17,7 @@
 //! kind  = "llm"
 //! ```
 //!
-//! ## Why this lives in `voixtin-core`
+//! ## Why this lives in `voxtine-core`
 //!
 //! Any consumer of the engine — the Tauri desktop app, a CLI demo,
 //! integration tests, a future web frontend — needs to know which
@@ -25,7 +25,7 @@
 //! catalog is engine knowledge, not app knowledge: the Tauri app is
 //! merely the most-fully-featured downloader-and-UI combination, but
 //! a CLI script that runs `cargo run --example bench` should be able
-//! to call `voixtin_core::catalog::assets()` and discover the same
+//! to call `voxtine_core::catalog::assets()` and discover the same
 //! list.
 //!
 //! ## Lifecycle

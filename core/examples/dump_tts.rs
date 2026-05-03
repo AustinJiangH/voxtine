@@ -12,20 +12,20 @@
 //!
 //! Picks a backend by inspecting the env:
 //!
-//!   * `VOIXTIN_KOKORO_MODEL` set + `arch-kokoro` feature → Kokoro.
-//!   * `VOIXTIN_PIPER_VOICE` set + `arch-piper` feature → Piper.
+//!   * `VOXTINE_KOKORO_MODEL` set + `arch-kokoro` feature → Kokoro.
+//!   * `VOXTINE_PIPER_VOICE` set + `arch-piper` feature → Piper.
 //!
 //! Run with:
 //!
 //! ```bash
 //! # Kokoro (preferred, produces recognisable English):
-//! VOIXTIN_KOKORO_MODEL=models/kokoro/model_q8f16.onnx \
-//! cargo run --release --example dump_piper_tts -p voixtin-core \
+//! VOXTINE_KOKORO_MODEL=models/kokoro/model_q8f16.onnx \
+//! cargo run --release --example dump_piper_tts -p voxtine-core \
 //!     --features arch-kokoro -- "Hello, how are you today?" out.wav
 //!
 //! # Piper (regression check against the Ukrainian voice):
-//! VOIXTIN_PIPER_VOICE=models/piper/uk_UA-ukrainian_tts-medium/voice.onnx \
-//! cargo run --release --example dump_piper_tts -p voixtin-core \
+//! VOXTINE_PIPER_VOICE=models/piper/uk_UA-ukrainian_tts-medium/voice.onnx \
+//! cargo run --release --example dump_piper_tts -p voxtine-core \
 //!     --features arch-piper -- "Hello, how are you today?" out.wav
 //! ```
 
@@ -37,11 +37,11 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use voixtin_core::inference::traits::TtsProvider;
+use voxtine_core::inference::traits::TtsProvider;
 #[cfg(feature = "arch-kokoro")]
-use voixtin_core::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
+use voxtine_core::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "arch-piper")]
-use voixtin_core::inference::architectures::piper::{PiperConfig, PiperTts};
+use voxtine_core::inference::architectures::piper::{PiperConfig, PiperTts};
 
 fn write_wav_mono_f32(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     // Minimal PCM-16 WAV writer. Clips to [-1, 1] and quantises. Keeps
@@ -114,9 +114,9 @@ fn report_stats(label: &str, samples: &[f32], sample_rate: u32) {
 fn synth(text: &str) -> Result<(Vec<f32>, u32, &'static str)> {
     #[cfg(feature = "arch-kokoro")]
     {
-        if let Some(model) = env::var_os("VOIXTIN_KOKORO_MODEL") {
-            let voices_dir = env::var_os("VOIXTIN_KOKORO_VOICES").map(PathBuf::from);
-            let voice = env::var("VOIXTIN_KOKORO_VOICE").ok();
+        if let Some(model) = env::var_os("VOXTINE_KOKORO_MODEL") {
+            let voices_dir = env::var_os("VOXTINE_KOKORO_VOICES").map(PathBuf::from);
+            let voice = env::var("VOXTINE_KOKORO_VOICE").ok();
             let mut tts = KokoroTts::new(KokoroConfig {
                 model_path: PathBuf::from(model),
                 voices_dir,
@@ -131,7 +131,7 @@ fn synth(text: &str) -> Result<(Vec<f32>, u32, &'static str)> {
     }
     #[cfg(feature = "arch-piper")]
     {
-        let voice = env::var_os("VOIXTIN_PIPER_VOICE")
+        let voice = env::var_os("VOXTINE_PIPER_VOICE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("models/piper/uk_UA-ukrainian_tts-medium"));
         let mut tts = PiperTts::new(PiperConfig {

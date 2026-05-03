@@ -10,9 +10,9 @@
 # heavy backends when actually testing them.
 #
 # Fast iteration (no llama.cpp, no Piper):
-#   cargo t           → test -p voixtin-core (default features)
-#   cargo c           → check -p voixtin-core
-#   cargo cl          → clippy -p voixtin-core --all-targets
+#   cargo t           → test -p voxtine-core (default features)
+#   cargo c           → check -p voxtine-core
+#   cargo cl          → clippy -p voxtine-core --all-targets
 #
 # Full-stack (all real backends, cold build ~5 min, warm ~20 s):
 #   cargo t-all       → test with arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro
@@ -22,17 +22,17 @@
 #   cargo demo-dev    → same, dev mode (slower inference, faster compile)
 # ---------------------------------------------------------------------
 [alias]
-t         = "test -p voixtin-core"
-c         = "check -p voixtin-core"
-cl        = "clippy -p voixtin-core --all-targets"
-t-all     = "test -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
-c-all     = "check -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
-cl-all    = "clippy -p voixtin-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp --all-targets"
+t         = "test -p voxtine-core"
+c         = "check -p voxtine-core"
+cl        = "clippy -p voxtine-core --all-targets"
+t-all     = "test -p voxtine-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
+c-all     = "check -p voxtine-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp"
+cl-all    = "clippy -p voxtine-core --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,arch-chatterbox,arch-chatterbox-mtl,arch-qwen3-tts,voicebox-import,mcp --all-targets"
 # The demo uses MCP in M1 so the full feature set is the default. Set
-# `VOIXTIN_MCP_FILESYSTEM_ROOT=<path>` before running to actually
+# `VOXTINE_MCP_FILESYSTEM_ROOT=<path>` before running to actually
 # connect to the filesystem server; leave unset for a pure chatbot.
-demo      = "run --release -p voixtin-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
-demo-dev  = "run -p voixtin-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
+demo      = "run --release -p voxtine-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
+demo-dev  = "run -p voxtine-core --example talking_demo --features arch-whisper-onnx,arch-llama-cpp,arch-piper,arch-kokoro,mcp"
 
 # THE Tauri-app commands. Use these — don't hand-type the cargo
 # invocation each time.

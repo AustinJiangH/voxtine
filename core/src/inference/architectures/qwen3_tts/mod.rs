@@ -2302,14 +2302,14 @@ mod tests {
 
     // ---- env-gated integration smoke --------------------------------
 
-    /// Env-gated end-to-end smoke. Set `VOIXTIN_QWEN3TTS_DIR` to the
+    /// Env-gated end-to-end smoke. Set `VOXTINE_QWEN3TTS_DIR` to the
     /// directory containing the nine ONNX files + `configs/`, plus
-    /// `VOIXTIN_QWEN3TTS_VOICE_WAV` for the reference clip and
-    /// optionally `VOIXTIN_QWEN3TTS_VOICE_TXT` for the transcript
+    /// `VOXTINE_QWEN3TTS_VOICE_WAV` for the reference clip and
+    /// optionally `VOXTINE_QWEN3TTS_VOICE_TXT` for the transcript
     /// path, then run with
     ///
     /// ```text
-    /// cargo test -p voixtin-core --features arch-qwen3-tts \
+    /// cargo test -p voxtine-core --features arch-qwen3-tts \
     ///     env_gated_qwen3_tts_inference -- --include-ignored --nocapture
     /// ```
     ///
@@ -2318,15 +2318,15 @@ mod tests {
     /// rate. Greedy sampling: don't expect great quality, but expect
     /// *some* audio (peak above the obvious silence floor).
     #[test]
-    #[ignore = "needs real model bundle — see VOIXTIN_QWEN3TTS_DIR env var"]
+    #[ignore = "needs real model bundle — see VOXTINE_QWEN3TTS_DIR env var"]
     fn env_gated_qwen3_tts_inference() {
-        let Some(model_dir) = std::env::var_os("VOIXTIN_QWEN3TTS_DIR") else {
+        let Some(model_dir) = std::env::var_os("VOXTINE_QWEN3TTS_DIR") else {
             return;
         };
-        let Some(voice_wav) = std::env::var_os("VOIXTIN_QWEN3TTS_VOICE_WAV") else {
-            panic!("VOIXTIN_QWEN3TTS_VOICE_WAV must be set when VOIXTIN_QWEN3TTS_DIR is set");
+        let Some(voice_wav) = std::env::var_os("VOXTINE_QWEN3TTS_VOICE_WAV") else {
+            panic!("VOXTINE_QWEN3TTS_VOICE_WAV must be set when VOXTINE_QWEN3TTS_DIR is set");
         };
-        let transcript = std::env::var("VOIXTIN_QWEN3TTS_VOICE_TXT")
+        let transcript = std::env::var("VOXTINE_QWEN3TTS_VOICE_TXT")
             .unwrap_or_else(|_| String::from(""));
         let voice = VoiceReference::load_wav(&voice_wav, transcript)
             .expect("VoiceReference::load_wav");

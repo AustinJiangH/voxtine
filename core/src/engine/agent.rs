@@ -178,7 +178,7 @@ where
     /// set. Symmetric with [`crate::engine::EngineBuilder::auto_audio_io`].
     ///
     /// `disable_vpio = true` forces the cpal fallback even on macOS.
-    /// Replaces the historical `VOIXTIN_DISABLE_VPIO` env var; the
+    /// Replaces the historical `VOXTINE_DISABLE_VPIO` env var; the
     /// caller (the Tauri app) reads its persisted setting and passes
     /// it in here.
     pub fn auto_audio_io(self, disable_vpio: bool) -> Result<Self> {

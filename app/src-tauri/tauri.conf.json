@@ -1,7 +1,7 @@
 {
-  "productName": "Voixtin",
+  "productName": "Voxtine",
   "version": "0.1.0",
-  "identifier": "com.voixtin.app",
+  "identifier": "com.voxtine.app",
   "build": {
     "beforeDevCommand": "",
     "beforeBuildCommand": "",
@@ -10,7 +10,7 @@
   "app": {
     "windows": [
       {
-        "title": "Voixtin",
+        "title": "Voxtine",
         "width": 1080,
         "height": 760,
         "minWidth": 720,

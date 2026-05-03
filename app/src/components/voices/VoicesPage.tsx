@@ -54,7 +54,7 @@ import { VoiceboxImportModal } from "./VoiceboxImportModal";
 /// manually" (Sine is a synthetic test backend that needs no
 /// downloads).
 /// Engines surfaced in the Voices page picker. This is a smaller
-/// set than the engines voixtin-core can run — it lists the ones
+/// set than the engines voxtine-core can run — it lists the ones
 /// the user can actually pick + activate from this UI today.
 /// `chatterbox_multilingual` and `qwen3_tts` are valid backends in
 /// core but have no card here yet (no model bundle in the

@@ -1,4 +1,4 @@
-//! `PyO3` surface for the voixtin engine.
+//! `PyO3` surface for the voxtine engine.
 //!
 //! Public surface:
 //!
@@ -8,8 +8,8 @@
 //! * Concrete providers: `EnergyVAD`, `MockSTT`, `MockLLM`, `SineTTS`.
 //!   Each holds an `Option<Backend>` consumed by `VoiceSession`.
 //!
-//! Compiled to `voixtin._core`. The pure-Python package at
-//! `python/voixtin/` re-exports with friendlier names.
+//! Compiled to `voxtine._core`. The pure-Python package at
+//! `python/voxtine/` re-exports with friendlier names.
 //!
 //! V1 limitations (deferred to follow-up branches):
 //! - No `should_stop` signal passed into Python brain callables.
@@ -28,17 +28,17 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use voixtin_core::engine::agent::BrainEngineBuilder;
-use voixtin_core::engine::{EngineBuilder, NoOpHandler};
-use voixtin_core::inference::brain::Brain;
-use voixtin_core::settings::{
+use voxtine_core::engine::agent::BrainEngineBuilder;
+use voxtine_core::engine::{EngineBuilder, NoOpHandler};
+use voxtine_core::inference::brain::Brain;
+use voxtine_core::settings::{
     LlmBackend, LlmSettings, ModelResolver, ModelsSettings, SttBackend, SttSettings, TtsBackend,
     TtsSettings, VadBackend, VadSettings,
 };
 
 // ---------------------------------------------------------------------
 // Python wrapper classes. Each holds an `Option<Backend>` (from
-// `voixtin_core::settings`). `VoiceSession` takes ownership by calling
+// `voxtine_core::settings`). `VoiceSession` takes ownership by calling
 // `borrow_mut()` on the Py<Wrapper> and `.take()`ing the inner field.
 // ---------------------------------------------------------------------
 

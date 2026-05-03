@@ -11,6 +11,6 @@ class MLXLLM:
         raise NotImplementedError(
             "MLXLLM is not yet implemented. The Rust MLX backend "
             "(feat/llm-mlx-backend) needs to ship first. Use "
-            "voixtin.llm.MockLLM for smoke tests, or llama_cpp once "
+            "voxtine.llm.MockLLM for smoke tests, or llama_cpp once "
             "that backend lands."
         )

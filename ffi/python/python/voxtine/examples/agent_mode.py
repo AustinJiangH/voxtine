@@ -3,10 +3,10 @@
 Yields a filler string, then a canned answer. Same mocks as
 Direct mode otherwise.
 
-    python -m voixtin.examples.agent_mode
+    python -m voxtine.examples.agent_mode
 """
 
-from voixtin import VoiceSession, MockSTT, SineTTS
+from voxtine import VoiceSession, MockSTT, SineTTS
 
 
 def brain(user_text: str):
@@ -21,7 +21,7 @@ def brain(user_text: str):
 
 def main() -> None:
     session = VoiceSession(
-        stt=MockSTT("hello voixtin"),
+        stt=MockSTT("hello voxtine"),
         brain=brain,
         tts=SineTTS(48_000),
     )

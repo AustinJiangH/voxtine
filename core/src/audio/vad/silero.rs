@@ -369,7 +369,7 @@ impl VadEngine {
         // Log transitions at info; per-chunk decisions at trace.
         // Trace is rate-limited by tracing's filter, so the per-chunk
         // log only fires when the operator opts in via
-        // RUST_LOG=voixtin_core::audio::vad=trace.
+        // RUST_LOG=voxtine_core::audio::vad=trace.
         if prev_state != self.state {
             tracing::info!(
                 from = ?prev_state,
@@ -651,7 +651,7 @@ mod tests {
     /// so CI without the model checked out still passes.
     #[test]
     fn silero_onnx_io_contract() {
-        let model_path = std::env::var("VOIXTIN_VAD_MODEL").ok().unwrap_or_else(|| {
+        let model_path = std::env::var("VOXTINE_VAD_MODEL").ok().unwrap_or_else(|| {
             "models/silero-vad/silero_vad.onnx".to_string()
         });
         if !std::path::Path::new(&model_path).is_file() {
@@ -708,7 +708,7 @@ mod tests {
     /// Skipped if the model file isn't present.
     #[test]
     fn reset_states_unsticks_lstm_after_speech_warmup() {
-        let model_path = std::env::var("VOIXTIN_VAD_MODEL").ok().unwrap_or_else(|| {
+        let model_path = std::env::var("VOXTINE_VAD_MODEL").ok().unwrap_or_else(|| {
             "models/silero-vad/silero_vad.onnx".to_string()
         });
         if !std::path::Path::new(&model_path).is_file() {

@@ -191,7 +191,7 @@ mod tests {
     fn sine_duration_scales_with_text_length() {
         let mut tts = SineToneTts::new(16_000);
         let short = tts.synthesize("hi").unwrap();
-        let long = tts.synthesize("hello world from voixtin").unwrap();
+        let long = tts.synthesize("hello world from voxtine").unwrap();
         assert!(long.samples.len() > short.samples.len() * 4);
     }
 

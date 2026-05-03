@@ -15,7 +15,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
-use voixtin_core::event::EngineEvent;
+use voxtine_core::event::EngineEvent;
 
 /// Status the UI sees. Matches `EngineStatus` in
 /// `app/src/lib/tauri.ts`. Internally tagged with `kind`, snake_case
@@ -113,7 +113,7 @@ impl EngineController {
         *self.status.write().await = status.clone();
         // Best-effort emit; if the webview isn't listening yet the
         // event is dropped silently — the next status read picks it up.
-        let _ = app.emit("voixtin:status", status);
+        let _ = app.emit("voxtine:status", status);
     }
 
     pub fn send(&self, cmd: EngineCommand) -> Result<(), String> {

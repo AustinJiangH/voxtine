@@ -120,7 +120,7 @@ impl SttProvider for WhisperEngine {
 
         // Greedy for fast partial passes; beam search for the final,
         // high-quality pass. Beam=3 matches handy / transcribe-rs;
-        // beam=5 was the historical voixtin choice but 3 is the
+        // beam=5 was the historical voxtine choice but 3 is the
         // production default and runs ~30-40% faster with negligible
         // quality loss.
         let strategy = if is_final {

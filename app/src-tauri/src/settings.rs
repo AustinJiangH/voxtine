@@ -1,10 +1,10 @@
 //! User-facing app settings — persisted to disk so they survive
 //! across launches.
 //!
-//! Stored at `<platform-config-dir>/voixtin/settings.toml`:
-//! * Windows: `%APPDATA%\voixtin\settings.toml`
-//! * macOS:   `~/Library/Application Support/voixtin/settings.toml`
-//! * Linux:   `~/.config/voixtin/settings.toml`
+//! Stored at `<platform-config-dir>/voxtine/settings.toml`:
+//! * Windows: `%APPDATA%\voxtine\settings.toml`
+//! * macOS:   `~/Library/Application Support/voxtine/settings.toml`
+//! * Linux:   `~/.config/voxtine/settings.toml`
 //!
 //! Sections:
 //! * `[engine]`     — greeting / system prompt / filler toggle.
@@ -39,15 +39,15 @@ pub struct AppSettings {
     #[serde(default)]
     pub mcp: McpSettings,
     /// Developer-facing escape hatches. These used to be process env
-    /// vars (`VOIXTIN_DISABLE_VPIO`, `VOIXTIN_DISABLE_COREML`) read
-    /// inside `voixtin-core`; promoted to typed settings so the core
+    /// vars (`VOXTINE_DISABLE_VPIO`, `VOXTINE_DISABLE_COREML`) read
+    /// inside `voxtine-core`; promoted to typed settings so the core
     /// stays free of global environment reads and every runtime
     /// decision flows from a `Settings` value the app constructs.
     #[serde(default)]
     pub advanced: AdvancedSettings,
     /// Currently-selected voice library entry. Set via the
     /// `set_active_voice` Tauri command. The engine driver looks the
-    /// id up under `<app_data>/voixtin/voices/<id>/` and feeds the
+    /// id up under `<app_data>/voxtine/voices/<id>/` and feeds the
     /// reference WAV into `TtsSettings::Chatterbox` at engine build
     /// time. `None` = use the engine's built-in default voice.
     ///
@@ -189,7 +189,7 @@ pub struct McpServer {
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
     /// Override the subprocess working directory. `None` =
-    /// inherit from voixtin's CWD.
+    /// inherit from voxtine's CWD.
     #[serde(default)]
     pub working_dir: Option<String>,
     /// Defaults to **false** — MCP server connection adds 1–5 s of
@@ -283,33 +283,33 @@ impl Default for AppSettings {
 /// directory on demand so a clean install doesn't fail at first
 /// save.
 pub fn settings_path() -> Result<PathBuf> {
-    Ok(voixtin_data_dir()?.join("settings.toml"))
+    Ok(voxtine_data_dir()?.join("settings.toml"))
 }
 
-/// Per-platform application-data root for voixtin. Single source of
+/// Per-platform application-data root for voxtine. Single source of
 /// truth for both `settings.toml` and the voice library — both live
-/// directly under `<config_dir>/voixtin/`. Creates the directory on
+/// directly under `<config_dir>/voxtine/`. Creates the directory on
 /// demand.
 ///
 /// Why `dirs::config_dir()` and not Tauri's `app.path().app_data_dir()`:
 /// settings.toml has lived under `dirs::config_dir()` since the
 /// settings module landed; switching now would orphan every existing
 /// install's settings file. The voice library tags along under the
-/// same root so users see one "voixtin" directory in the platform
+/// same root so users see one "voxtine" directory in the platform
 /// app-data location, not two.
-pub fn voixtin_data_dir() -> Result<PathBuf> {
+pub fn voxtine_data_dir() -> Result<PathBuf> {
     let base =
         dirs::config_dir().ok_or_else(|| anyhow::anyhow!("no platform config dir available"))?;
-    let dir = base.join("voixtin");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating voixtin data dir {dir:?}"))?;
+    let dir = base.join("voxtine");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating voxtine data dir {dir:?}"))?;
     Ok(dir)
 }
 
-/// `<voixtin_data_dir>/voices/`. Doesn't create the subdirectory —
+/// `<voxtine_data_dir>/voices/`. Doesn't create the subdirectory —
 /// the voice-library code will when it writes; an empty library
 /// shouldn't leave an empty `voices/` dir behind on a clean install.
 pub fn voices_dir() -> Result<PathBuf> {
-    Ok(voixtin_data_dir()?.join(crate::voices::VOICES_SUBDIR))
+    Ok(voxtine_data_dir()?.join(crate::voices::VOICES_SUBDIR))
 }
 
 /// Load settings from disk. Returns defaults on any error
@@ -673,12 +673,12 @@ fn disk_dir_size(dir: &std::path::Path) -> Option<u64> {
 }
 
 pub fn default_models_root() -> PathBuf {
-    if let Some(p) = std::env::var_os("VOIXTIN_MODEL_DIR") {
+    if let Some(p) = std::env::var_os("VOXTINE_MODEL_DIR") {
         return PathBuf::from(p);
     }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("voixtin")
+        .join("voxtine")
         .join("models")
 }
 
@@ -713,19 +713,19 @@ pub struct ModelAssetStatus {
     pub size_bytes: Option<u64>,
 }
 
-/// Re-export of [`voixtin_core::catalog::ModelAsset`] under the
+/// Re-export of [`voxtine_core::catalog::ModelAsset`] under the
 /// historical name. The catalog itself lives in core
-/// (`core/model_catalog.toml`) so any consumer of `voixtin-core` —
+/// (`core/model_catalog.toml`) so any consumer of `voxtine-core` —
 /// CLI, integration tests, alternate frontends — can discover the
 /// same set of supported models. The Tauri app is just one consumer.
-pub type DefaultModelAsset = voixtin_core::catalog::ModelAsset;
+pub type DefaultModelAsset = voxtine_core::catalog::ModelAsset;
 
 /// Catalog of downloadable model assets. Thin pass-through to
-/// [`voixtin_core::catalog::assets`] kept as a stable name for the
-/// rest of `voixtin-app` to call against. Add new entries by editing
+/// [`voxtine_core::catalog::assets`] kept as a stable name for the
+/// rest of `voxtine-app` to call against. Add new entries by editing
 /// `core/model_catalog.toml`; no Rust change required.
 pub fn default_model_assets() -> &'static [DefaultModelAsset] {
-    voixtin_core::catalog::assets()
+    voxtine_core::catalog::assets()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -740,13 +740,13 @@ pub struct CachedModel {
     pub size_bytes: u64,
 }
 
-/// Re-export of [`voixtin_core::catalog::ModelKind`]. Lives in core
+/// Re-export of [`voxtine_core::catalog::ModelKind`]. Lives in core
 /// so the catalog and the engine speak the same vocabulary; the app
 /// just passes the value through to the UI as snake_case JSON.
-pub use voixtin_core::catalog::ModelKind;
+pub use voxtine_core::catalog::ModelKind;
 
 fn resolve_models_root() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("VOIXTIN_MODEL_DIR") {
+    if let Some(p) = std::env::var_os("VOXTINE_MODEL_DIR") {
         let pb = PathBuf::from(p);
         if pb.exists() {
             return Some(pb);

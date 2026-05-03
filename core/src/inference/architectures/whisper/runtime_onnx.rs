@@ -635,7 +635,7 @@ impl WhisperOnnxEngine {
             // specific machine (older macOS, exotic device
             // combinations). The Tauri app surfaces this in the
             // Developer settings section; the field replaces what
-            // used to be the `VOIXTIN_DISABLE_COREML` env var so
+            // used to be the `VOXTINE_DISABLE_COREML` env var so
             // every runtime decision flows from typed settings.
             let encoder_session = if config.use_gpu && !config.disable_coreml {
                 use crate::inference::runtimes::onnx::CoreMlOptions;
@@ -1119,11 +1119,11 @@ impl SttProvider for WhisperOnnxEngine {
         let (peak, rms, dc, zero_crossings) = audio_stats(&samples);
 
         // Optional WAV dump for offline inspection. Triggered only
-        // when VOIXTIN_STT_DUMP_DIR is set (env var). Each transcribe
+        // when VOXTINE_STT_DUMP_DIR is set (env var). Each transcribe
         // call writes a timestamped 16-bit-PCM mono WAV — drop them
         // into Audacity / play them back to confirm what Whisper is
         // actually hearing.
-        if let Ok(dir) = std::env::var("VOIXTIN_STT_DUMP_DIR") {
+        if let Ok(dir) = std::env::var("VOXTINE_STT_DUMP_DIR") {
             let dir = std::path::PathBuf::from(dir);
             let kind = if is_final { "final" } else { "partial" };
             let stamp = std::time::SystemTime::now()
@@ -1304,7 +1304,7 @@ fn audio_stats(samples: &[f32]) -> (f32, f32, f32, usize) {
 }
 
 /// Write a slice of f32 mono samples to a 16-bit-PCM WAV file.
-/// Diagnostic only — used by the `VOIXTIN_STT_DUMP_DIR` env-gated
+/// Diagnostic only — used by the `VOXTINE_STT_DUMP_DIR` env-gated
 /// dump in `transcribe`. Minimal RIFF header; no bells, no whistles.
 fn dump_pcm16_wav(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
     use std::io::Write;
@@ -1638,27 +1638,27 @@ mod tests {
 
     /// Env-gated inference smoke + diagnostic A/B harness.
     ///
-    /// If `VOIXTIN_WHISPER_MODEL` is set, loads the model from there
+    /// If `VOXTINE_WHISPER_MODEL` is set, loads the model from there
     /// (otherwise falls back to the bundled `models/whisper-tiny.en/`).
-    /// If `VOIXTIN_WHISPER_CLIP` points at a 16-kHz mono WAV, transcribes
+    /// If `VOXTINE_WHISPER_CLIP` points at a 16-kHz mono WAV, transcribes
     /// it and prints the result to stderr (no assertion — we want to
     /// see what the model produces, not gate the test on it). Without
     /// the clip env var we just push silence and assert no panic.
     ///
-    /// Use case: drop one of the `VOIXTIN_STT_DUMP_DIR` dumped WAVs
+    /// Use case: drop one of the `VOXTINE_STT_DUMP_DIR` dumped WAVs
     /// in here to confirm whether the live audio is what's confusing
     /// Whisper, or whether the live pipeline is doing something
     /// upstream of `transcribe` that breaks the result.
     ///
     /// ```bash
-    /// VOIXTIN_WHISPER_CLIP=/tmp/voixtin-debug/stt_final_*.wav \
-    ///   cargo test -p voixtin-core --features arch-whisper-onnx \
+    /// VOXTINE_WHISPER_CLIP=/tmp/voxtine-debug/stt_final_*.wav \
+    ///   cargo test -p voxtine-core --features arch-whisper-onnx \
     ///   env_gated_inference_smoke -- --nocapture
     /// ```
     #[test]
     fn env_gated_inference_smoke() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let model_dir = match std::env::var_os("VOIXTIN_WHISPER_MODEL") {
+        let model_dir = match std::env::var_os("VOXTINE_WHISPER_MODEL") {
             Some(p) => PathBuf::from(p),
             None => manifest
                 .parent()
@@ -1680,7 +1680,7 @@ mod tests {
         let mut engine =
             WhisperOnnxEngine::new(cfg).expect("engine constructs with a real model path");
 
-        if let Some(clip_path_os) = std::env::var_os("VOIXTIN_WHISPER_CLIP") {
+        if let Some(clip_path_os) = std::env::var_os("VOXTINE_WHISPER_CLIP") {
             // Use the real WAV reader (handles LIST chunks etc.) — the
             // earlier `bytes[44..]` shortcut was wrong for WAVs whose
             // header isn't exactly 44 bytes (e.g. with a LIST/INFO

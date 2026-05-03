@@ -133,7 +133,7 @@ impl PinnedThreadPool {
             let rx = rx.clone();
             let core_id = core_affinity::CoreId { id };
             let h = std::thread::Builder::new()
-                .name(format!("voixtin-pinned-{id}"))
+                .name(format!("voxtine-pinned-{id}"))
                 .spawn(move || {
                     if !hint_only {
                         // Apple Silicon: returns false silently. We

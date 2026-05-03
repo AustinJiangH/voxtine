@@ -24,13 +24,13 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::thread;
 use tokio::sync::{broadcast, mpsc, RwLock};
-use voixtin_core::audio::{FillerConfig, GreetingConfig};
-use voixtin_core::engine::NoOpHandler;
-use voixtin_core::event::EngineEvent;
-use voixtin_core::settings::{
+use voxtine_core::audio::{FillerConfig, GreetingConfig};
+use voxtine_core::engine::NoOpHandler;
+use voxtine_core::event::EngineEvent;
+use voxtine_core::settings::{
     LlmSettings, ModelsSettings, Settings, SttSettings, TtsSettings, VadSettings,
 };
-use voixtin_core::RunningEngine;
+use voxtine_core::RunningEngine;
 
 /// Kick off the dedicated engine thread + return the controller
 /// handle. Call once at app startup.
@@ -54,7 +54,7 @@ pub fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SharedController {
     let recovery_app = app.clone();
     let recovery_controller = controller.clone();
     thread::Builder::new()
-        .name("voixtin-engine".into())
+        .name("voxtine-engine".into())
         .spawn(move || {
             // Catch any panic inside the driver loop and surface it
             // as `EngineStatus::Error` instead of leaving the UI
@@ -108,7 +108,7 @@ pub fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SharedController {
                 }
             }
         })
-        .expect("failed to spawn voixtin-engine thread");
+        .expect("failed to spawn voxtine-engine thread");
 
     controller
 }
@@ -324,12 +324,12 @@ async fn build_and_install<R: tauri::Runtime>(
 
     push!("Configuring backends", 15);
     // Developer escape hatches. Settings file is the source of truth;
-    // the historical env vars (`VOIXTIN_DISABLE_VPIO`,
-    // `VOIXTIN_DISABLE_COREML`) still override when set so existing
+    // the historical env vars (`VOXTINE_DISABLE_VPIO`,
+    // `VOXTINE_DISABLE_COREML`) still override when set so existing
     // CLI workflows / test scripts keep working without code change.
-    let disable_vpio = env_truthy("VOIXTIN_DISABLE_VPIO")
+    let disable_vpio = env_truthy("VOXTINE_DISABLE_VPIO")
         .unwrap_or(settings.advanced.disable_vpio);
-    let disable_coreml = env_truthy("VOIXTIN_DISABLE_COREML")
+    let disable_coreml = env_truthy("VOXTINE_DISABLE_COREML")
         .unwrap_or(settings.advanced.disable_coreml);
     let core_settings =
         build_engine_settings(&paths, active_voice, disable_coreml, &settings.models)?;
@@ -379,7 +379,7 @@ async fn build_and_install<R: tauri::Runtime>(
             "engine: thinking sound requested but sink isn't wired yet".to_string()
         })?;
         builder = builder.with_thinking_sound(
-            voixtin_core::audio::voice_ux::ThinkingSoundConfig::soft_breath(sink_rate),
+            voxtine_core::audio::voice_ux::ThinkingSoundConfig::soft_breath(sink_rate),
         );
         if filler_on {
             log::info!("engine: filler skipped — thinking sound takes precedence");
@@ -389,7 +389,7 @@ async fn build_and_install<R: tauri::Runtime>(
     }
 
     // MCP registry from settings. Each enabled server entry maps
-    // to one stdio MCP client. The legacy `VOIXTIN_MCP_FILESYSTEM_ROOT`
+    // to one stdio MCP client. The legacy `VOXTINE_MCP_FILESYSTEM_ROOT`
     // env var is honoured as a fallback if no servers are
     // configured in settings — keeps the demo flow working out of
     // the box on a fresh install.
@@ -465,7 +465,7 @@ struct ResolvedPaths {
 
 /// Resolve per-backend paths. Precedence (high → low):
 ///   1. Settings.toml `[models]` section (UI-set value)
-///   2. `VOIXTIN_*` env var
+///   2. `VOXTINE_*` env var
 ///   3. Platform cache dir + built-in default filename
 ///
 /// Empty strings in settings are treated as "unset" so the user can
@@ -473,9 +473,9 @@ struct ResolvedPaths {
 fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPaths> {
     use std::env;
     use std::path::PathBuf;
-    use voixtin_core::settings::platform_cache_dir;
+    use voxtine_core::settings::platform_cache_dir;
 
-    let models_root = match env::var_os("VOIXTIN_MODEL_DIR") {
+    let models_root = match env::var_os("VOXTINE_MODEL_DIR") {
         Some(p) => PathBuf::from(p),
         None => platform_cache_dir().context("resolving platform cache dir")?,
     };
@@ -517,23 +517,23 @@ fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPath
         // backend instead — see `build_engine_settings`.
         stt_whisper: pick(
             &models.stt,
-            "VOIXTIN_WHISPER_MODEL",
+            "VOXTINE_WHISPER_MODEL",
             "whisper-ggml/ggml-base.en.bin",
         ),
-        vad_file: pick(&models.vad, "VOIXTIN_VAD_FILE", "silero-vad/silero_vad.onnx"),
+        vad_file: pick(&models.vad, "VOXTINE_VAD_FILE", "silero-vad/silero_vad.onnx"),
         llm_file: pick(
             &models.llm,
-            "VOIXTIN_LLM_MODEL",
+            "VOXTINE_LLM_MODEL",
             "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
         ),
         piper_voice: pick(
             &models.tts_piper,
-            "VOIXTIN_PIPER_VOICE",
+            "VOXTINE_PIPER_VOICE",
             "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
         ),
         kokoro_model: pick(
             &models.tts_kokoro,
-            "VOIXTIN_KOKORO_MODEL",
+            "VOXTINE_KOKORO_MODEL",
             "kokoro/model_quantized.onnx",
         ),
         models_root,
@@ -559,11 +559,11 @@ const MCP_CONNECT_TIMEOUT_SECS: u64 = 30;
 /// with whatever connected.
 async fn build_mcp_registry(
     mcp: &crate::settings::McpSettings,
-) -> Option<std::sync::Arc<voixtin_core::mcp::McpServerRegistry>> {
+) -> Option<std::sync::Arc<voxtine_core::mcp::McpServerRegistry>> {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
-    use voixtin_core::mcp::{
+    use voxtine_core::mcp::{
         McpClient, McpServerConfig, McpServerRegistry, McpStdioTransport,
         McpTransportConfig,
     };
@@ -594,10 +594,10 @@ async fn build_mcp_registry(
         .collect();
 
     // Legacy env-var fallback: if no servers are configured in
-    // settings, honour `VOIXTIN_MCP_FILESYSTEM_ROOT` so the demo
+    // settings, honour `VOXTINE_MCP_FILESYSTEM_ROOT` so the demo
     // flow keeps working on a clean install.
     if configs.is_empty() {
-        if let Ok(root) = std::env::var("VOIXTIN_MCP_FILESYSTEM_ROOT") {
+        if let Ok(root) = std::env::var("VOXTINE_MCP_FILESYSTEM_ROOT") {
             log::info!("engine: MCP from env: filesystem @ {root}");
             configs.push(McpServerConfig {
                 label: "filesystem".into(),
@@ -637,7 +637,7 @@ async fn build_mcp_registry(
             break;
         }
         log::info!("engine: connecting MCP server '{}'…", cfg.label);
-        let connect = voixtin_core::mcp::rmcp_client::RmcpClient::connect(cfg);
+        let connect = voxtine_core::mcp::rmcp_client::RmcpClient::connect(cfg);
         match tokio::time::timeout(per_server, connect).await {
             Ok(Ok(client)) => {
                 log::info!(
@@ -691,7 +691,7 @@ struct ActiveVoice {
     engine: crate::voices::VoiceEngineKind,
     /// `None` for non-cloning engines (Kokoro / Sine) — the WAV
     /// exists on disk but isn't fed into TTS construction.
-    reference: Option<voixtin_core::inference::voice::VoiceReference>,
+    reference: Option<voxtine_core::inference::voice::VoiceReference>,
     /// Carried through for diagnostics + the (eventual) Kokoro path
     /// where `name` doubles as the preset voice id.
     #[allow(dead_code)]
@@ -746,7 +746,7 @@ fn resolve_active_voice(
         | crate::voices::VoiceEngineKind::ChatterboxMultilingual
         | crate::voices::VoiceEngineKind::Qwen3Tts => {
             let audio = crate::voices::audio_path(&voices_root, &manifest.id);
-            match voixtin_core::inference::voice::VoiceReference::load_wav(
+            match voxtine_core::inference::voice::VoiceReference::load_wav(
                 &audio,
                 manifest.transcript.clone(),
             ) {
@@ -781,7 +781,7 @@ fn resolve_active_voice(
 }
 
 /// Read a "yes/no" env var the way the engine used to interpret
-/// `VOIXTIN_DISABLE_*` flags: `1` / `true` / `yes` / `on`
+/// `VOXTINE_DISABLE_*` flags: `1` / `true` / `yes` / `on`
 /// (case-insensitive) → `Some(true)`; `0` / `false` / `no` / `off` /
 /// empty → `Some(false)`; unset → `None`. Returning `Option<bool>`
 /// (rather than `bool`) lets the caller distinguish "env explicitly
@@ -967,7 +967,7 @@ fn build_tts_settings(
                 repetition_penalty: 1.2,
                 max_new_tokens: 1000,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             }),
             _ => Err(missing_voice_msg("Chatterbox")),
@@ -983,11 +983,11 @@ fn build_tts_settings(
                 voice_reference: Some(vref),
                 language: language.unwrap_or_else(|| "en".to_string()),
                 max_new_tokens:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
                 repetition_penalty:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             }),
             _ => Err(missing_voice_msg("Chatterbox Multilingual")),
@@ -1003,11 +1003,11 @@ fn build_tts_settings(
                 voice_reference: Some(vref),
                 language: language.unwrap_or_else(|| "en".to_string()),
                 max_new_tokens:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
                 repetition_penalty:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             }),
             _ => Err(missing_voice_msg("Qwen3-TTS")),
@@ -1026,7 +1026,7 @@ fn build_tts_settings(
                 repetition_penalty: 1.2,
                 max_new_tokens: 1000,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             },
             Some(ActiveVoice {
@@ -1039,11 +1039,11 @@ fn build_tts_settings(
                 voice_reference: Some(vref),
                 language: language.unwrap_or_else(|| "en".to_string()),
                 max_new_tokens:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
                 repetition_penalty:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             },
             Some(ActiveVoice {
@@ -1056,11 +1056,11 @@ fn build_tts_settings(
                 voice_reference: Some(vref),
                 language: language.unwrap_or_else(|| "en".to_string()),
                 max_new_tokens:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
                 repetition_penalty:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
                 max_phrase_chars:
-                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
+                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
                 intra_op_threads: None,
             },
             Some(ActiveVoice {
@@ -1098,7 +1098,7 @@ fn kokoro_tts(paths: &ResolvedPaths) -> TtsSettings {
         speed: 1.0,
         british_english: false,
         max_phrase_chars:
-            voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+            voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
         intra_op_threads: None,
     }
 }
@@ -1125,17 +1125,17 @@ mod tts_routing_tests {
     use super::*;
     use crate::voices::VoiceEngineKind;
     use std::path::PathBuf;
-    use voixtin_core::inference::voice::VoiceReference;
-    use voixtin_core::settings::TtsSettings;
+    use voxtine_core::inference::voice::VoiceReference;
+    use voxtine_core::settings::TtsSettings;
 
     fn fake_paths() -> ResolvedPaths {
         ResolvedPaths {
-            models_root: PathBuf::from("/tmp/voixtin-test"),
-            stt_whisper: PathBuf::from("/tmp/voixtin-test/whisper.bin"),
-            vad_file: PathBuf::from("/tmp/voixtin-test/silero.onnx"),
-            llm_file: PathBuf::from("/tmp/voixtin-test/llm.gguf"),
-            piper_voice: PathBuf::from("/tmp/voixtin-test/piper/voice.onnx"),
-            kokoro_model: PathBuf::from("/tmp/voixtin-test/kokoro.onnx"),
+            models_root: PathBuf::from("/tmp/voxtine-test"),
+            stt_whisper: PathBuf::from("/tmp/voxtine-test/whisper.bin"),
+            vad_file: PathBuf::from("/tmp/voxtine-test/silero.onnx"),
+            llm_file: PathBuf::from("/tmp/voxtine-test/llm.gguf"),
+            piper_voice: PathBuf::from("/tmp/voxtine-test/piper/voice.onnx"),
+            kokoro_model: PathBuf::from("/tmp/voxtine-test/kokoro.onnx"),
         }
     }
 

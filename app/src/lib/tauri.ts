@@ -50,18 +50,18 @@ export async function endConversation(): Promise<void> {
 export async function listenEngineStatus(
   fn: (s: EngineStatus) => void,
 ): Promise<UnlistenFn> {
-  return listen<EngineStatus>("voixtin:status", (e) => fn(e.payload));
+  return listen<EngineStatus>("voxtine:status", (e) => fn(e.payload));
 }
 
 export async function listenEngineEvents(
   fn: (e: EngineEvent) => void,
 ): Promise<UnlistenFn> {
-  return listen<EngineEvent>("voixtin:event", (e) => fn(e.payload));
+  return listen<EngineEvent>("voxtine:event", (e) => fn(e.payload));
 }
 
 // ---- Settings ---------------------------------------------------
 //
-// Persisted to <platform-config-dir>/voixtin/settings.toml. The
+// Persisted to <platform-config-dir>/voxtine/settings.toml. The
 // engine reads these on each `initialize` call (so changes take
 // effect on next initialize / app restart, not mid-session).
 
@@ -97,7 +97,7 @@ export type McpSettings = {
 };
 
 /** Developer / advanced toggles. Replaces the historical
- *  `VOIXTIN_DISABLE_VPIO` and `VOIXTIN_DISABLE_COREML` env vars with
+ *  `VOXTINE_DISABLE_VPIO` and `VOXTINE_DISABLE_COREML` env vars with
  *  typed settings the engine reads on init. Defaults to all-off
  *  (everything-fast). */
 export type AdvancedSettings = {
@@ -214,14 +214,14 @@ export async function openModelsDir(): Promise<void> {
 export async function listenModelDownloadProgress(
   fn: (p: ModelDownloadProgress) => void,
 ): Promise<UnlistenFn> {
-  return listen<ModelDownloadProgress>("voixtin:model-download", (e) =>
+  return listen<ModelDownloadProgress>("voxtine:model-download", (e) =>
     fn(e.payload),
   );
 }
 
 // ---- Voice library ---------------------------------------------
 //
-// All voice manifests live under `<voixtin_data_dir>/voices/<id>/`
+// All voice manifests live under `<voxtine_data_dir>/voices/<id>/`
 // alongside the reference WAV. The backend owns serialization; the
 // frontend just renders.
 

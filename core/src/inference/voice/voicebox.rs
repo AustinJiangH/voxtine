@@ -5,7 +5,7 @@
 //! Voicebox is an MIT-licensed open-source voice-cloning desktop app.
 //! Users record / upload reference audio there; the app stores cloned
 //! voices in its app-data directory as raw WAV files plus a SQLite
-//! metadata DB. This module reads that store directly so a voixtin
+//! metadata DB. This module reads that store directly so a voxtine
 //! user can bring their already-cloned voices over without
 //! re-recording.
 //!
@@ -85,7 +85,7 @@ const PROFILES_DIRNAME: &str = "profiles";
 /// Optional override for the voicebox data dir. Set this in tests (or
 /// power users with a non-standard install) to point the importer at
 /// an arbitrary directory instead of the platform default.
-const ENV_DATA_DIR_OVERRIDE: &str = "VOIXTIN_VOICEBOX_DATA_DIR";
+const ENV_DATA_DIR_OVERRIDE: &str = "VOXTINE_VOICEBOX_DATA_DIR";
 
 /// One discovered voicebox profile, before deciding whether to import.
 #[derive(Debug, Clone)]
@@ -104,7 +104,7 @@ pub struct VoiceboxProfile {
 /// adding a new flavour doesn't crash the importer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceType {
-    /// Reference-audio profile. The shape voixtin actually wants.
+    /// Reference-audio profile. The shape voxtine actually wants.
     Cloned,
     /// Engine-built-in voice (e.g. a Kokoro `am_adam`). No audio in
     /// the DB — the cloned-voice import surface can't handle these.
@@ -145,7 +145,7 @@ pub struct VoiceboxSample {
 /// Returns `None` if no plausible install is detected.
 ///
 /// Resolution order:
-/// 1. `VOIXTIN_VOICEBOX_DATA_DIR` env var (test hook + power-user override).
+/// 1. `VOXTINE_VOICEBOX_DATA_DIR` env var (test hook + power-user override).
 /// 2. Platform default for Tauri 2's `app_data_dir()` against
 ///    bundle id `sh.voicebox.app`:
 ///    * Windows: `%APPDATA%\sh.voicebox.app`
@@ -208,9 +208,9 @@ pub fn discover_profiles_at(db_path: &Path, data_dir: &Path) -> Result<Vec<Voice
     read_profiles(&conn, data_dir)
 }
 
-/// Convert a discovered profile into a voixtin [`VoiceReference`].
+/// Convert a discovered profile into a voxtine [`VoiceReference`].
 /// Picks the first sample with a transcript; bails if no transcript
-/// is available (voixtin's cloning architectures all need one).
+/// is available (voxtine's cloning architectures all need one).
 ///
 /// Caller has the option to fall back to running Whisper auto-
 /// transcription over a transcript-less profile, but that's not this
@@ -248,7 +248,7 @@ pub fn import(profile: &VoiceboxProfile) -> Result<VoiceReference> {
         .ok_or_else(|| {
             anyhow!(
                 "voicebox profile {:?} ({}) has no sample with a transcript; \
-                 voixtin's cloning architectures need (audio, transcript) pairs",
+                 voxtine's cloning architectures need (audio, transcript) pairs",
                 profile.name,
                 profile.id
             )
@@ -386,7 +386,7 @@ fn read_profiles(conn: &Connection, data_dir: &Path) -> Result<Vec<VoiceboxProfi
         // Exception: keep preset/designed profiles even with zero
         // samples, since the caller may want to render them in a UI
         // (e.g. show "this voice is a preset, you can use it
-        // natively in voixtin's Kokoro").
+        // natively in voxtine's Kokoro").
         if matches!(voice_type, VoiceType::Cloned | VoiceType::Unknown) && samples.is_empty() {
             log::warn!(
                 "voicebox: skipping cloned profile {id} ({name:?}) — no readable samples"
@@ -512,7 +512,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::Builder::new()
-                .prefix("voixtin-voicebox-")
+                .prefix("voxtine-voicebox-")
                 .tempdir()
                 .unwrap();
             // Create the schema. We mirror voicebox's SQLAlchemy
@@ -780,7 +780,7 @@ mod tests {
         // installed, so the deterministic check is: point the
         // override at a path that doesn't exist and confirm we get
         // None. This also exercises the override env var.
-        let bogus = std::env::temp_dir().join("voixtin-voicebox-does-not-exist-xyz");
+        let bogus = std::env::temp_dir().join("voxtine-voicebox-does-not-exist-xyz");
         let _ = std::fs::remove_dir_all(&bogus);
         let prev = std::env::var_os(ENV_DATA_DIR_OVERRIDE);
         std::env::set_var(ENV_DATA_DIR_OVERRIDE, &bogus);

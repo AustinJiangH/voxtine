@@ -1,6 +1,6 @@
 //! Compute target identifiers — what was actually allocated.
 //!
-//! Post-cleanup, the only target voixtin's runtime layer hands out
+//! Post-cleanup, the only target voxtine's runtime layer hands out
 //! is a CPU core set. CUDA / MLX backends live in their own per-
 //! target source trees and don't go through this enum.
 

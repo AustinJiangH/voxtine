@@ -984,29 +984,29 @@ mod tests {
     // ---- env-gated integration smoke --------------------------------
 
     /// Env-gated end-to-end smoke. Mirrors the Kokoro backend's
-    /// equivalent. Set `VOIXTIN_CHATTERBOX_DIR` to the directory
+    /// equivalent. Set `VOXTINE_CHATTERBOX_DIR` to the directory
     /// containing the four ONNX files + tokenizer.json, plus
-    /// `VOIXTIN_CHATTERBOX_VOICE_WAV` to a mono 24 kHz reference WAV
-    /// (transcript optional — `VOIXTIN_CHATTERBOX_VOICE_TXT` for the
+    /// `VOXTINE_CHATTERBOX_VOICE_WAV` to a mono 24 kHz reference WAV
+    /// (transcript optional — `VOXTINE_CHATTERBOX_VOICE_TXT` for the
     /// matching transcript path), then run with
     ///
     /// ```text
-    /// cargo test -p voixtin-core --features arch-chatterbox \
+    /// cargo test -p voxtine-core --features arch-chatterbox \
     ///     env_gated_chatterbox_inference -- --include-ignored --nocapture
     /// ```
     ///
     /// Asserts the engine constructs, runs one synth call, and
     /// returns audio at 24 kHz with non-trivial peak amplitude.
     #[test]
-    #[ignore = "needs real model bundle — see VOIXTIN_CHATTERBOX_DIR env var"]
+    #[ignore = "needs real model bundle — see VOXTINE_CHATTERBOX_DIR env var"]
     fn env_gated_chatterbox_inference() {
-        let Some(model_dir) = std::env::var_os("VOIXTIN_CHATTERBOX_DIR") else {
+        let Some(model_dir) = std::env::var_os("VOXTINE_CHATTERBOX_DIR") else {
             return;
         };
-        let Some(voice_wav) = std::env::var_os("VOIXTIN_CHATTERBOX_VOICE_WAV") else {
-            panic!("VOIXTIN_CHATTERBOX_VOICE_WAV must be set when VOIXTIN_CHATTERBOX_DIR is set");
+        let Some(voice_wav) = std::env::var_os("VOXTINE_CHATTERBOX_VOICE_WAV") else {
+            panic!("VOXTINE_CHATTERBOX_VOICE_WAV must be set when VOXTINE_CHATTERBOX_DIR is set");
         };
-        let transcript = std::env::var("VOIXTIN_CHATTERBOX_VOICE_TXT")
+        let transcript = std::env::var("VOXTINE_CHATTERBOX_VOICE_TXT")
             .unwrap_or_else(|_| String::from(""));
         let voice = VoiceReference::load_wav(&voice_wav, transcript)
             .expect("VoiceReference::load_wav");

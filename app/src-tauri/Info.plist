@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Voixtin uses the microphone to capture your voice for speech-to-text.</string>
+  <string>Voxtine uses the microphone to capture your voice for speech-to-text.</string>
 </dict>
 </plist>

@@ -8,7 +8,7 @@
 //!
 //! `AgentHandler` is one such consumer (an in-process Rust callback
 //! adapter); a Tauri bridge would be another (forwarding into
-//! `window.emit("voixtin", payload)`); a metrics exporter another;
+//! `window.emit("voxtine", payload)`); a metrics exporter another;
 //! and so on.
 
 use crate::inference::traits::{FinishReason, ToolCall};

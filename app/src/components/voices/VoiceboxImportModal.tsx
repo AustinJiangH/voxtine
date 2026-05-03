@@ -121,7 +121,7 @@ export function VoiceboxImportModal({ onClose, onImported }: Props) {
             >
               voicebox.sh
             </a>
-            , create some voices there, then come back. Voixtin reads
+            , create some voices there, then come back. Voxtine reads
             Voicebox's local SQLite store directly — no network round trip,
             no separate auth.
           </p>

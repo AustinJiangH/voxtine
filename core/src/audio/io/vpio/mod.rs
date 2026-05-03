@@ -31,7 +31,7 @@
 //!   barge-in on confidence may want to suppress the first second of
 //!   detections.
 //!
-//! Architectural note: voixtin's engine builders expose
+//! Architectural note: voxtine's engine builders expose
 //! `vpio_defaults()` (mac-only) alongside `cpal_defaults()`. The
 //! `auto_audio_io()` convenience picks VPIO automatically on macOS
 //! when the `vpio` feature is on, falling back to cpal otherwise.
@@ -94,7 +94,7 @@ pub(crate) fn mic_permission() -> MicPermission {
     MicPermission::Authorized
 }
 
-// `disabled_via_env` used to live here and read `VOIXTIN_DISABLE_VPIO`
+// `disabled_via_env` used to live here and read `VOXTINE_DISABLE_VPIO`
 // out of the process env. It was removed in favour of a typed
 // `disable_vpio` parameter on `EngineBuilder::auto_audio_io`, fed by
 // the caller's persisted settings — keeps core free of global

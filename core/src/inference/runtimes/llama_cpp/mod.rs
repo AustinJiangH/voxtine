@@ -236,7 +236,7 @@ impl LlamaCppEngine {
         let worker_config = config.clone();
         let worker_panic_slot = Arc::clone(&panic_msg);
         let worker = thread::Builder::new()
-            .name("voixtin-llama-cpp".into())
+            .name("voxtine-llama-cpp".into())
             .spawn(move || {
                 // `catch_unwind` around the worker body so a panic
                 // inside `ctx.decode` or the sampler surfaces via
@@ -340,7 +340,7 @@ impl LlamaCppEngine {
         // the caller is inside a tokio execution context — a plain
         // std::thread is neither, so it just works.
         let drain_handle = std::thread::Builder::new()
-            .name("voixtin-llama-cpp-warmup-drain".into())
+            .name("voxtine-llama-cpp-warmup-drain".into())
             .spawn(move || {
                 let mut rx = rx;
                 while let Some(ev) = rx.blocking_recv() {
@@ -469,7 +469,7 @@ impl LlmProvider for LlamaCppEngine {
             })?;
 
         let drain_handle = std::thread::Builder::new()
-            .name("voixtin-llama-cpp-prime-drain".into())
+            .name("voxtine-llama-cpp-prime-drain".into())
             .spawn(move || {
                 let mut rx = rx;
                 while let Some(ev) = rx.blocking_recv() {
@@ -627,7 +627,7 @@ fn worker_main(
     if cuda_or_metal_active {
         // 1 = `LLAMA_FLASH_ATTN_TYPE_ENABLED` from
         // `llama_cpp_sys_2::llama_flash_attn_type`. Hard-coding the
-        // value avoids pulling `llama-cpp-sys-2` into voixtin-core's
+        // value avoids pulling `llama-cpp-sys-2` into voxtine-core's
         // direct deps just for one constant. Other valid values:
         // -1 = AUTO (let llama.cpp decide), 0 = DISABLED.
         const LLAMA_FLASH_ATTN_ENABLED: std::os::raw::c_int = 1;
@@ -1377,7 +1377,7 @@ fn role_str(role: Role) -> &'static str {
 // Tests
 //
 // Unit tests that exercise the dep-free helpers run in CI. The full
-// inference smoke test is gated on the `VOIXTIN_LLAMA_MODEL` env var
+// inference smoke test is gated on the `VOXTINE_LLAMA_MODEL` env var
 // (pointing at a GGUF) so CI machines without a model still pass.
 // ---------------------------------------------------------------------
 
@@ -1801,7 +1801,7 @@ mod tests {
         // Uses the absolute-path branch in ModelResolver — still a
         // clean error, not a panic.
         let bogus =
-            std::env::temp_dir().join("voixtin-definitely-not-a-real-model.gguf");
+            std::env::temp_dir().join("voxtine-definitely-not-a-real-model.gguf");
         let s = LlmSettings::LlamaCpp {
             model: Some(bogus),
             n_ctx: 2048,
@@ -1815,14 +1815,14 @@ mod tests {
     }
 
     // --------------------------------------------------------------
-    // Full inference smoke tests. Skipped when VOIXTIN_LLAMA_MODEL
+    // Full inference smoke tests. Skipped when VOXTINE_LLAMA_MODEL
     // is not set; a CI machine without a model file still passes.
     // When set, they exercise the end-to-end token + sentence +
     // finish path against a real GGUF.
     // --------------------------------------------------------------
 
     fn llama_model_env() -> Option<String> {
-        std::env::var("VOIXTIN_LLAMA_MODEL").ok()
+        std::env::var("VOXTINE_LLAMA_MODEL").ok()
     }
 
     async fn run_turn(

@@ -76,7 +76,7 @@ export function Sidebar({
             }`}
             data-tauri-drag-region
           >
-            Voixtin
+            Voxtine
           </span>
         )}
       </header>

@@ -400,7 +400,7 @@ impl AudioSource for VpioAudioSource {
             super::MicPermission::Denied => {
                 return Err(anyhow!(
                     "Microphone access denied. Open System Settings → \
-                     Privacy & Security → Microphone, enable Voixtin, \
+                     Privacy & Security → Microphone, enable Voxtine, \
                      then restart the app."
                 ));
             }

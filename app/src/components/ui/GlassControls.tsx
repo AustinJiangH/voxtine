@@ -3,7 +3,7 @@ import * as Switch from "@radix-ui/react-switch";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import type { ReactNode } from "react";
 
-const DEFAULT_SELECT_VALUE = "__voixtin_default__";
+const DEFAULT_SELECT_VALUE = "__voxtine_default__";
 
 export type GlassSelectOption = {
   value: string;
