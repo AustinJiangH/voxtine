@@ -33,23 +33,21 @@ import { ModelDownloadPage } from "./components/models/ModelDownloadPage";
 import { SettingsPage } from "./components/settings/SettingsPage";
 import { TalkPage } from "./components/talk/TalkPage";
 import { VoicesPage } from "./components/voices/VoicesPage";
-import { AutoInit } from "./hooks/AutoInit";
+import { useAutoInit } from "./hooks/useAutoInit";
 import { EngineProvider, useEngineCtx } from "./hooks/EngineProvider";
-import { useSidebar } from "./hooks/useSidebar";
 import { useTheme } from "./hooks/useTheme";
 
 export default function App() {
   return (
     <EngineProvider>
-      <AutoInit />
       <Shell />
     </EngineProvider>
   );
 }
 
 function Shell() {
+  useAutoInit();
   const { isDark, toggle: toggleTheme } = useTheme();
-  const { collapsed, toggle: toggleSidebar } = useSidebar();
   const { modelGate } = useEngineCtx();
   const [view, setView] = useState<ViewKey>("talk");
 
@@ -71,6 +69,21 @@ function Shell() {
     <>
       <div className="window-bg" />
 
+      {/* Window-wide drag strip across the full top edge. Sidebar
+       * header has its own data-tauri-drag-region too; this strip
+       * extends the affordance over the main pane so the user can
+       * grab the window from anywhere along the top. Sits at z-50
+       * — behind the WinControls (z-100) and behind native macOS
+       * traffic lights (which Cocoa renders above the webview).
+       * Pages reserve at least 36 px of top padding (Sheet/PageShell
+       * use p-10 = 40 px); TalkPage's conversation log scrolls
+       * underneath, with the top 36 px effectively reserved as
+       * non-interactive drag space. */}
+      <div
+        className="fixed top-0 left-0 right-0 h-9 z-[50]"
+        data-tauri-drag-region
+      />
+
       {/* Win/Linux only: custom caption buttons in the top-right.
        * macOS uses the native traffic lights placed by Cocoa. */}
       {!isMac && (
@@ -79,23 +92,22 @@ function Shell() {
         </div>
       )}
 
-      {/* Sidebar + main, contiguous, sharing the translucent
-       * `app-surface` fill so vibrancy is visible at ~50% strength
-       * but text has consistent contrast. */}
-      <div className="app-surface flex h-screen w-screen overflow-hidden">
+      {/* Sidebar + main, contiguous. Sidebar carries a heavily
+       * translucent fill so the OS vibrancy material dominates that
+       * column; main pane is fully opaque for readable content. The
+       * 1px hairline divider between them is the only visible seam. */}
+      <div className="flex h-screen w-screen overflow-hidden">
         <Sidebar
-          collapsed={collapsed}
-          onToggle={toggleSidebar}
           view={view}
           onChangeView={setView}
           isDark={isDark}
           onToggleTheme={toggleTheme}
         />
         <div className="w-px bg-[var(--color-border)] flex-shrink-0" />
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden relative">
+        <main className="flex-1 min-w-0 flex flex-col overflow-hidden relative bg-[var(--color-background)]">
           {view === "talk" && <TalkPage onGoToModels={() => setView("models")} />}
           {view === "history" && <HistoryPage />}
-          {view === "voices" && <VoicesPage />}
+          {view === "voices" && <VoicesPage onGoToModels={() => setView("models")} />}
           {view === "models" && <ModelDownloadPage />}
           {view === "settings" && <SettingsPage />}
         </main>

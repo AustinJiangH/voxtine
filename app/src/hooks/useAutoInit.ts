@@ -1,12 +1,11 @@
-// Side-effect-only component: fires `engine_initialize` on first
-// mount when the engine is uninitialized AND every required model is
-// already on disk. Lives as its own component so React's StrictMode
-// double-mount doesn't trip the auto-init logic — the
-// `useRef(false)` gate persists across the synthetic unmount.
+// Side-effect-only hook: fires `engine_initialize` on first
+// invocation when the engine is uninitialized AND every required
+// model is already on disk. The `useRef(false)` gate persists
+// across React StrictMode's synthetic unmount-remount.
 //
 // Pre-flight gate: `useModelGate` queries `model_cache_status` from
-// the backend. If `required_all_present` is false, this component
-// does NOT initialize the engine. The user is routed to the Models
+// the backend. If `required_all_present` is false, this hook does
+// NOT initialize the engine. The user is routed to the Models
 // page (in App.tsx) where they download what's missing and click
 // Apply — that triggers `modelGate.refresh()` which re-runs the
 // gate; once everything's present this effect runs and warms the
@@ -20,7 +19,7 @@
 import { useEffect, useRef } from "react";
 import { useEngineCtx } from "./EngineProvider";
 
-export function AutoInit() {
+export function useAutoInit() {
   const { engine, conversation, modelGate } = useEngineCtx();
   const initFired = useRef(false);
 
@@ -48,6 +47,4 @@ export function AutoInit() {
     modelGate.ready,
     modelGate.requiredAllPresent,
   ]);
-
-  return null;
 }

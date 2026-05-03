@@ -14,16 +14,23 @@ import {
   listenEngineStatus,
 } from "../lib/tauri";
 
-export type EntryRole =
-  | "user_partial"
-  | "user_final"
-  | "assistant_thinking"
-  | "assistant_streaming"
-  | "assistant_sentence"
-  | "tool_call"
-  | "tool_result"
-  | "interruption"
-  | "system";
+// Conversation-entry role kinds. Centralized as a const so the
+// reducer (12 case arms below) and the renderer (ConversationLog,
+// 8 arms) reference values by name instead of retyping the literal
+// strings — a typo like `role: "asssistant_thinking"` is currently
+// silent.
+export const ENTRY_ROLE = {
+  UserPartial: "user_partial",
+  UserFinal: "user_final",
+  AssistantThinking: "assistant_thinking",
+  AssistantStreaming: "assistant_streaming",
+  AssistantSentence: "assistant_sentence",
+  ToolCall: "tool_call",
+  ToolResult: "tool_result",
+  Interruption: "interruption",
+  System: "system",
+} as const;
+export type EntryRole = (typeof ENTRY_ROLE)[keyof typeof ENTRY_ROLE];
 
 export interface ConversationEntry {
   id: string;

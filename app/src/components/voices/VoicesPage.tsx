@@ -1,37 +1,22 @@
-// Voices page — single home for "what comes out of the speaker."
+// Voices page — pick which voice the active TTS engine speaks with.
 //
-// Layout:
+// Engine selection (Kokoro / Piper / Chatterbox) lives on the Models
+// page. This page is voice-only:
 //
-//   [ Engine ]
-//     A row of cards, one per supported TTS engine. Picking a
-//     non-cloning engine (Kokoro / Piper) activates it directly —
-//     `tts_engine` updates, `active_voice_id` clears, engine
-//     reinitialises. Picking a cloning engine (Chatterbox)
-//     switches the engine and unlocks the voice list below.
-//
-//   [ Voices ]
-//     Only meaningful when a cloning engine is selected. Lists
-//     every uploaded / imported voice for that engine; activating
-//     one sets `active_voice_id` (the engine is already correct
-//     because we set it when the engine card was picked). Add /
-//     Import buttons are gated on a cloning engine being current.
-//
-// This page used to be cloning-only; engine selection lived on the
-// Models page, which produced a confusing two-step flow ("pick the
-// engine over there, then pick the voice over here, and the
-// engine doesn't actually swap until you also pick a voice"). The
-// merge happened so picking "Chatterbox + my-voice" is one
-// decision in one place.
+//   - If a non-cloning engine (Kokoro / Piper) is active, there's
+//     nothing to pick here — those engines have one fixed voice.
+//     We surface a friendly "go to Models" hint instead of an empty
+//     list.
+//   - If a cloning engine (Chatterbox) is active, we list every
+//     reference voice in the library for that engine. Activating
+//     one writes `active_voice_id` and reinitialises the engine.
 
 import { useCallback, useEffect, useState } from "react";
 import {
   AppSettings,
-  ModelCacheStatus,
-  activateEngine,
   activateVoice,
   deleteVoice as deleteVoiceCmd,
   getActiveVoice,
-  getModelCacheStatus,
   getSettings,
   listVoices,
   reinitializeEngine,
@@ -42,7 +27,7 @@ import {
   ImportIcon,
   PlusIcon,
   TrashIcon,
-} from "../chrome/icons";
+} from "../ui/icons";
 import { AddVoiceModal } from "./AddVoiceModal";
 import { VoiceboxImportModal } from "./VoiceboxImportModal";
 
@@ -131,11 +116,16 @@ type LoadState =
       voices: VoiceManifest[];
       activeId: string | null;
       settings: AppSettings;
-      cache: ModelCacheStatus;
     }
   | { kind: "error"; message: string };
 
-export function VoicesPage() {
+export function VoicesPage({
+  onGoToModels,
+}: {
+  /** App-shell hook for the "Open Models" link in the no-cloning-
+   * engine empty state. */
+  onGoToModels?: () => void;
+} = {}) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [showAdd, setShowAdd] = useState(false);
   const [showImport, setShowImport] = useState(false);
@@ -144,21 +134,10 @@ export function VoicesPage() {
 
   useEffect(() => {
     let alive = true;
-    Promise.all([
-      listVoices(),
-      getActiveVoice(),
-      getSettings(),
-      getModelCacheStatus(),
-    ])
-      .then(([voices, activeId, settings, cache]) => {
+    Promise.all([listVoices(), getActiveVoice(), getSettings()])
+      .then(([voices, activeId, settings]) => {
         if (!alive) return;
-        setState({
-          kind: "loaded",
-          voices,
-          activeId,
-          settings,
-          cache,
-        });
+        setState({ kind: "loaded", voices, activeId, settings });
       })
       .catch((e: unknown) => {
         if (!alive) return;
@@ -170,42 +149,6 @@ export function VoicesPage() {
   }, [reloadKey]);
 
   const reload = useCallback(() => setReloadKey((n) => n + 1), []);
-
-  // Engine card activation. Goes through the atomic
-  // `activate_engine` Tauri command so a fast double-click on two
-  // different engine cards can't interleave their writes (the
-  // previous flow did getSettings → updateSettings → setActiveVoice
-  // as three separate commands, each with its own load/save —
-  // last-write-wins on the second `save` would clobber the first
-  // call's `tts_engine` write).
-  const onActivateEngine = useCallback(
-    async (engine: EngineCard) => {
-      setBusy(`engine:${engine.key}`);
-      try {
-        // Non-cloning engines (Kokoro / Piper) clear the active
-        // voice — they ignore `active_voice_id` and a leftover
-        // value would show a stale Active badge against an
-        // irrelevant cloning voice. Cloning engines keep whatever
-        // voice the user picked previously.
-        await activateEngine({
-          ttsEngine: engine.ttsEngineValue,
-          clearVoice: !engine.cloning,
-        });
-        try {
-          await reinitializeEngine();
-        } catch (e) {
-          console.warn("activateEngine: reinit failed", e);
-        }
-        reload();
-      } catch (e) {
-        console.error("activateEngine failed", e);
-        alert(`Couldn't activate ${engine.label}: ${String(e)}`);
-      } finally {
-        setBusy(null);
-      }
-    },
-    [reload],
-  );
 
   // Voice row activation. Single atomic command writes BOTH
   // `tts_engine` (matching the voice's engine kind) AND
@@ -268,8 +211,8 @@ export function VoicesPage() {
         <header className="mb-5">
           <h2 className="m-0 mb-0.5 text-[22px] font-semibold">Voices</h2>
           <p className="m-0 text-[var(--color-text-secondary)] text-[13px]">
-            Pick the speech engine and the voice it reads with. Cloning
-            engines need a reference recording.
+            Pick the voice the active engine speaks with. To change the
+            engine itself, head to the Models page.
           </p>
         </header>
 
@@ -284,24 +227,17 @@ export function VoicesPage() {
           </p>
         )}
         {state.kind === "loaded" && (
-          <>
-            <EngineSection
-              cache={state.cache}
-              activeEngine={state.settings.models.tts_engine}
-              busy={busy}
-              onActivate={onActivateEngine}
-            />
-            <CloningVoicesSection
-              voices={state.voices}
-              activeEngine={state.settings.models.tts_engine}
-              activeVoiceId={state.activeId}
-              busy={busy}
-              onActivateVoice={onActivateVoice}
-              onDelete={onDelete}
-              onAdd={() => setShowAdd(true)}
-              onImport={() => setShowImport(true)}
-            />
-          </>
+          <CloningVoicesSection
+            voices={state.voices}
+            activeEngine={state.settings.models.tts_engine}
+            activeVoiceId={state.activeId}
+            busy={busy}
+            onActivateVoice={onActivateVoice}
+            onDelete={onDelete}
+            onAdd={() => setShowAdd(true)}
+            onImport={() => setShowImport(true)}
+            onGoToModels={onGoToModels}
+          />
         )}
       </div>
 
@@ -327,111 +263,6 @@ export function VoicesPage() {
   );
 }
 
-function EngineSection({
-  cache,
-  activeEngine,
-  busy,
-  onActivate,
-}: {
-  cache: ModelCacheStatus;
-  activeEngine: string;
-  busy: string | null;
-  onActivate: (engine: EngineCard) => void;
-}) {
-  const presentIds = new Set(
-    cache.required.filter((a) => a.present).map((a) => a.id),
-  );
-  const downloadedEngines = ENGINES.filter((e) =>
-    e.bundleAssetIds.every((id) => presentIds.has(id)),
-  );
-  // Selected = the dropdown's draft value. Defaults to whatever's
-  // currently persisted (so "what the engine is running" is the
-  // first thing the user sees) and falls back to the first
-  // downloaded engine if the persisted setting refers to something
-  // we don't have on disk anymore.
-  const initialSelected =
-    downloadedEngines.find((e) => e.ttsEngineValue === activeEngine) ??
-    downloadedEngines[0] ??
-    null;
-  const [selectedKey, setSelectedKey] = useState<EngineKey | null>(
-    initialSelected?.key ?? null,
-  );
-  // Keep the dropdown in sync if the persisted engine changes
-  // out-of-band (e.g. the user activated a voice, which writes
-  // tts_engine to match the voice's engine).
-  useEffect(() => {
-    const match = downloadedEngines.find(
-      (e) => e.ttsEngineValue === activeEngine,
-    );
-    if (match) setSelectedKey(match.key);
-  }, [activeEngine, downloadedEngines]);
-
-  if (downloadedEngines.length === 0) {
-    return (
-      <section className="mb-6">
-        <div className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--color-text-tertiary)]">
-          Engine
-        </div>
-        <div className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] px-3 py-3 text-[13px] text-[var(--color-text-secondary)]">
-          No TTS engines downloaded yet. Install one on the{" "}
-          <span className="font-semibold text-[var(--color-text-primary)]">
-            Models
-          </span>{" "}
-          page to get started.
-        </div>
-      </section>
-    );
-  }
-
-  const selected =
-    downloadedEngines.find((e) => e.key === selectedKey) ??
-    downloadedEngines[0];
-  const isActive = selected.ttsEngineValue === activeEngine;
-  const isBusy = busy === `engine:${selected.key}`;
-
-  return (
-    <section className="mb-6">
-      <div className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--color-text-tertiary)]">
-        Engine
-      </div>
-      <div className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-3 flex flex-col gap-2.5">
-        <div className="flex items-center gap-2">
-          <select
-            value={selected.key}
-            onChange={(e) => setSelectedKey(e.target.value as EngineKey)}
-            className="flex-1 px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] transition-[border-color,box-shadow] duration-150"
-          >
-            {downloadedEngines.map((engine) => (
-              <option key={engine.key} value={engine.key}>
-                {engine.label}
-                {engine.cloning ? " — cloning" : ""}
-                {engine.ttsEngineValue === activeEngine ? "  •  active" : ""}
-              </option>
-            ))}
-          </select>
-          {isActive ? (
-            <span className="shrink-0 text-[11px] font-medium text-[var(--color-ok)] inline-flex items-center gap-1">
-              <CheckIcon width={12} height={12} />
-              Active
-            </span>
-          ) : (
-            <button
-              onClick={() => onActivate(selected)}
-              disabled={isBusy}
-              className="shrink-0 px-3 py-1.5 rounded-[8px] bg-[var(--color-accent)] text-white text-[12px] font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
-            >
-              {isBusy ? "Activating…" : "Use"}
-            </button>
-          )}
-        </div>
-        <p className="m-0 text-[12px] text-[var(--color-text-secondary)] leading-snug">
-          {selected.description}
-        </p>
-      </div>
-    </section>
-  );
-}
-
 function CloningVoicesSection({
   voices,
   activeEngine,
@@ -441,6 +272,7 @@ function CloningVoicesSection({
   onDelete,
   onAdd,
   onImport,
+  onGoToModels,
 }: {
   voices: VoiceManifest[];
   activeEngine: string;
@@ -450,15 +282,41 @@ function CloningVoicesSection({
   onDelete: (v: VoiceManifest) => void;
   onAdd: () => void;
   onImport: () => void;
+  onGoToModels?: () => void;
 }) {
-  // Find the cloning engine matching the persisted tts_engine, if
-  // any. Non-cloning engines (kokoro/piper) — or no match at all —
-  // hide the voice list entirely; there's nothing useful to do.
+  // Find the cloning engine matching the persisted tts_engine. If
+  // a non-cloning engine (Kokoro / Piper) is active, point the user
+  // at the Models page instead of showing a voice list (those
+  // engines have one fixed voice — there's nothing to switch).
   const currentEngine = ENGINES.find(
     (e) => e.cloning && e.ttsEngineValue === activeEngine,
   );
   if (!currentEngine || !currentEngine.voiceEngineKind) {
-    return null;
+    const activeNonCloning = ENGINES.find(
+      (e) => !e.cloning && e.ttsEngineValue === activeEngine,
+    );
+    return (
+      <section className="rounded-[10px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-4 flex flex-col gap-2">
+        <p className="m-0 text-[13px] text-[var(--color-text-primary)]">
+          {activeNonCloning
+            ? `${activeNonCloning.label} is active.`
+            : "No cloning engine is active."}{" "}
+          <span className="text-[var(--color-text-secondary)]">
+            This engine has one fixed voice — there's nothing to pick
+            here. To switch to a cloning engine like Chatterbox, head
+            to the Models page.
+          </span>
+        </p>
+        {onGoToModels && (
+          <button
+            onClick={onGoToModels}
+            className="self-start mt-1 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[var(--color-accent-hover)]"
+          >
+            Open Models
+          </button>
+        )}
+      </section>
+    );
   }
   const filtered = voices.filter(
     (v) => v.engine === currentEngine.voiceEngineKind,

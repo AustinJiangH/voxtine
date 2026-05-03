@@ -9,8 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import type { ConversationState } from "../../hooks/useEvents";
-import { VoicePicker } from "../voices/VoicePicker";
-import { ModalShell } from "../voices/AddVoiceModal";
+import { ModalShell } from "../ui/Modal";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
@@ -83,13 +82,6 @@ export function TalkPage({
     // The Talk page fills its parent (the main panel). Conversation
     // scrolls underneath; mic button floats above it at the bottom.
     <div className="flex-1 flex flex-col min-h-0 relative">
-      {/* Floating voice picker. Hidden when the library is empty
-       * (the picker self-hides) so a fresh install doesn't show an
-       * empty control. Positioned top-right so it doesn't clash
-       * with the conversation log's flow. */}
-      <div className="absolute top-3 right-4 z-10 pointer-events-auto">
-        <VoicePicker />
-      </div>
       {showMissingModelsDialog && (
         <MissingModelsDialog
           onClose={() => setDialogDismissed(true)}

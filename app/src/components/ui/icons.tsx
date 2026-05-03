@@ -35,16 +35,6 @@ export function SettingsIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
-export function HistoryIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg {...base} {...props}>
-      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-      <path d="M3 3v5h5" />
-      <path d="M12 7v5l3 2" />
-    </svg>
-  );
-}
-
 export function SunIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...base} {...props}>
@@ -58,30 +48,6 @@ export function MoonIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...base} {...props}>
       <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
-    </svg>
-  );
-}
-
-export function ChevronLeftIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg {...base} {...props}>
-      <path d="M15 18l-6-6 6-6" />
-    </svg>
-  );
-}
-
-export function ChevronRightIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg {...base} {...props}>
-      <path d="M9 18l6-6-6-6" />
-    </svg>
-  );
-}
-
-export function ChevronUpDownIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg {...base} {...props}>
-      <path d="M7 15l5 5 5-5M7 9l5-5 5 5" />
     </svg>
   );
 }

@@ -19,7 +19,7 @@ import {
   type VoiceboxProfileSummary,
   type VoiceManifest,
 } from "../../lib/tauri";
-import { Field, ModalShell } from "./AddVoiceModal";
+import { Field, ModalShell } from "../ui/Modal";
 
 interface Props {
   onClose: () => void;

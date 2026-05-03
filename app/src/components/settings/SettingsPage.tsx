@@ -14,6 +14,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AppSettings, getSettings, updateSettings } from "../../lib/tauri";
+import { McpServersEditor } from "./McpServersEditor";
+import { Toggle } from "./Toggle";
 
 type LoadState =
   | { kind: "loading" }
@@ -155,7 +157,7 @@ export function SettingsPage() {
         <TextArea
           value={state.draft.engine.system_prompt}
           onChange={(v) => updateEngine({ system_prompt: v })}
-          rows={5}
+          rows={12}
         />
       </Section>
 
@@ -227,39 +229,52 @@ function DeveloperSection({
         </span>
       </button>
       {open && (
-        <div className="flex flex-col gap-4">
-          <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+        <div className="flex flex-col gap-3">
+          <p className="m-0 mb-1 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
             Escape hatches for hardware acceleration. Leave off unless
             you're diagnosing a specific issue. Both flags only affect
             macOS; on other platforms they're no-ops.
           </p>
-          <div className="flex items-start gap-3">
-            <Toggle
-              checked={advanced.disable_vpio}
-              onChange={(v) => onChange({ disable_vpio: v })}
-              label="Disable VPIO"
-            />
-            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
-              Force the cpal audio backend instead of VPIO (hardware
-              echo cancellation). Use if AVAudioEngine misbehaves on
-              this machine.
-            </p>
-          </div>
-          <div className="flex items-start gap-3">
-            <Toggle
-              checked={advanced.disable_coreml}
-              onChange={(v) => onChange({ disable_coreml: v })}
-              label="Disable CoreML for Whisper-ONNX"
-            />
-            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
-              Force the Whisper-ONNX encoder onto the CPU EP instead
-              of CoreML / ANE. No effect on the GGML / whisper.cpp
-              path.
-            </p>
-          </div>
+          <DeveloperToggleRow
+            checked={advanced.disable_vpio}
+            onChange={(v) => onChange({ disable_vpio: v })}
+            label="Disable VPIO"
+            description="Force the cpal audio backend instead of VPIO (hardware echo cancellation). Use if AVAudioEngine misbehaves on this machine."
+          />
+          <DeveloperToggleRow
+            checked={advanced.disable_coreml}
+            onChange={(v) => onChange({ disable_coreml: v })}
+            label="Disable CoreML for Whisper-ONNX"
+            description="Force the Whisper-ONNX encoder onto the CPU EP instead of CoreML / ANE. No effect on the GGML / whisper.cpp path."
+          />
         </div>
       )}
     </section>
+  );
+}
+
+function DeveloperToggleRow({
+  checked,
+  onChange,
+  label,
+  description,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  description: string;
+}) {
+  // Stacked layout: toggle + label on top, description on its own
+  // line below as muted subtext. Beats the prior side-by-side flex
+  // row, which left the toggle's intrinsic width fighting the
+  // wrapping description for horizontal space.
+  return (
+    <div className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-3 flex flex-col gap-1.5">
+      <Toggle checked={checked} onChange={onChange} label={label} />
+      <p className="m-0 ml-12 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+        {description}
+      </p>
+    </div>
   );
 }
 
@@ -354,184 +369,6 @@ function Section({
   );
 }
 
-// ---- MCP servers editor ----------------------------------------
-
-function McpServersEditor({
-  servers,
-  onChange,
-}: {
-  servers: AppSettings["mcp"]["servers"];
-  onChange: (servers: AppSettings["mcp"]["servers"]) => void;
-}) {
-  const addServer = () => {
-    onChange([
-      ...servers,
-      {
-        name: `server-${servers.length + 1}`,
-        command: "npx",
-        args: [],
-        env: {},
-        working_dir: null,
-        enabled: true,
-      },
-    ]);
-  };
-  const updateAt = (
-    i: number,
-    patch: Partial<AppSettings["mcp"]["servers"][number]>,
-  ) => {
-    onChange(servers.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
-  };
-  const removeAt = (i: number) => {
-    onChange(servers.filter((_, idx) => idx !== i));
-  };
-
-  return (
-    <div className="flex flex-col gap-3">
-      {servers.length === 0 && (
-        <div className="text-[12px] text-[var(--color-text-tertiary)] italic">
-          No MCP servers configured.
-        </div>
-      )}
-      {servers.map((s, i) => (
-        <div
-          key={i}
-          className="p-3 rounded-[10px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] flex flex-col gap-2.5"
-        >
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              value={s.name}
-              onChange={(e) => updateAt(i, { name: e.target.value })}
-              placeholder="server name"
-              className="flex-1 px-2 py-1 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] font-medium"
-            />
-            <Toggle
-              checked={s.enabled}
-              onChange={(v) => updateAt(i, { enabled: v })}
-            />
-            <button
-              onClick={() => removeAt(i)}
-              title="Remove server"
-              className="px-2 py-1 rounded-[6px] text-[12px] text-[var(--color-text-tertiary)] hover:text-[var(--color-danger)] hover:bg-[rgba(255,59,48,0.1)]"
-            >
-              Remove
-            </button>
-          </div>
-          <McpFieldRow label="Command">
-            <input
-              type="text"
-              value={s.command}
-              onChange={(e) => updateAt(i, { command: e.target.value })}
-              placeholder="npx"
-              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono"
-            />
-          </McpFieldRow>
-          <McpFieldRow
-            label="Args"
-            hint="One argument per line. Paths with spaces stay intact."
-          >
-            <textarea
-              value={s.args.join("\n")}
-              onChange={(e) =>
-                updateAt(i, {
-                  args: e.target.value
-                    .split("\n")
-                    .map((a) => a.trim())
-                    .filter((a) => a.length > 0),
-                })
-              }
-              placeholder={
-                "-y\n@modelcontextprotocol/server-filesystem\n/some/path with spaces"
-              }
-              rows={Math.max(3, s.args.length + 1)}
-              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono leading-snug resize-y"
-            />
-          </McpFieldRow>
-          <McpFieldRow
-            label="Env"
-            hint="One KEY=VALUE per line. Used for API keys (GITHUB_TOKEN, etc.)."
-          >
-            <textarea
-              value={Object.entries(s.env || {})
-                .map(([k, v]) => `${k}=${v}`)
-                .join("\n")}
-              onChange={(e) =>
-                updateAt(i, { env: parseEnvLines(e.target.value) })
-              }
-              placeholder="GITHUB_TOKEN=ghp_…"
-              rows={2}
-              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono leading-snug resize-y"
-            />
-          </McpFieldRow>
-          <McpFieldRow label="Cwd" hint="Override working directory. Empty = inherit.">
-            <input
-              type="text"
-              value={s.working_dir ?? ""}
-              onChange={(e) =>
-                updateAt(i, {
-                  working_dir:
-                    e.target.value.trim() === "" ? null : e.target.value,
-                })
-              }
-              placeholder=""
-              className="w-full px-2 py-1.5 rounded-[6px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[12px] font-mono"
-            />
-          </McpFieldRow>
-        </div>
-      ))}
-      <button
-        onClick={addServer}
-        className="self-start px-3 py-1.5 rounded-[8px] text-[12px] font-medium border border-[var(--color-hairline)] hover:border-[var(--color-accent)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)]"
-      >
-        + Add server
-      </button>
-    </div>
-  );
-}
-
-function McpFieldRow({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="grid grid-cols-[80px_1fr] gap-2 items-start">
-      <div className="pt-1.5">
-        <div className="text-[11px] text-[var(--color-text-tertiary)] uppercase tracking-wide font-medium">
-          {label}
-        </div>
-        {hint && (
-          <div className="text-[10px] text-[var(--color-text-tertiary)] mt-0.5 leading-tight">
-            {hint}
-          </div>
-        )}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function parseEnvLines(s: string): Record<string, string> {
-  // Each line is `KEY=VALUE`. Empty lines and lines without `=`
-  // are skipped (so partial typing doesn't blow up the editor).
-  const out: Record<string, string> = {};
-  for (const line of s.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq < 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const value = trimmed.slice(eq + 1);
-    if (key) out[key] = value;
-  }
-  return out;
-}
-
 // ---- Form primitives -------------------------------------------
 
 function TextInput({
@@ -573,39 +410,3 @@ function TextArea({
   );
 }
 
-function Toggle({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label?: string;
-}) {
-  return (
-    <button
-      onClick={() => onChange(!checked)}
-      type="button"
-      className="flex items-center gap-3"
-    >
-      <span
-        className={`w-9 h-5 rounded-full relative transition-colors duration-200 ${
-          checked
-            ? "bg-[var(--color-accent)]"
-            : "bg-[var(--color-text-tertiary)]"
-        }`}
-      >
-        <span
-          className={`absolute top-[2px] left-[2px] w-4 h-4 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.2)] transition-transform duration-200 ${
-            checked ? "translate-x-4" : "translate-x-0"
-          }`}
-        />
-      </span>
-      {label && (
-        <span className="text-[13px] text-[var(--color-text-secondary)]">
-          {label}
-        </span>
-      )}
-    </button>
-  );
-}

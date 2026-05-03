@@ -6,12 +6,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 
+// Engine lifecycle kinds. Mirrors Rust's `EngineStatus` variants in
+// `app/src-tauri/src/engine_state.rs`. Centralized as a const so the
+// six TS files that switch on `status.kind` import the names rather
+// than retyping the literals.
+export const ENGINE_STATUS_KIND = {
+  Uninitialized: "uninitialized",
+  Loading: "loading",
+  Ready: "ready",
+  Active: "active",
+  Error: "error",
+} as const;
+export type EngineStatusKind =
+  (typeof ENGINE_STATUS_KIND)[keyof typeof ENGINE_STATUS_KIND];
+
 export type EngineStatus =
-  | { kind: "uninitialized" }
-  | { kind: "loading"; phase: string; pct: number }
-  | { kind: "ready" }
-  | { kind: "active" }
-  | { kind: "error"; message: string };
+  | { kind: typeof ENGINE_STATUS_KIND.Uninitialized }
+  | { kind: typeof ENGINE_STATUS_KIND.Loading; phase: string; pct: number }
+  | { kind: typeof ENGINE_STATUS_KIND.Ready }
+  | { kind: typeof ENGINE_STATUS_KIND.Active }
+  | { kind: typeof ENGINE_STATUS_KIND.Error; message: string };
 
 export type EngineConfig = {
   systemPrompt?: string;

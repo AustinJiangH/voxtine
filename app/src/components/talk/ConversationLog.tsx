@@ -3,7 +3,7 @@
 
 import { useEffect, useRef } from "react";
 import type { ConversationEntry } from "../../hooks/useEvents";
-import { AlertIcon, WrenchIcon } from "../chrome/icons";
+import { AlertIcon, WrenchIcon } from "../ui/icons";
 
 interface Props {
   entries: ConversationEntry[];

@@ -8,61 +8,123 @@
 @variant dark (&:where(.dark, .dark *));
 
 /* ============================================================
- * Design tokens — extracted from OpenAI Codex Desktop's app.asar
- * (the unminified CSS bundle inside the shipped Electron build).
- * Codex pairs a native vibrancy material (`Menu` on macOS, Mica on
- * Windows 11) with a `color-mix(... %, transparent)` elevation
- * scheme on top — NOT layered backdrop-filter. We mirror that:
- * vibrancy is applied in app/src-tauri/src/main.rs, the surfaces
- * here are translucent fills the material can show through.
+ * Design tokens.
+ *
+ * Architecture:
+ *   1. Semantic palette (this @theme block). Values live in OKLCH
+ *      so the lightness scale is perceptually uniform — flipping a
+ *      shade up/down by 0.1 looks like a consistent step regardless
+ *      of hue. Tailwind v4 generates `bg-background`, `text-foreground`,
+ *      `border-border` etc. utilities from these `--color-*` names.
+ *   2. Translucent surface fills (color-mix derived). Sit on top of
+ *      the OS-level vibrancy material applied by main.rs; the alpha
+ *      lets the desktop blur show through while keeping text contrast
+ *      stable.
+ *   3. Back-compat aliases. The 13 pre-existing component files
+ *      reference older names (--color-text-secondary, --color-fg-tertiary,
+ *      etc.); aliasing them at theme level means none of those need
+ *      to change. New components should use the semantic names
+ *      (background, foreground, card, primary, accent, …).
+ *
+ * Dark mode (.dark below) only overrides the SEMANTIC tokens.
+ * Everything else — surface fills, alpha tiers, aliases — derives
+ * via var()/color-mix and inherits the flip automatically.
  * ============================================================ */
 @theme {
-  /* Surfaces — what each layer of the UI fills with.
-   * surface-base = the window-wide canvas color, alpha lets the
-   *                vibrancy material show through.
-   * surface-elevated = panels / cards / popovers, slightly higher
-   *                contrast.
-   * surface-overlay = transient menus + dropdowns, opaque-ish.
-   * surface-hover / -active = list-row interaction states. */
-  --color-surface-base: rgba(255, 255, 255, 0.40);
-  --color-surface-elevated: rgba(255, 255, 255, 0.70);
-  --color-surface-overlay: rgba(255, 255, 255, 0.92);
-  --color-surface-hover: rgba(0, 0, 0, 0.04);
-  --color-surface-active: rgba(0, 0, 0, 0.07);
+  /* Canvas */
+  --color-background: oklch(1 0 0);
+  --color-foreground: oklch(0.145 0 0);
 
-  /* Text — Codex matches macOS HIG's tiered foreground:
-   * primary (full), secondary (~70%), tertiary (~50%). */
-  --color-fg: #1a1c1f;
-  --color-fg-secondary: rgba(26, 28, 31, 0.70);
-  --color-fg-tertiary: rgba(26, 28, 31, 0.50);
-  --color-fg-disabled: rgba(26, 28, 31, 0.30);
+  /* Elevated surfaces */
+  --color-card: oklch(1 0 0);
+  --color-card-foreground: oklch(0.145 0 0);
+  --color-popover: oklch(1 0 0);
+  --color-popover-foreground: oklch(0.145 0 0);
 
-  /* Accents — Codex uses blue-300 (#339cff) for focus rings + links.
-   * The "primary button" is intentionally near-black on dark and the
-   * fg color on light (i.e. inverted), giving a high-contrast pill. */
-  --color-accent: #339cff;
-  --color-accent-soft: rgba(51, 156, 255, 0.12);
-  --color-accent-focus: rgba(51, 156, 255, 0.70);
-  --color-danger: #fa423e;
-  --color-warn: #fb6a22;
-  --color-ok: #04b84c;
+  /* Brand */
+  --color-primary: oklch(0.205 0 0);
+  --color-primary-foreground: oklch(0.985 0 0);
+  --color-secondary: oklch(0.97 0 0);
+  --color-secondary-foreground: oklch(0.205 0 0);
 
-  /* Borders — 8% / 16% of foreground. The hairline divider between
-   * sidebar and main pane uses `border` (8%); structural separators
-   * use `border-heavy` (16%). */
-  --color-border: rgba(26, 28, 31, 0.08);
-  --color-border-heavy: rgba(26, 28, 31, 0.16);
+  /* Muted text + chrome */
+  --color-muted: oklch(0.97 0 0);
+  --color-muted-foreground: oklch(0.556 0 0);
 
-  /* Custom traffic-light fills (macOS — we draw our own rather
-   * than wrestle with Tauri 2's chrome on every OS). Standard macOS
-   * capsule colors. */
-  --color-tlight-close: #ff5f57;
-  --color-tlight-min: #febc2e;
-  --color-tlight-max: #28c840;
+  /* Accent — interactive blue, picks up the icon's audio-bar palette */
+  --color-accent: oklch(0.6 0.2 230);
+  --color-accent-foreground: oklch(0.985 0 0);
 
-  /* Radii — Codex is much flatter than macOS 26 Liquid Glass.
-   * Outer window 10px, internal panels are flush (no rounding),
-   * controls 6/8/12px, composer 20px (radius-3xl in their CSS). */
+  /* Status */
+  --color-destructive: oklch(0.577 0.245 27.325);
+  --color-destructive-foreground: oklch(0.985 0 0);
+  --color-success: oklch(0.65 0.18 145);
+  --color-warning: oklch(0.7 0.18 70);
+
+  /* Lines + focus */
+  --color-border: oklch(0.922 0 0);
+  --color-input: oklch(0.922 0 0);
+  --color-ring: oklch(0.708 0 0);
+
+  /* Sidebar — same surface as the main canvas in this layout, but
+   * named separately so a future tinted-sidebar variant doesn't have
+   * to sweep every component. */
+  --color-sidebar: oklch(0.985 0 0);
+  --color-sidebar-foreground: oklch(0.145 0 0);
+  --color-sidebar-border: oklch(0.922 0 0);
+
+  /* ---- Translucent surface fills (vibrancy compositing). ---- */
+  /* Sidebar fill — heavily translucent so the OS vibrancy material
+   * dominates the left column. The main pane stays opaque, so the
+   * sidebar reads as the "see-through chrome" layer over the
+   * desktop, the main pane as the "solid content" layer. */
+  --color-sidebar-surface: color-mix(in oklab, var(--color-sidebar) 35%, transparent);
+
+  /* Generic surfaces (kept around for elevation panels / dropdowns
+   * inside the main pane that still want translucency on top of an
+   * opaque base). */
+  --color-surface-base: color-mix(in oklab, var(--color-background) 60%, transparent);
+  --color-surface-elevated: color-mix(in oklab, var(--color-card) 88%, transparent);
+  --color-surface-overlay: var(--color-popover);
+
+  /* List-row interaction states (sidebar nav, command palette, etc.) */
+  --color-surface-hover: color-mix(in oklab, var(--color-foreground) 5%, transparent);
+  --color-surface-active: color-mix(in oklab, var(--color-foreground) 8%, transparent);
+
+  /* Foreground tiers — mixed from the foreground token so a single
+   * mode flip cascades correctly. */
+  --color-fg: var(--color-foreground);
+  --color-fg-secondary: color-mix(in oklab, var(--color-foreground) 70%, transparent);
+  --color-fg-tertiary: color-mix(in oklab, var(--color-foreground) 50%, transparent);
+  --color-fg-disabled: color-mix(in oklab, var(--color-foreground) 30%, transparent);
+
+  /* Border weights (border-heavy used for structural separators) */
+  --color-border-heavy: color-mix(in oklab, var(--color-foreground) 16%, transparent);
+
+  /* Accent helpers (soft-tint hovers, focus ring) */
+  --color-accent-soft: color-mix(in oklab, var(--color-accent) 14%, transparent);
+  --color-accent-focus: color-mix(in oklab, var(--color-accent) 70%, transparent);
+
+  /* Glass top-edge highlight */
+  --color-highlight-top: color-mix(in oklab, white 18%, transparent);
+
+  /* ---- Back-compat aliases. ---- */
+  --color-text-primary: var(--color-foreground);
+  --color-text-secondary: var(--color-fg-secondary);
+  --color-text-tertiary: var(--color-fg-tertiary);
+  --color-text-disabled: var(--color-fg-disabled);
+  --color-surface-0: var(--color-surface-base);
+  --color-surface-1: var(--color-surface-elevated);
+  --color-surface-2: var(--color-surface-overlay);
+  --color-surface-solid: var(--color-card);
+  --color-hairline: var(--color-border);
+  --color-accent-hover: var(--color-accent);
+  --color-danger: var(--color-destructive);
+  --color-warn: var(--color-warning);
+  --color-ok: var(--color-success);
+
+  /* Radii — flatter scale; outer window 10px, controls 6-12px,
+   * composer 20px. */
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -71,94 +133,80 @@
   --radius-composer: 20px;
   --radius-cap: 9999px;
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.08);
-  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.16);
-  --shadow-orb: 0 20px 60px rgba(51, 156, 255, 0.20);
+  /* Shadows — darker variants are picked up in dark mode by the
+   * shadow-color tokens; for now both modes use the same scale
+   * with subtle alpha tweaks via .dark below. */
+  --shadow-1: 0 1px 2px oklch(0 0 0 / 0.04);
+  --shadow-2: 0 4px 12px oklch(0 0 0 / 0.08);
+  --shadow-3: 0 12px 40px oklch(0 0 0 / 0.16);
+  --shadow-orb: 0 20px 60px color-mix(in oklab, var(--color-accent) 20%, transparent);
 
-  /* Typography — Codex's tight scale. Base 14px, not 16px.
-   * Matches VS Code / their VSCode webview parent. */
+  /* Typography — font stacks only. We deliberately don't override
+   * Tailwind's default `--text-*` scale; chrome that wants tighter
+   * sizes uses arbitrary values (text-[12px]) so body-text utilities
+   * keep familiar sizes. */
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable",
     "Segoe UI", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo,
     Consolas, "Liberation Mono", monospace;
 
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 14px;
-  --text-lg: 16px;
-  --text-xl: 28px;
-
-  /* Sidebar width — Codex uses clamp(240px, 300px, min(520px, ...))
-   * with user-resizable drag. We don't ship resize yet, so just the
-   * default expanded width + collapsed icon-only width. */
+  /* Layout */
   --width-sidebar: 260px;
-  --width-sidebar-collapsed: 56px;
   --height-toolbar: 36px;
   --inset-traffic-lights: 78px;
 
+  /* Easing */
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-
-  /* ----------------------------------------------------------
-   * Back-compat aliases. The pre-Codex shell named these tokens
-   * differently and ~13 page/component files reference them
-   * directly via `var(--color-text-secondary)` etc. Aliasing
-   * lets the chrome layer (sidebar / app shell / window controls)
-   * adopt the Codex token names without forcing a churny rename
-   * across the whole component tree. Page-level migration can
-   * happen incrementally — or never; these names are fine.
-   * ---------------------------------------------------------- */
-  --color-text-primary: var(--color-fg);
-  --color-text-secondary: var(--color-fg-secondary);
-  --color-text-tertiary: var(--color-fg-tertiary);
-  --color-text-disabled: var(--color-fg-disabled);
-  --color-surface-0: var(--color-surface-base);
-  --color-surface-1: var(--color-surface-elevated);
-  --color-surface-2: var(--color-surface-overlay);
-  --color-surface-solid: var(--color-surface-overlay);
-  --color-hairline: var(--color-border);
-  --color-accent-hover: var(--color-accent);
-  --color-highlight-top: rgba(255, 255, 255, 0.18);
-
-  /* Old radii names — same values mapped onto the new flatter
-   * Codex scale. Pages built around `--radius-md/-lg` still
-   * compile; they just look a little flatter than before. */
-  --radius-cap: 9999px;
 }
 
-/* Dark-mode overrides. Codex's dark uses #181818 as the base
- * surface and 0.96-alpha gray-800 (#212121f5) as elevated. We
- * keep them lower-alpha than the Electron originals so the macOS
- * Menu material can show through — the OS material is what gives
- * the window its color, not these fills. */
+/* Dark mode — only the semantic tokens flip. Surface fills, alpha
+ * tiers, aliases, shadows all derive via var()/color-mix above and
+ * inherit the new values automatically. */
 .dark {
-  --color-surface-base: rgba(24, 24, 24, 0.55);
-  --color-surface-elevated: rgba(33, 33, 33, 0.85);
-  --color-surface-overlay: rgba(45, 45, 45, 0.95);
-  --color-surface-hover: rgba(255, 255, 255, 0.05);
-  --color-surface-active: rgba(255, 255, 255, 0.08);
+  --color-background: oklch(0.145 0 0);
+  --color-foreground: oklch(0.985 0 0);
 
-  --color-fg: rgba(255, 255, 255, 1);
-  --color-fg-secondary: rgba(255, 255, 255, 0.70);
-  --color-fg-tertiary: rgba(255, 255, 255, 0.50);
-  --color-fg-disabled: rgba(255, 255, 255, 0.30);
+  --color-card: oklch(0.205 0 0);
+  --color-card-foreground: oklch(0.985 0 0);
+  --color-popover: oklch(0.205 0 0);
+  --color-popover-foreground: oklch(0.985 0 0);
 
-  --color-accent: #339cff;
-  --color-accent-soft: rgba(51, 156, 255, 0.16);
-  --color-accent-focus: rgba(51, 156, 255, 0.70);
-  --color-danger: #fa423e;
-  --color-warn: #fb6a22;
-  --color-ok: #04b84c;
+  --color-primary: oklch(0.922 0 0);
+  --color-primary-foreground: oklch(0.205 0 0);
+  --color-secondary: oklch(0.269 0 0);
+  --color-secondary-foreground: oklch(0.985 0 0);
 
-  --color-border: rgba(255, 255, 255, 0.08);
-  --color-border-heavy: rgba(255, 255, 255, 0.16);
+  --color-muted: oklch(0.269 0 0);
+  --color-muted-foreground: oklch(0.708 0 0);
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
-  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.36);
-  --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.50);
-  --shadow-orb: 0 20px 60px rgba(51, 156, 255, 0.30);
+  --color-accent: oklch(0.7 0.17 230);
+  --color-accent-foreground: oklch(0.985 0 0);
+
+  --color-destructive: oklch(0.704 0.191 22.216);
+  --color-destructive-foreground: oklch(0.985 0 0);
+  --color-success: oklch(0.75 0.16 145);
+  --color-warning: oklch(0.78 0.16 70);
+
+  --color-border: oklch(1 0 0 / 0.10);
+  --color-input: oklch(1 0 0 / 0.15);
+  --color-ring: oklch(0.556 0 0);
+
+  --color-sidebar: oklch(0.205 0 0);
+  --color-sidebar-foreground: oklch(0.985 0 0);
+  --color-sidebar-border: oklch(1 0 0 / 0.10);
+
+  /* Surface fills want a touch more opacity in dark mode so the
+   * vibrancy material still gives depth without compromising read.
+   * Sidebar stays heavily translucent — that's the whole point. */
+  --color-sidebar-surface: color-mix(in oklab, var(--color-sidebar) 30%, transparent);
+  --color-surface-base: color-mix(in oklab, var(--color-background) 65%, transparent);
+  --color-surface-elevated: color-mix(in oklab, var(--color-card) 92%, transparent);
+
+  --shadow-1: 0 1px 2px oklch(0 0 0 / 0.32);
+  --shadow-2: 0 4px 12px oklch(0 0 0 / 0.36);
+  --shadow-3: 0 12px 40px oklch(0 0 0 / 0.50);
 }
 
 /* ============================================================
@@ -314,30 +362,6 @@ body,
     box-shadow: var(--shadow-3);
   }
 
-  /* Capsule traffic-light buttons. Three colors share the layout. */
-  .tlight {
-    width: 12px;
-    height: 12px;
-    border-radius: var(--radius-cap);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: transparent;
-    border: 1px solid rgba(0, 0, 0, 0.06);
-    transition:
-      color var(--ease-out) 150ms,
-      transform var(--ease-out) 150ms;
-  }
-  .dark .tlight {
-    border-color: rgba(0, 0, 0, 0.3);
-  }
-  .tlight:hover,
-  .tlight-group:hover .tlight {
-    color: rgba(0, 0, 0, 0.55);
-  }
-  .tlight:active {
-    transform: scale(0.92);
-  }
 }
 
 /* ============================================================
