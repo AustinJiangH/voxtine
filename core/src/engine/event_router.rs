@@ -101,6 +101,32 @@ pub(crate) fn spawn<H: AgentHandler>(cfg: EventRouterConfig<H>) -> JoinHandle<()
                 }
             }
 
+            // Mirror partial STT/LLM output to the system log so
+            // off-screen debugging (file logs, `RUST_LOG=...` capture)
+            // sees the same stream the UI does. Tokens / partials at
+            // `debug` (one log line per streaming chunk — noisy but
+            // intentional); sentences and finals at `info`. Tracking
+            // turn_id keeps interleaved turns disentangle-able when
+            // reading the log linearly.
+            match &ev {
+                PipelineEvent::PartialTranscript { text, .. } => {
+                    log::debug!("stt.partial {text:?}");
+                }
+                PipelineEvent::FinalTranscript { text, .. } => {
+                    log::info!("stt.final {text:?}");
+                }
+                PipelineEvent::LlmToken { text, turn_id, .. } => {
+                    log::debug!("llm.token turn={turn_id} {text:?}");
+                }
+                PipelineEvent::LlmSentence { text, turn_id, .. } => {
+                    log::info!("llm.sentence turn={turn_id} {text:?}");
+                }
+                PipelineEvent::LlmThinkingDelta { text, turn_id, .. } => {
+                    log::debug!("llm.thinking turn={turn_id} {text:?}");
+                }
+                _ => {}
+            }
+
             // Handler dispatch. Runs against the live PipelineEvent
             // before it's converted, so handler hooks see the same
             // shape they always did. Probability stream isn't

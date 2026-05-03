@@ -184,9 +184,10 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                     // reaches the sink with zero synthesis
                     // latency.
                     log::info!(
-                        "tts/synth: prerendered turn_id={} ({} frame(s))",
+                        "tts/synth: prerendered turn_id={} ({} frame(s)) {:?}",
                         turn_id,
-                        frames.len()
+                        frames.len(),
+                        label
                     );
                     let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
                         turn_id,
@@ -205,9 +206,10 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                 }
                 SynthRequest::Synthesize { text, .. } => {
                     log::info!(
-                        "tts/synth: starting turn_id={} (streaming, {} chars)",
+                        "tts/synth: starting turn_id={} (streaming, {} chars) {:?}",
                         turn_id,
-                        text.len()
+                        text.len(),
+                        text
                     );
                     let _ = synth_broadcast.send(EngineEvent::TtsSynthesisStarted {
                         turn_id,
