@@ -1,6 +1,21 @@
-// Floating sidebar panel — macOS 26 / Liquid Glass shape. Self-
-// contained with its own traffic-light controls at the top, so the
-// app has no separate title bar.
+// Codex-Desktop-style sidebar.
+//
+// Differences vs. the prior macOS 26 floating-glass design:
+//   - Contiguous with the main pane (no rounded corners, no gap).
+//     The hairline border-right is the only separator — that's
+//     drawn by App.tsx, so this component has no border of its own.
+//   - 260px expanded / 56px collapsed. Codex defaults to ~300px
+//     resizable; we don't ship resize so a static default works.
+//   - Tight VS-Code-style typography: 12px (text-sm) item labels,
+//     32px row height, 8px padding.
+//   - Top header strip is 36px tall, drag-enabled so the user can
+//     move the window from inside the sidebar (matches the top
+//     window strip height; on macOS the traffic lights live in the
+//     window-level strip in App.tsx, not here).
+//   - Selection state: a subtle `--color-surface-active` fill plus
+//     foreground-primary text. No accent-tint background — Codex
+//     uses neutral selection (matching VS Code), reserving accent
+//     blue for focus rings + links.
 
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import type { EngineStatus } from "../../lib/tauri";
@@ -14,13 +29,12 @@ import {
   SunIcon,
   VoicesIcon,
 } from "./icons";
-import { isMac, MacTrafficLights } from "./WindowControls";
+import { isMac } from "./WindowControls";
 
 // History tab is intentionally NOT in this list — the page exists
 // as a placeholder but doesn't do anything yet, so we hide the nav
-// item until `feat/tauri-history-page` ships actual transcript
-// persistence + listing. The `history` ViewKey is kept so the type
-// is forward-compatible.
+// item until transcript persistence + listing ships. The `history`
+// ViewKey is kept so the type is forward-compatible.
 export type ViewKey = "talk" | "history" | "voices" | "models" | "settings";
 
 interface Props {
@@ -47,42 +61,62 @@ export function Sidebar({
   isDark,
   onToggleTheme,
 }: Props) {
-  // Use the live status from the conversation reducer rather than
-  // useEngine's one-shot bootStatus — that way the model picker
-  // pill reflects loading progress in real time.
+  // Live status from the conversation reducer rather than the
+  // one-shot bootStatus — the model picker pill reflects loading
+  // progress in real time.
   const { conversation } = useEngineCtx();
 
-  const widthClass = collapsed ? "w-[60px]" : "w-[220px]";
+  // Width comes from CSS tokens so theme switches / future
+  // resize-to-taste don't need a code change.
+  const width = collapsed
+    ? "var(--width-sidebar-collapsed)"
+    : "var(--width-sidebar)";
 
-  // Mac convention: window controls (traffic lights) live in the
-  // sidebar header. Win/Linux: controls live top-right of the
-  // window itself (rendered by App.tsx), so the sidebar header just
-  // shows the brand + drag region.
   return (
     <aside
-      className={`glass-1 flex flex-col flex-shrink-0 h-full rounded-[12px] overflow-hidden transition-[width] duration-[240ms] ease-[cubic-bezier(0.16,1,0.3,1)] ${widthClass}`}
+      className="flex flex-col flex-shrink-0 h-full overflow-hidden transition-[width] duration-[200ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
+      style={{ width }}
     >
+      {/* Brand strip + drag region. 36px tall, drag-enabled so the
+       * window can be moved by clicking anywhere in this row. On
+       * macOS the floating traffic lights (rendered in App.tsx)
+       * overlap the left ~78px of this strip, so the brand text
+       * starts past that on macOS only. */}
       <header
-        className={`flex items-center h-9 flex-shrink-0 border-b border-[var(--color-hairline)] ${
-          collapsed ? "justify-center px-1.5" : "px-3"
+        className={`flex items-center h-9 flex-shrink-0 ${
+          collapsed
+            ? "justify-center px-2"
+            : isMac
+            ? "pl-[78px] pr-3"
+            : "px-3"
         }`}
         data-tauri-drag-region
       >
-        {isMac && <MacTrafficLights />}
-        {!collapsed && (
+        {!collapsed ? (
           <span
-            className={`flex-1 text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--color-text-tertiary)] pointer-events-none ${
-              isMac ? "text-right" : "text-left pl-1"
-            }`}
+            className="text-[12px] font-semibold tracking-[0.02em] text-[var(--color-fg-secondary)] pointer-events-none"
             data-tauri-drag-region
           >
             Voxtine
           </span>
-        )}
+        ) : !isMac ? (
+          <span
+            className="w-1.5 h-1.5 rounded-full bg-[var(--color-fg-tertiary)]"
+            aria-hidden
+          />
+        ) : null}
       </header>
 
-      {/* Nav */}
-      <nav className="flex flex-col gap-1 p-2 flex-1 overflow-y-auto">
+      {/* Section label — only visible when expanded. Codex uses
+       * uppercase 11px tracking-wide for these. */}
+      {!collapsed && (
+        <div className="px-4 pt-2 pb-1 text-[11px] uppercase tracking-[0.06em] text-[var(--color-fg-tertiary)] font-medium">
+          Workspace
+        </div>
+      )}
+
+      {/* Nav rows. 8px horizontal padding, 32px row height. */}
+      <nav className="flex flex-col gap-0.5 px-2 flex-1 overflow-y-auto">
         {NAV.map(({ key, label, Icon }) => {
           const active = view === key;
           return (
@@ -90,12 +124,12 @@ export function Sidebar({
               key={key}
               onClick={() => onChangeView(key)}
               title={collapsed ? label : undefined}
-              className={`flex items-center gap-3 rounded-[10px] text-[13px] font-medium text-left whitespace-nowrap overflow-hidden transition-colors duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                collapsed ? "justify-center p-2.5" : "px-3 py-2"
+              className={`flex items-center rounded-[6px] text-[12px] font-medium text-left whitespace-nowrap overflow-hidden transition-colors duration-150 h-8 ${
+                collapsed ? "justify-center px-0" : "gap-3 px-2.5"
               } ${
                 active
-                  ? "bg-[var(--color-accent-soft)] text-[var(--color-accent)]"
-                  : "text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)]"
+                  ? "bg-[var(--color-surface-active)] text-[var(--color-fg)]"
+                  : "text-[var(--color-fg-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
               }`}
             >
               <Icon />
@@ -105,16 +139,16 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Footer: engine status indicator + utils. Passive label —
-       * no border / fill / pointer affordance, since it's not
-       * interactive. ARIA: dot encodes critical state (red =
-       * error) by colour, but we also surface the textual status
-       * inline so screen readers + colour-blind users get the
-       * same signal. `role="status"` = polite live region. */}
-      <div className="border-t border-[var(--color-hairline)] p-2 flex flex-col gap-2">
+      {/* Footer: engine status + utility row. Top hairline keeps
+       * the footer feeling distinct from the scrollable nav. ARIA:
+       * dot encodes critical state by colour; we also surface the
+       * textual status inline so screen readers + colour-blind
+       * users get the same signal. role="status" = polite live
+       * region. */}
+      <div className="border-t border-[var(--color-border)] p-2 flex flex-col gap-1">
         {!collapsed && (
           <div
-            className="px-3 py-2 flex items-center gap-2 text-[11px] text-[var(--color-text-secondary)]"
+            className="px-2 py-1.5 flex items-center gap-2 text-[11px] text-[var(--color-fg-tertiary)]"
             role="status"
             aria-label={`Engine status: ${summarizeStatus(conversation.status)}`}
             title={`Engine status: ${summarizeStatus(conversation.status)}`}
@@ -164,8 +198,8 @@ function SidebarUtilButton({
     <button
       onClick={onClick}
       title={title}
-      className={`flex items-center gap-3 rounded-[10px] text-[12px] font-medium whitespace-nowrap overflow-hidden text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-secondary)] transition-colors duration-150 ${
-        collapsed ? "justify-center p-2.5" : "px-3 py-2"
+      className={`flex items-center rounded-[6px] text-[11px] font-medium whitespace-nowrap overflow-hidden text-[var(--color-fg-tertiary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg-secondary)] transition-colors duration-150 h-7 ${
+        collapsed ? "justify-center px-0" : "gap-3 px-2.5"
       }`}
     >
       {icon}
@@ -201,7 +235,7 @@ function StatusDot({ status }: { status: EngineStatus }) {
       case "error":
         return "var(--color-danger)";
       default:
-        return "var(--color-text-tertiary)";
+        return "var(--color-fg-tertiary)";
     }
   })();
   return (

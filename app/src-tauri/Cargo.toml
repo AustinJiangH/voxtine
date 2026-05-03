@@ -97,6 +97,18 @@ window-vibrancy = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }
 
+# Cocoa / Objective-C bridge for the NSWindow contentView corner-
+# radius hack. With `decorations: false` the NSWindow has style mask
+# `NSWindowStyleMaskBorderless`, which Cocoa does NOT auto-round —
+# so the vibrancy material paints square corners that show through
+# as a ghost rectangle inside the otherwise-rounded HTML root.
+# Setting the contentView's CALayer cornerRadius + masksToBounds
+# clips everything (vibrancy included) to a rounded shape. Tiny
+# deps, only on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.26"
+objc = "0.2"
+
 [dev-dependencies]
 # Used by `voices.rs` unit tests to build a throwaway voice library
 # under a per-test temp dir without touching the user's app data.

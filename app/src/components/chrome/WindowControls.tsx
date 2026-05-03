@@ -1,10 +1,16 @@
-// Two flavours of window controls.
+// Two flavours of window controls. Both rendered into the 36px
+// draggable strip at the top of the window in App.tsx — Codex
+// Desktop's pattern. We don't use Tauri's native chrome
+// (`decorations: true`) because the per-platform handling there is
+// inconsistent and we want a unified custom strip across OSes.
 //
 //   - MacTrafficLights — the colored capsules (close/min/max) you
-//     get in any macOS app. Lives in the sidebar header on macOS.
+//     get in any macOS app. Positioned at the top-left of the
+//     window strip with 16px-from-edge inset (matches Codex's
+//     `trafficLightPosition: {x:16, y:16}`).
 //   - WinControls      — Windows / Linux convention: three flat,
-//     monochrome buttons in the top-right corner of the window with
-//     red-on-hover for close.
+//     36px-tall monochrome buttons in the top-right with red-on-
+//     hover for close. Mirrors Codex's `titleBarOverlay` height.
 //
 // `isMac` is exported so layout files can choose which to render.
 // We detect via the renderer's UA — Tauri webviews on macOS get
@@ -48,15 +54,18 @@ export function MacTrafficLights() {
   );
 }
 
-/** Windows / Linux convention — flat buttons, red close on hover. */
+/** Windows / Linux convention — flat buttons, red close on hover.
+ *  46x36 button cells match Windows 11's titleBarOverlay caption
+ *  button proportions. Hover background is a faint surface tint
+ *  (not accent-blue) — Codex / Win11 default. The close button
+ *  rounds its top-right corner to follow the window's outer
+ *  radius. */
 export function WinControls() {
   const win = getCurrentWindow();
-  // Wider-than-tall buttons matching Windows 11 caption-button proportions.
-  // Order: minimize, maximize, close — left to right.
   const baseBtn =
-    "w-11 h-9 flex items-center justify-center text-[var(--color-text-secondary)] [-webkit-app-region:no-drag] transition-colors duration-100";
+    "w-[46px] h-9 flex items-center justify-center text-[var(--color-fg-secondary)] [-webkit-app-region:no-drag] transition-colors duration-100";
   const hoverBtn =
-    "hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-text-primary)]";
+    "hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]";
   const closeHover =
     "hover:bg-[var(--color-danger)] hover:text-white";
 
@@ -67,21 +76,21 @@ export function WinControls() {
         onClick={() => win.minimize()}
         title="Minimize"
       >
-        <MinimizeIcon width={12} height={12} />
+        <MinimizeIcon width={10} height={10} />
       </button>
       <button
         className={`${baseBtn} ${hoverBtn}`}
         onClick={() => win.toggleMaximize()}
         title="Maximize"
       >
-        <MaximizeIcon width={12} height={12} />
+        <MaximizeIcon width={10} height={10} />
       </button>
       <button
-        className={`${baseBtn} ${closeHover} rounded-tr-[12px]`}
+        className={`${baseBtn} ${closeHover} rounded-tr-[var(--radius-window)]`}
         onClick={() => win.close()}
         title="Close"
       >
-        <CloseIcon width={12} height={12} />
+        <CloseIcon width={10} height={10} />
       </button>
     </div>
   );

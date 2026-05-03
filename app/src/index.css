@@ -8,104 +8,157 @@
 @variant dark (&:where(.dark, .dark *));
 
 /* ============================================================
- * Design tokens — Liquid Glass / macOS 26.
- * Exposed as Tailwind theme tokens so utilities like
- *   bg-surface-1, text-accent, rounded-cap
- * work directly in JSX className.
- *
- * See `2026-04-24 Voxtine App Visual Design.md` for rationale.
+ * Design tokens — extracted from OpenAI Codex Desktop's app.asar
+ * (the unminified CSS bundle inside the shipped Electron build).
+ * Codex pairs a native vibrancy material (`Menu` on macOS, Mica on
+ * Windows 11) with a `color-mix(... %, transparent)` elevation
+ * scheme on top — NOT layered backdrop-filter. We mirror that:
+ * vibrancy is applied in app/src-tauri/src/main.rs, the surfaces
+ * here are translucent fills the material can show through.
  * ============================================================ */
 @theme {
-  /* Surface tints — community values for macOS 26 Liquid Glass land
-   * in 0.14–0.22 for content panels and 0.55–0.70 for sidebars.
-   * We sit at the lower end of those bands so the blur visibly
-   * refracts the background. Combined with the OS-level vibrancy
-   * (window-vibrancy crate, see app/src-tauri/src/main.rs), the
-   * panel content reads through the actual desktop on supported
-   * platforms; on others it reads through the .window-bg gradient. */
-  --color-surface-0: rgba(255, 255, 255, 0.18);
-  --color-surface-1: rgba(255, 255, 255, 0.50);
-  --color-surface-2: rgba(255, 255, 255, 0.82);
-  --color-surface-solid: #fafafa;
+  /* Surfaces — what each layer of the UI fills with.
+   * surface-base = the window-wide canvas color, alpha lets the
+   *                vibrancy material show through.
+   * surface-elevated = panels / cards / popovers, slightly higher
+   *                contrast.
+   * surface-overlay = transient menus + dropdowns, opaque-ish.
+   * surface-hover / -active = list-row interaction states. */
+  --color-surface-base: rgba(255, 255, 255, 0.40);
+  --color-surface-elevated: rgba(255, 255, 255, 0.70);
+  --color-surface-overlay: rgba(255, 255, 255, 0.92);
+  --color-surface-hover: rgba(0, 0, 0, 0.04);
+  --color-surface-active: rgba(0, 0, 0, 0.07);
 
-  --color-text-primary: rgba(0, 0, 0, 0.88);
-  --color-text-secondary: rgba(0, 0, 0, 0.58);
-  --color-text-tertiary: rgba(0, 0, 0, 0.36);
-  --color-text-disabled: rgba(0, 0, 0, 0.20);
+  /* Text — Codex matches macOS HIG's tiered foreground:
+   * primary (full), secondary (~70%), tertiary (~50%). */
+  --color-fg: #1a1c1f;
+  --color-fg-secondary: rgba(26, 28, 31, 0.70);
+  --color-fg-tertiary: rgba(26, 28, 31, 0.50);
+  --color-fg-disabled: rgba(26, 28, 31, 0.30);
 
-  --color-accent: #007aff;
-  --color-accent-hover: #0066d6;
-  --color-accent-soft: rgba(0, 122, 255, 0.12);
-  --color-danger: #ff3b30;
-  --color-warn: #ff9500;
-  --color-ok: #34c759;
+  /* Accents — Codex uses blue-300 (#339cff) for focus rings + links.
+   * The "primary button" is intentionally near-black on dark and the
+   * fg color on light (i.e. inverted), giving a high-contrast pill. */
+  --color-accent: #339cff;
+  --color-accent-soft: rgba(51, 156, 255, 0.12);
+  --color-accent-focus: rgba(51, 156, 255, 0.70);
+  --color-danger: #fa423e;
+  --color-warn: #fb6a22;
+  --color-ok: #04b84c;
 
-  --color-hairline: rgba(0, 0, 0, 0.08);
-  --color-highlight-top: rgba(255, 255, 255, 0.55);
+  /* Borders — 8% / 16% of foreground. The hairline divider between
+   * sidebar and main pane uses `border` (8%); structural separators
+   * use `border-heavy` (16%). */
+  --color-border: rgba(26, 28, 31, 0.08);
+  --color-border-heavy: rgba(26, 28, 31, 0.16);
 
+  /* Custom traffic-light fills (macOS — we draw our own rather
+   * than wrestle with Tauri 2's chrome on every OS). Standard macOS
+   * capsule colors. */
   --color-tlight-close: #ff5f57;
   --color-tlight-min: #febc2e;
   --color-tlight-max: #28c840;
 
-  /* Radii — anchored to the macOS 26 reverse-engineered set.
-   * Outer-window equivalents are 26 / 18 / 10 / 6pt by toolbar style;
-   * we use 18px for the floating sidebar + content cards, with
-   * smaller values for nested controls and bubbles. Apple snaps any
-   * radius ≥ ~1/3 height to a capsule, so cap is for buttons that
-   * should pill. */
-  --radius-xs: 6px;   /* tags, hairlines */
-  --radius-sm: 8px;   /* small controls (selects, model picker) */
-  --radius-md: 10px;  /* nav items, util buttons */
-  --radius-lg: 16px;  /* bubbles, mid panels */
-  --radius-xl: 18px;  /* sidebar + content cards (window-concentric) */
+  /* Radii — Codex is much flatter than macOS 26 Liquid Glass.
+   * Outer window 10px, internal panels are flush (no rounding),
+   * controls 6/8/12px, composer 20px (radius-3xl in their CSS). */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-window: 10px;
+  --radius-composer: 20px;
   --radius-cap: 9999px;
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.08);
   --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.16);
-  --shadow-orb: 0 20px 60px rgba(0, 122, 255, 0.22);
+  --shadow-orb: 0 20px 60px rgba(51, 156, 255, 0.20);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text",
-    "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui,
-    sans-serif;
-  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  /* Typography — Codex's tight scale. Base 14px, not 16px.
+   * Matches VS Code / their VSCode webview parent. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable",
+    "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo,
+    Consolas, "Liberation Mono", monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 28px;
+
+  /* Sidebar width — Codex uses clamp(240px, 300px, min(520px, ...))
+   * with user-resizable drag. We don't ship resize yet, so just the
+   * default expanded width + collapsed icon-only width. */
+  --width-sidebar: 260px;
+  --width-sidebar-collapsed: 56px;
+  --height-toolbar: 36px;
+  --inset-traffic-lights: 78px;
 
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* ----------------------------------------------------------
+   * Back-compat aliases. The pre-Codex shell named these tokens
+   * differently and ~13 page/component files reference them
+   * directly via `var(--color-text-secondary)` etc. Aliasing
+   * lets the chrome layer (sidebar / app shell / window controls)
+   * adopt the Codex token names without forcing a churny rename
+   * across the whole component tree. Page-level migration can
+   * happen incrementally — or never; these names are fine.
+   * ---------------------------------------------------------- */
+  --color-text-primary: var(--color-fg);
+  --color-text-secondary: var(--color-fg-secondary);
+  --color-text-tertiary: var(--color-fg-tertiary);
+  --color-text-disabled: var(--color-fg-disabled);
+  --color-surface-0: var(--color-surface-base);
+  --color-surface-1: var(--color-surface-elevated);
+  --color-surface-2: var(--color-surface-overlay);
+  --color-surface-solid: var(--color-surface-overlay);
+  --color-hairline: var(--color-border);
+  --color-accent-hover: var(--color-accent);
+  --color-highlight-top: rgba(255, 255, 255, 0.18);
+
+  /* Old radii names — same values mapped onto the new flatter
+   * Codex scale. Pages built around `--radius-md/-lg` still
+   * compile; they just look a little flatter than before. */
+  --radius-cap: 9999px;
 }
 
-/* Dark-mode token overrides — same names, different values. The
- * @theme system + a runtime CSS-var override is the cleanest way to
- * theme without per-component dark: classes everywhere. */
+/* Dark-mode overrides. Codex's dark uses #181818 as the base
+ * surface and 0.96-alpha gray-800 (#212121f5) as elevated. We
+ * keep them lower-alpha than the Electron originals so the macOS
+ * Menu material can show through — the OS material is what gives
+ * the window its color, not these fills. */
 .dark {
-  /* Dark-mode surfaces slightly higher floors than light because
-   * dark backgrounds make low-alpha text harder to anchor visually,
-   * but still well below opaque so the blur reads. */
-  --color-surface-0: rgba(28, 28, 30, 0.28);
-  --color-surface-1: rgba(28, 28, 30, 0.55);
-  --color-surface-2: rgba(28, 28, 30, 0.85);
-  --color-surface-solid: #1c1c1e;
+  --color-surface-base: rgba(24, 24, 24, 0.55);
+  --color-surface-elevated: rgba(33, 33, 33, 0.85);
+  --color-surface-overlay: rgba(45, 45, 45, 0.95);
+  --color-surface-hover: rgba(255, 255, 255, 0.05);
+  --color-surface-active: rgba(255, 255, 255, 0.08);
 
-  --color-text-primary: rgba(255, 255, 255, 0.92);
-  --color-text-secondary: rgba(255, 255, 255, 0.62);
-  --color-text-tertiary: rgba(255, 255, 255, 0.40);
-  --color-text-disabled: rgba(255, 255, 255, 0.22);
+  --color-fg: rgba(255, 255, 255, 1);
+  --color-fg-secondary: rgba(255, 255, 255, 0.70);
+  --color-fg-tertiary: rgba(255, 255, 255, 0.50);
+  --color-fg-disabled: rgba(255, 255, 255, 0.30);
 
-  --color-accent: #0a84ff;
-  --color-accent-hover: #4ba3ff;
-  --color-accent-soft: rgba(10, 132, 255, 0.18);
-  --color-danger: #ff453a;
-  --color-warn: #ff9f0a;
-  --color-ok: #30d158;
+  --color-accent: #339cff;
+  --color-accent-soft: rgba(51, 156, 255, 0.16);
+  --color-accent-focus: rgba(51, 156, 255, 0.70);
+  --color-danger: #fa423e;
+  --color-warn: #fb6a22;
+  --color-ok: #04b84c;
 
-  --color-hairline: rgba(255, 255, 255, 0.10);
-  --color-highlight-top: rgba(255, 255, 255, 0.18);
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-heavy: rgba(255, 255, 255, 0.16);
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
   --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.36);
   --shadow-3: 0 12px 40px rgba(0, 0, 0, 0.50);
-  --shadow-orb: 0 20px 60px rgba(10, 132, 255, 0.30);
+  --shadow-orb: 0 20px 60px rgba(51, 156, 255, 0.30);
 }
 
 /* ============================================================
@@ -123,9 +176,9 @@ body,
 
 body {
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 20px;
-  color: var(--color-text-primary);
+  font-size: var(--text-base);
+  line-height: 1.4;
+  color: var(--color-fg);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background: transparent;
@@ -151,6 +204,9 @@ button:disabled {
   color: inherit;
 }
 
+/* Codex's "scrollbar on hover" pattern — invisible until you
+ * touch the scrollable region. The thumb is a low-alpha foreground
+ * pill, not a system-style chrome. */
 *::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -159,94 +215,106 @@ button:disabled {
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--color-hairline);
+  background: transparent;
   border-radius: var(--radius-cap);
   border: 2px solid transparent;
   background-clip: content-box;
+  transition: background-color 150ms var(--ease-out);
+}
+*:hover::-webkit-scrollbar-thumb {
+  background: var(--color-border-heavy);
+  background-clip: content-box;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: var(--color-text-tertiary);
+  background: var(--color-fg-tertiary);
   background-clip: content-box;
 }
 
-/* Window background gradient + rounded outer corners. macOS 26 uses
- * 18pt for "Chrome"-style windows (titlebar + toolbar) per the
- * private AppKit API exposed by LiquidRadius. Rounding here gives
- * the same visual on platforms where the OS doesn't auto-round
- * (Windows 10 without Mica, Linux compositors).
- *
- * On platforms with OS-level vibrancy (window-vibrancy crate),
- * this gradient is the FALLBACK — actual blur of the desktop comes
- * from the OS layer underneath. The gradient stays so content has
- * something to read against if blur fails. */
+/* Outer-window fallback. Transparent by default — the OS-level
+ * vibrancy material (NSVisualEffectView on macOS, Mica on
+ * Windows 11) is the visible surface, and any opaque gradient
+ * here would PAINT OVER it, killing the desktop refraction. The
+ * fallback only kicks in when the user has reduced-transparency
+ * enabled, in which case macOS replaces the vibrancy material
+ * with a solid color anyway and we want to match it. */
 .window-bg {
   position: fixed;
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  border-radius: 12px;
-  background:
-    radial-gradient(1200px 800px at 25% 15%, #b8d4ff 0%, transparent 55%),
-    radial-gradient(1100px 750px at 80% 90%, #ffc4dd 0%, transparent 50%),
-    radial-gradient(900px 600px at 95% 10%, #ffe5b8 0%, transparent 45%),
-    linear-gradient(180deg, #f0f0f5 0%, #dcdce4 100%);
+  border-radius: var(--radius-window);
+  background: transparent;
 }
-.dark .window-bg {
-  background:
-    radial-gradient(1200px 800px at 25% 15%, #2d4670 0%, transparent 55%),
-    radial-gradient(1100px 750px at 80% 90%, #4a2640 0%, transparent 50%),
-    radial-gradient(900px 600px at 95% 10%, #3a3018 0%, transparent 45%),
-    linear-gradient(180deg, #18181b 0%, #0a0a0c 100%);
+@media (prefers-reduced-transparency) {
+  .window-bg {
+    background: linear-gradient(180deg, #f5f5f7 0%, #ececef 100%);
+  }
+  .dark .window-bg {
+    background: linear-gradient(180deg, #1f1f1f 0%, #181818 100%);
+  }
 }
 
-/* Clip the entire app to rounded corners so traffic lights and
- * floating panels can't paint outside the window radius. */
+/* Outer rounding so traffic lights and sidebar can't paint past
+ * the window radius. Tauri 2's `decorations: false` + `transparent:
+ * true` gives us a square transparent webview; the radius lives
+ * here. macOS auto-rounds, so this is the cross-OS fallback. */
 html,
 body,
 #root {
-  border-radius: 12px;
+  border-radius: var(--radius-window);
 }
 
 /* ============================================================
- * Glass surface utilities. Three densities — chrome / content /
- * modal. Used via @apply or bare class names. Keeping them as
- * class-level utilities (not @theme) because backdrop-filter +
- * inset-shadow + border can't be expressed cleanly with single
- * Tailwind tokens.
+ * App-shell utilities — the contiguous sidebar + main layout
+ * Codex uses. Replaces the old "floating glass with gap-2"
+ * pattern. The vibrancy material is the unifying surface; the
+ * hairline divider between sidebar and main is the only visual
+ * separator.
  * ============================================================ */
 @layer components {
-  /* Blur radius ~30px matches macOS 26 panels best per community
-   * recreations (lower reads "not blurred", higher goes opaque).
-   * Saturate(180%) revives color the blur drains. */
-  .glass {
-    background-color: var(--color-surface-0);
-    border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(30px) saturate(180%);
-    -webkit-backdrop-filter: blur(30px) saturate(180%);
-    box-shadow:
-      inset 0 1px 0 var(--color-highlight-top),
-      var(--shadow-1);
+  .app-surface {
+    background-color: var(--color-surface-base);
   }
-  .glass-1 {
-    background-color: var(--color-surface-1);
-    border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(30px) saturate(180%);
-    -webkit-backdrop-filter: blur(30px) saturate(180%);
-    box-shadow:
-      inset 0 1px 0 var(--color-highlight-top),
-      var(--shadow-1);
-  }
-  .glass-2 {
-    background-color: var(--color-surface-2);
-    border: 1px solid var(--color-hairline);
-    backdrop-filter: blur(30px) saturate(180%);
-    -webkit-backdrop-filter: blur(30px) saturate(180%);
-    box-shadow:
-      inset 0 1px 0 var(--color-highlight-top),
-      var(--shadow-3);
+  .app-elevated {
+    background-color: var(--color-surface-elevated);
   }
 
-  /* Capsule traffic-light buttons — three colors share the layout. */
+  /* List-row interaction styles — Codex's nav, command palette,
+   * and dropdown items all share these. */
+  .row-hover:hover {
+    background-color: var(--color-surface-hover);
+  }
+  .row-active {
+    background-color: var(--color-surface-active);
+  }
+
+  /* Inner-panel glass utilities — kept for back-compat with
+   * pages built before this remake (TalkPage cards, modals,
+   * etc.). Lighter blur than the prior macOS 26 design because
+   * the OS-level vibrancy now does the heavy lifting; these
+   * sit on top as a second-tier elevation. The reduced-
+   * transparency rule below collapses them to opaque. */
+  .glass {
+    background-color: var(--color-surface-base);
+    border: 1px solid var(--color-border);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+  }
+  .glass-1 {
+    background-color: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+  }
+  .glass-2 {
+    background-color: var(--color-surface-overlay);
+    border: 1px solid var(--color-border);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    box-shadow: var(--shadow-3);
+  }
+
+  /* Capsule traffic-light buttons. Three colors share the layout. */
   .tlight {
     width: 12px;
     height: 12px;
@@ -273,9 +341,9 @@ body,
 }
 
 /* ============================================================
- * Mic button animations. CSS @keyframes — Tailwind v4 supports
- * `animate-` utilities but defining ripples + spin in CSS is
- * cleaner here than configuring three custom animation tokens.
+ * Mic button animations. Used by TalkPage; preserved verbatim
+ * from the prior design — the mic UI itself isn't part of this
+ * shell remake.
  * ============================================================ */
 @keyframes mic-ripple {
   0% {
@@ -349,22 +417,27 @@ body,
 }
 .mic-state-loading .mic-ring--outer {
   opacity: 0.6;
-  border-color: var(--color-text-tertiary);
+  border-color: var(--color-fg-tertiary);
   border-top-color: transparent;
   border-right-color: transparent;
   animation: mic-spin 1.4s linear infinite;
 }
 
 /* ============================================================
- * Accessibility honors
+ * Accessibility honors. With vibrancy doing the heavy lifting,
+ * the reduced-transparency path needs to fall back to the
+ * `surface-overlay` opaque value or the user is left staring at
+ * raw desktop pixels.
  * ============================================================ */
 @media (prefers-reduced-transparency) {
+  .app-surface,
+  .app-elevated,
   .glass,
   .glass-1,
   .glass-2 {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background-color: var(--color-surface-solid);
+    background-color: var(--color-surface-overlay);
   }
 }
 

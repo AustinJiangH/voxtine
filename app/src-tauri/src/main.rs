@@ -162,10 +162,82 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 {
                     use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-                    if let Err(e) =
-                        apply_vibrancy(&window, NSVisualEffectMaterial::HudWindow, None, None)
-                    {
+                    // Apply NSVisualEffectView (Menu material). The 4th
+                    // arg = corner radius on the visual-effect view itself,
+                    // so its blur clips to the rounded shape rather than
+                    // painting square corners through.
+                    if let Err(e) = apply_vibrancy(
+                        &window,
+                        NSVisualEffectMaterial::Menu,
+                        None,
+                        Some(10.0),
+                    ) {
                         log::warn!("apply_vibrancy (macOS) failed: {e}");
+                    }
+
+                    // Make the NSWindow itself look right.
+                    //
+                    // `decorations: false` in tauri.conf.json gives a
+                    // borderless NSWindow, which:
+                    //   - Cocoa does NOT auto-round (only Titled windows
+                    //     get auto-rounded corners);
+                    //   - has no traffic lights (we'd have to draw our own).
+                    //
+                    // Both fix together: at runtime, OR `Titled` +
+                    // `FullSizeContentView` + the standard Closable /
+                    // Miniaturizable / Resizable masks into the window's
+                    // styleMask. That gives:
+                    //   - Cocoa's auto-rounded window corners (the OS-level
+                    //     outline, not just CSS);
+                    //   - native traffic lights at the OS-default position;
+                    //   - content extending under the title-bar region,
+                    //     since FullSizeContentView is set;
+                    // and then we hide the title chrome with
+                    // setTitlebarAppearsTransparent + hidden title text so
+                    // it reads as "no title bar — just traffic lights
+                    // floating in the corner".
+                    //
+                    // Finally, set the contentView's CALayer cornerRadius +
+                    // masksToBounds. The OS rounds the window outline, but
+                    // CSS content (and the vibrancy view) renders inside
+                    // the contentView. Without masksToBounds, that content
+                    // paints square corners INSIDE the rounded outline.
+                    // The radius (10) matches `--radius-window` in
+                    // app/src/index.css — keep them in sync.
+                    //
+                    // Reference: github.com/cloudworxx/tauri-plugin-mac-rounded-corners
+                    use cocoa::appkit::{NSWindow, NSWindowStyleMask, NSWindowTitleVisibility};
+                    use cocoa::base::{id, YES};
+                    use objc::{msg_send, sel, sel_impl};
+
+                    if let Ok(ns_window_ptr) = window.ns_window() {
+                        let ns_window = ns_window_ptr as id;
+                        if !ns_window.is_null() {
+                            unsafe {
+                                let mut mask = ns_window.styleMask();
+                                mask |= NSWindowStyleMask::NSFullSizeContentViewWindowMask;
+                                mask |= NSWindowStyleMask::NSTitledWindowMask;
+                                mask |= NSWindowStyleMask::NSClosableWindowMask;
+                                mask |= NSWindowStyleMask::NSMiniaturizableWindowMask;
+                                mask |= NSWindowStyleMask::NSResizableWindowMask;
+                                ns_window.setStyleMask_(mask);
+                                ns_window.setTitlebarAppearsTransparent_(YES);
+                                ns_window.setTitleVisibility_(
+                                    NSWindowTitleVisibility::NSWindowTitleHidden,
+                                );
+                                ns_window.setHasShadow_(YES);
+
+                                let content_view: id = ns_window.contentView();
+                                if !content_view.is_null() {
+                                    let _: () = msg_send![content_view, setWantsLayer: YES];
+                                    let layer: id = msg_send![content_view, layer];
+                                    if !layer.is_null() {
+                                        let _: () = msg_send![layer, setCornerRadius: 10.0_f64];
+                                        let _: () = msg_send![layer, setMasksToBounds: YES];
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 #[cfg(target_os = "windows")]
