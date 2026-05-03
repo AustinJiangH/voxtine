@@ -13,10 +13,13 @@ import {
   ModelAssetStatus,
   ModelCacheStatus,
   ModelDownloadProgress,
+  type TtsEngine,
+  type VoiceEngineKind,
   deleteModelAssets,
   downloadModelAssets,
   getModelCacheStatus,
   getSettings,
+  listVoices,
   listenModelDownloadProgress,
   openModelsDir,
   reinitializeEngine,
@@ -160,6 +163,24 @@ export function ModelDownloadPage() {
         ...current,
         models: { ...current.models, ...choice.settings },
       };
+      // When the TTS engine actually changes, repick the active
+      // voice so the new engine doesn't boot with a stale id
+      // pointing at a different engine kind's voice (which the
+      // backend would silently drop, leaving cloning engines to
+      // error with "needs a reference voice"). Cloning engines pick
+      // the most recent matching voice in the library; non-cloning
+      // engines (Kokoro / Piper) clear the field. Re-applying the
+      // same engine card is a no-op so a user's explicit Voices-
+      // page pick isn't disturbed by an idempotent click.
+      if (
+        sectionId === "tts" &&
+        choice.settings.tts_engine &&
+        choice.settings.tts_engine !== current.models.tts_engine
+      ) {
+        next.active_voice_id = await pickVoiceForTtsEngine(
+          choice.settings.tts_engine,
+        );
+      }
       await updateSettings(next);
       const finalCache = await getModelCacheStatus();
       setState((prev) =>
@@ -402,4 +423,34 @@ function PageHeader() {
       </p>
     </header>
   );
+}
+
+// Maps the `tts_engine` setting to the matching
+// `VoiceManifest.engine` kind for cloning engines. `null` marks
+// non-cloning engines whose `active_voice_id` should be cleared
+// when they become active. `Record<TtsEngine, ...>` makes the
+// table exhaustive — adding a `TtsEngine` variant fails the
+// type-check until this map covers it.
+const TTS_ENGINE_TO_VOICE_KIND: Record<TtsEngine, VoiceEngineKind | null> = {
+  "": null,
+  kokoro: null,
+  piper: null,
+  chatterbox: "chatterbox",
+  chatterbox_multilingual: "chatterbox_multilingual",
+  qwen3_tts: "qwen3_tts",
+  sine: "sine",
+};
+
+async function pickVoiceForTtsEngine(
+  ttsEngine: TtsEngine,
+): Promise<string | null> {
+  const kind = TTS_ENGINE_TO_VOICE_KIND[ttsEngine];
+  if (kind === null) return null;
+  const voices = await listVoices();
+  const matching = voices.filter((v) => v.engine === kind);
+  if (matching.length === 0) return null;
+  // VoiceManifest.created_at is ISO-8601 UTC; lexicographic sort
+  // descending puts the newest first.
+  matching.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  return matching[0].id;
 }

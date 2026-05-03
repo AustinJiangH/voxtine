@@ -86,10 +86,27 @@ export type EngineSettings = {
   thinking_enabled: boolean;
 };
 
+/// TTS backend selection. Wire format mirrors Rust's
+/// `app/src-tauri/src/settings.rs::TtsEngine` — `Auto` rides the
+/// IPC and on-disk `settings.toml` as the empty string for
+/// back-compat with pre-typed installs. Adding a variant here
+/// without a matching Rust arm will deserialize as Auto on the
+/// backend with a warn log; keep the two lists in lockstep.
+export const TTS_ENGINE = {
+  Auto: "",
+  Kokoro: "kokoro",
+  Piper: "piper",
+  Chatterbox: "chatterbox",
+  ChatterboxMultilingual: "chatterbox_multilingual",
+  Qwen3Tts: "qwen3_tts",
+  Sine: "sine",
+} as const;
+export type TtsEngine = (typeof TTS_ENGINE)[keyof typeof TTS_ENGINE];
+
 export type ModelSettings = {
   llm: string;
   stt: string;
-  tts_engine: string;
+  tts_engine: TtsEngine;
   tts_kokoro: string;
   tts_piper: string;
   vad: string;
@@ -323,7 +340,7 @@ export async function setActiveVoice(id: string | null): Promise<void> {
  *  section. Use this from voice rows when picking a specific
  *  cloning voice — both fields change as a single transition. */
 export async function activateVoice(args: {
-  ttsEngine: string;
+  ttsEngine: TtsEngine;
   voiceId: string | null;
 }): Promise<void> {
   return invoke("activate_voice", {
@@ -338,7 +355,7 @@ export async function activateVoice(args: {
  *  voice selection), `clearVoice: false` for cloning engines (keep
  *  the user's previously-picked voice). */
 export async function activateEngine(args: {
-  ttsEngine: string;
+  ttsEngine: TtsEngine;
   clearVoice: boolean;
 }): Promise<void> {
   return invoke("activate_engine", {

@@ -699,7 +699,7 @@ pub fn set_active_voice(id: Option<String>) -> Result<(), String> {
 /// arrived mid-flight.
 #[tauri::command]
 pub fn activate_voice(
-    tts_engine: String,
+    tts_engine: settings::TtsEngine,
     voice_id: Option<String>,
 ) -> Result<(), String> {
     settings::modify(|s| {
@@ -722,7 +722,7 @@ pub fn activate_voice(
 /// persist as the active one.
 #[tauri::command]
 pub fn activate_engine(
-    tts_engine: String,
+    tts_engine: settings::TtsEngine,
     clear_voice: bool,
 ) -> Result<(), String> {
     settings::modify(|s| {

@@ -139,6 +139,79 @@ impl Default for AdvancedSettings {
     }
 }
 
+/// TTS backend selection. Persisted in `[models].tts_engine` of
+/// `settings.toml` as a plain string for back-compat with
+/// pre-typed installs; same string travels across the Tauri IPC.
+///
+/// `Auto` is the legacy empty-string default — the engine driver
+/// picks the backend from the active voice's manifest kind, then
+/// from a disk-presence ladder (Kokoro if present, else Piper).
+/// Unknown / typo'd values on disk degrade to `Auto` with a warn
+/// rather than failing settings load — the file's other fields are
+/// always more useful than refusing to launch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TtsEngine {
+    /// Empty wire string. Engine driver picks based on the active
+    /// voice's kind + disk-presence ladder.
+    #[default]
+    Auto,
+    Kokoro,
+    Piper,
+    Chatterbox,
+    ChatterboxMultilingual,
+    Qwen3Tts,
+    Sine,
+}
+
+impl TtsEngine {
+    /// Wire-format string for this variant — the literal stored in
+    /// `settings.toml` and sent across Tauri IPC. `Auto` ↔ `""`
+    /// preserves the pre-typed format byte-for-byte.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            TtsEngine::Auto => "",
+            TtsEngine::Kokoro => "kokoro",
+            TtsEngine::Piper => "piper",
+            TtsEngine::Chatterbox => "chatterbox",
+            TtsEngine::ChatterboxMultilingual => "chatterbox_multilingual",
+            TtsEngine::Qwen3Tts => "qwen3_tts",
+            TtsEngine::Sine => "sine",
+        }
+    }
+
+    fn from_wire_str(s: &str) -> Self {
+        match s.trim() {
+            "" => TtsEngine::Auto,
+            "kokoro" => TtsEngine::Kokoro,
+            "piper" => TtsEngine::Piper,
+            "chatterbox" => TtsEngine::Chatterbox,
+            "chatterbox_multilingual" => TtsEngine::ChatterboxMultilingual,
+            "qwen3_tts" => TtsEngine::Qwen3Tts,
+            "sine" => TtsEngine::Sine,
+            other => {
+                log::warn!(
+                    "settings: unrecognised tts_engine {other:?}; \
+                     falling back to Auto (engine driver's legacy ladder)"
+                );
+                TtsEngine::Auto
+            }
+        }
+    }
+}
+
+impl Serialize for TtsEngine {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(self.as_wire_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TtsEngine {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        Ok(TtsEngine::from_wire_str(&s))
+    }
+}
+
 /// Per-backend model paths. Empty string = "use the built-in
 /// default" (whichever path the engine driver would pick from
 /// env-var or platform-cache fallback).
@@ -148,10 +221,10 @@ pub struct ModelSettings {
     pub llm: String,
     #[serde(default)]
     pub stt: String,
-    /// Explicit TTS backend selection. Empty preserves the legacy
-    /// auto-pick behavior (Kokoro when present, otherwise Piper).
+    /// Explicit TTS backend selection. `TtsEngine::Auto` (wire
+    /// format `""`) preserves the legacy auto-pick behaviour.
     #[serde(default)]
-    pub tts_engine: String,
+    pub tts_engine: TtsEngine,
     #[serde(default)]
     pub tts_kokoro: String,
     #[serde(default)]
@@ -607,33 +680,28 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
         }
     }
 
-    // TTS: pick the right bundle. Empty / unrecognised → kokoro.
-    let tts_engine = if settings.models.tts_engine.trim().is_empty() {
-        "kokoro"
-    } else {
-        settings.models.tts_engine.as_str()
-    };
-    match tts_engine {
-        "kokoro" => {
-            req.insert("kokoro_model");
-            req.insert("kokoro_voice_af_heart");
-        }
-        "chatterbox" => {
+    // TTS: pick the right bundle. `Auto` = legacy empty-string
+    // path → kokoro. ChatterboxMultilingual / Qwen3Tts / Sine
+    // don't have a model_catalog bundle today, so they report
+    // kokoro as required (matches the pre-typed match arm's
+    // `_` fallback).
+    match settings.models.tts_engine {
+        TtsEngine::Chatterbox => {
             req.insert("chatterbox_embed_tokens");
             req.insert("chatterbox_speech_encoder");
             req.insert("chatterbox_language_model");
             req.insert("chatterbox_conditional_decoder");
             req.insert("chatterbox_tokenizer");
         }
-        "piper" => {
+        TtsEngine::Piper => {
             req.insert("piper_voice");
             req.insert("piper_voice_config");
         }
-        _ => {
-            log::warn!(
-                "model_cache_status: unrecognised tts_engine={tts_engine:?}; \
-                 falling back to kokoro for required-asset check"
-            );
+        TtsEngine::Auto
+        | TtsEngine::Kokoro
+        | TtsEngine::ChatterboxMultilingual
+        | TtsEngine::Qwen3Tts
+        | TtsEngine::Sine => {
             req.insert("kokoro_model");
             req.insert("kokoro_voice_af_heart");
         }
@@ -824,4 +892,97 @@ fn classify(rel: &str, ext: &str) -> ModelKind {
         return ModelKind::SttWhisper;
     }
     ModelKind::Other
+}
+
+#[cfg(test)]
+mod tts_engine_tests {
+    //! Wire-format coverage for [`TtsEngine`]. The serde
+    //! representation is byte-compatible with the pre-typed
+    //! `String` field, so old `settings.toml` files keep loading
+    //! and unknown values degrade gracefully.
+
+    use super::*;
+
+    #[test]
+    fn known_strings_map_to_variants() {
+        for (s, expected) in [
+            ("", TtsEngine::Auto),
+            ("kokoro", TtsEngine::Kokoro),
+            ("piper", TtsEngine::Piper),
+            ("chatterbox", TtsEngine::Chatterbox),
+            ("chatterbox_multilingual", TtsEngine::ChatterboxMultilingual),
+            ("qwen3_tts", TtsEngine::Qwen3Tts),
+            ("sine", TtsEngine::Sine),
+        ] {
+            assert_eq!(
+                TtsEngine::from_wire_str(s),
+                expected,
+                "wire string {s:?} should map to {expected:?}"
+            );
+            // And the variant round-trips back to the same string.
+            assert_eq!(expected.as_wire_str(), s);
+        }
+    }
+
+    #[test]
+    fn unknown_string_degrades_to_auto() {
+        // The deserialiser swallows typos / dropped variants from
+        // pre-typed installs into Auto with a warn — never errors
+        // the whole settings load.
+        assert_eq!(TtsEngine::from_wire_str("totally-bogus"), TtsEngine::Auto);
+        assert_eq!(TtsEngine::from_wire_str("KOKORO"), TtsEngine::Auto); // case-sensitive
+    }
+
+    #[test]
+    fn whitespace_is_trimmed() {
+        assert_eq!(TtsEngine::from_wire_str("  kokoro  "), TtsEngine::Kokoro);
+        assert_eq!(TtsEngine::from_wire_str("   "), TtsEngine::Auto);
+    }
+
+    #[test]
+    fn legacy_settings_toml_with_empty_string_loads() {
+        // Old install: `tts_engine = ""` in settings.toml. The
+        // typed field must accept it as Auto.
+        let toml = r#"
+[engine]
+greeting = ""
+system_prompt = ""
+filler_enabled = false
+thinking_enabled = false
+
+[models]
+llm = ""
+stt = ""
+tts_engine = ""
+tts_kokoro = ""
+tts_piper = ""
+vad = ""
+
+[mcp]
+servers = []
+
+[advanced]
+disable_vpio = false
+disable_coreml = false
+"#;
+        let parsed: AppSettings = toml::from_str(toml).expect("legacy toml must parse");
+        assert_eq!(parsed.models.tts_engine, TtsEngine::Auto);
+    }
+
+    #[test]
+    fn known_engine_round_trips_through_toml() {
+        // Sanity: setting a typed variant + serialising lands the
+        // same wire string the pre-typed code wrote. Anything else
+        // would silently break the on-disk format mid-upgrade.
+        let mut s = AppSettings::default();
+        s.models.tts_engine = TtsEngine::Chatterbox;
+        let out = toml::to_string(&s).expect("serialize");
+        assert!(
+            out.contains(r#"tts_engine = "chatterbox""#),
+            "serialised TOML should carry the wire string, got:\n{out}"
+        );
+        // And re-parsing the result gets us the same variant back.
+        let back: AppSettings = toml::from_str(&out).expect("re-parse");
+        assert_eq!(back.models.tts_engine, TtsEngine::Chatterbox);
+    }
 }

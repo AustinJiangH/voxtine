@@ -20,6 +20,7 @@ import {
   getSettings,
   listVoices,
   reinitializeEngine,
+  type TtsEngine,
   type VoiceManifest,
 } from "../../lib/tauri";
 import {
@@ -50,7 +51,7 @@ type EngineCard = {
   key: EngineKey;
   /// Stored in `settings.models.tts_engine`. Matches the value
   /// `engine_driver::build_tts_settings` switches on.
-  ttsEngineValue: string;
+  ttsEngineValue: TtsEngine;
   /// Voice manifest's `engine` field for cloning engines. Used to
   /// filter the voice list. `null` for non-cloning engines.
   voiceEngineKind: VoiceManifest["engine"] | null;
