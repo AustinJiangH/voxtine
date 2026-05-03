@@ -66,10 +66,10 @@ export function TalkPage({
   }, [status, start, end]);
 
   const caption = (() => {
-    if (status.kind === "uninitialized") return "Preparing engine…";
+    if (status.kind === "uninitialized") return "Getting ready…";
     if (status.kind === "loading") return `${status.phase} · ${status.pct}%`;
     if (status.kind === "error") return status.message;
-    if (status.kind === "ready") return "Tap to start talking";
+    if (status.kind === "ready") return "Tap the mic to talk";
     if (status.kind === "active") {
       if (micState === "thinking") return "Thinking…";
       if (micState === "speaking") return "Speaking…";
@@ -93,11 +93,11 @@ export function TalkPage({
         partial={partial}
         emptyHint={
           status.kind === "uninitialized" || status.kind === "loading"
-            ? "Loading models — first run takes a few seconds."
+            ? "One moment, getting set up…"
             : status.kind === "ready"
-              ? "Models warm. Tap the mic to start a conversation."
+              ? "Tap the mic and start talking."
               : status.kind === "error"
-                ? `Engine error: ${status.message}`
+                ? `Something went wrong: ${status.message}`
                 : undefined
         }
       />

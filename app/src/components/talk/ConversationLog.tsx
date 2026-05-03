@@ -36,7 +36,7 @@ export function ConversationLog({ entries, partial, emptyHint }: Props) {
       {isEmpty && (
         <div className="m-auto text-center text-sm text-[var(--color-text-tertiary)] max-w-[320px] italic">
           {emptyHint ??
-            "Tap the microphone to start. Your conversation will appear here."}
+            "Tap the mic to start. Your conversation will appear here."}
         </div>
       )}
       {entries.map((entry) => (

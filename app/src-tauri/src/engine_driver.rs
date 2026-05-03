@@ -309,7 +309,7 @@ async fn build_and_install<R: tauri::Runtime>(
         };
     }
 
-    push!("Resolving models", 5);
+    push!("Finding models", 5);
     // Settings-supplied model paths win over env-var fallbacks
     // (which themselves win over the built-in defaults).
     let paths = resolve_paths(&settings.models).map_err(|e| format!("{e:#}"))?;
@@ -322,7 +322,7 @@ async fn build_and_install<R: tauri::Runtime>(
     // the log.
     let active_voice = resolve_active_voice(&settings);
 
-    push!("Configuring backends", 15);
+    push!("Configuring", 15);
     // Developer escape hatches. Settings file is the source of truth;
     // the historical env vars (`VOXTINE_DISABLE_VPIO`,
     // `VOXTINE_DISABLE_COREML`) still override when set so existing
@@ -334,7 +334,7 @@ async fn build_and_install<R: tauri::Runtime>(
     let core_settings =
         build_engine_settings(&paths, active_voice, disable_coreml, &settings.models)?;
 
-    push!("Loading models (5–15s on cold cache)", 30);
+    push!("Loading models", 30);
     let mut builder = core_settings
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
@@ -393,7 +393,7 @@ async fn build_and_install<R: tauri::Runtime>(
     // env var is honoured as a fallback if no servers are
     // configured in settings — keeps the demo flow working out of
     // the box on a fresh install.
-    push!("Connecting MCP servers", 75);
+    push!("Connecting tools", 75);
     if let Some(registry) = build_mcp_registry(&settings.mcp).await {
         log::info!(
             "engine: MCP registry ready with {} tool(s)",
@@ -409,7 +409,7 @@ async fn build_and_install<R: tauri::Runtime>(
     // as "stuck at 90%". We split the message so the wait is
     // attributable; the rust-side log line below corroborates
     // progress in the terminal.
-    push!("Warming up engine (LLM prime + filler audio, 10–45s)", 90);
+    push!("Warming up", 90);
     log::info!("engine: builder.run() — priming LLM + pre-rendering filler");
     let engine = builder
         .run(NoOpHandler)
