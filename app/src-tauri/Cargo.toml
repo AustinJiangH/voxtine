@@ -43,7 +43,14 @@ voxtine-core = { path = "../../core", features = [
     # target match.
     "vpio",
 ] }
-tauri = { version = "2.0.0-rc", features = [] }
+# `macos-private-api`: enables Tauri to call the private WebKit
+# functions that make WKWebView's background actually transparent
+# on macOS. Without this, `transparent: true` in tauri.conf.json
+# only makes the NSWindow transparent — the WKWebView still paints
+# opaque white, so the NSVisualEffectView vibrancy material is
+# completely hidden behind it. This feature must be enabled in
+# tandem with `app.macOSPrivateApi: true` in tauri.conf.json.
+tauri = { version = "2.0.0-rc", features = ["macos-private-api"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -97,17 +104,24 @@ window-vibrancy = "0.6"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }
 
-# Cocoa / Objective-C bridge for the NSWindow contentView corner-
-# radius hack. With `decorations: false` the NSWindow has style mask
-# `NSWindowStyleMaskBorderless`, which Cocoa does NOT auto-round —
-# so the vibrancy material paints square corners that show through
-# as a ghost rectangle inside the otherwise-rounded HTML root.
-# Setting the contentView's CALayer cornerRadius + masksToBounds
-# clips everything (vibrancy included) to a rounded shape. Tiny
-# deps, only on macOS.
+# Cocoa bridge for the NSWindow chrome tweaks (styleMask flip to
+# Titled+FullSizeContentView for native traffic lights + auto-
+# rounded corners; setOpaque/clearColor re-asserted after the mask
+# change so vibrancy shows through). Uses objc2 + objc2-app-kit
+# rather than the legacy cocoa/objc crates because Tauri 2 already
+# pulls in this exact pair transitively, and the legacy crates are
+# fully deprecated as of 0.26 / 0.2.7.
+# NOTE: not pinning a feature subset on `objc2-app-kit` — defaults
+# pull the whole crate, and the explicit list `["NSWindow",
+# "NSColor"]` was misleading because `NSWindow` requires
+# `NSResponder` transitively, which isn't in that list. With
+# default-features = true (implicit) it works coincidentally.
+# If you ever want to slim this down, set
+# `default-features = false` AND list every feature including
+# transitive ones, or you'll get cryptic missing-method errors.
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = "0.26"
-objc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
 
 [dev-dependencies]
 # Used by `voices.rs` unit tests to build a throwaway voice library

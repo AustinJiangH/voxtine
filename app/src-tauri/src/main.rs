@@ -161,11 +161,92 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
                 {
+                    // macOS chrome setup. Three steps, in this order:
+                    //
+                    //   1. Flip the NSWindow's styleMask first.
+                    //      `decorations: false` in tauri.conf.json gave us
+                    //      a borderless NSWindow — Cocoa doesn't auto-round
+                    //      borderless windows, and there are no traffic
+                    //      lights. ORing `Titled | FullSizeContentView |
+                    //      Closable | Miniaturizable | Resizable` gives:
+                    //        - OS-level auto-rounded corners (only Titled
+                    //          windows get this — no contentView CALayer
+                    //          hack required, which is critical because
+                    //          `setWantsLayer:YES` creates an opaque layer
+                    //          that hides NSVisualEffectView entirely; see
+                    //          WWDC 2012 Session 217 + commit 5a9bead).
+                    //        - Native traffic lights at OS-default position.
+                    //        - Content extending under the title-bar region.
+                    //      Hiding the title chrome via
+                    //      setTitlebarAppearsTransparent + Hidden title
+                    //      visibility leaves only the traffic lights showing.
+                    //
+                    //   2. Re-assert opaque=false + clearColor. Changing
+                    //      the styleMask can reset Tauri's
+                    //      `transparent: true` config back to opaque,
+                    //      causing a brief white flash. Restating these
+                    //      belt-and-braces avoids the flicker.
+                    //
+                    //   3. THEN apply_vibrancy. Doing this after the mask
+                    //      change means `apply_vibrancy` snapshots the
+                    //      already-correct contentView bounds and blends
+                    //      against an already-transparent window — no
+                    //      visible re-paint when the mask flip later
+                    //      resizes the contentView.
+                    //
+                    // The 4th `apply_vibrancy` arg = corner radius on the
+                    // NSVisualEffectView itself, so its blur clips to the
+                    // rounded shape rather than painting square corners
+                    // through.
+                    //
+                    // CAVEAT — Mac App Store: linking `_setDrawsBackground:`
+                    // (which `macOSPrivateApi: true` activates in
+                    // tauri.conf.json) is rejected by Apple's static
+                    // analyzer. This setup is fine for direct distribution
+                    // + notarization, but a future MAS build would need a
+                    // feature-gated path that drops the private-API flag
+                    // and falls back to opaque chrome. See the project doc
+                    // at obsidian-dev/dev/voxtine/2026-05-03 Tauri 2 Window
+                    // Transparency on macOS.md.
+                    //
+                    // Reference: github.com/cloudworxx/tauri-plugin-mac-rounded-corners
+                    use objc2::MainThreadMarker;
+                    use objc2_app_kit::{
+                        NSColor, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+                    };
                     use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-                    // Apply NSVisualEffectView (Menu material). The 4th
-                    // arg = corner radius on the visual-effect view itself,
-                    // so its blur clips to the rounded shape rather than
-                    // painting square corners through.
+
+                    if let Ok(ns_window_ptr) = window.ns_window() {
+                        let ns_window_ptr = ns_window_ptr as *mut NSWindow;
+                        if !ns_window_ptr.is_null() {
+                            // Assert main-thread invariant for objc2's type
+                            // system. Setup hooks ARE on main; this catches
+                            // future refactors that move chrome work into a
+                            // window-event callback (which may not be).
+                            let _mtm = MainThreadMarker::new()
+                                .expect("macOS chrome setup must run on the main thread");
+                            // SAFETY: Tauri's `ns_window()` returns a valid
+                            // NSWindow pointer for the main window; the
+                            // MainThreadMarker above proves we're on main.
+                            unsafe {
+                                let ns_window: &NSWindow = &*ns_window_ptr;
+                                let mask = ns_window.styleMask()
+                                    | NSWindowStyleMask::FullSizeContentView
+                                    | NSWindowStyleMask::Titled
+                                    | NSWindowStyleMask::Closable
+                                    | NSWindowStyleMask::Miniaturizable
+                                    | NSWindowStyleMask::Resizable;
+                                ns_window.setStyleMask(mask);
+                                ns_window.setTitlebarAppearsTransparent(true);
+                                ns_window
+                                    .setTitleVisibility(NSWindowTitleVisibility::Hidden);
+                                ns_window.setHasShadow(true);
+                                ns_window.setOpaque(false);
+                                ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+                            }
+                        }
+                    }
+
                     if let Err(e) = apply_vibrancy(
                         &window,
                         NSVisualEffectMaterial::Menu,
@@ -173,71 +254,6 @@ fn main() {
                         Some(10.0),
                     ) {
                         log::warn!("apply_vibrancy (macOS) failed: {e}");
-                    }
-
-                    // Make the NSWindow itself look right.
-                    //
-                    // `decorations: false` in tauri.conf.json gives a
-                    // borderless NSWindow, which:
-                    //   - Cocoa does NOT auto-round (only Titled windows
-                    //     get auto-rounded corners);
-                    //   - has no traffic lights (we'd have to draw our own).
-                    //
-                    // Both fix together: at runtime, OR `Titled` +
-                    // `FullSizeContentView` + the standard Closable /
-                    // Miniaturizable / Resizable masks into the window's
-                    // styleMask. That gives:
-                    //   - Cocoa's auto-rounded window corners (the OS-level
-                    //     outline, not just CSS);
-                    //   - native traffic lights at the OS-default position;
-                    //   - content extending under the title-bar region,
-                    //     since FullSizeContentView is set;
-                    // and then we hide the title chrome with
-                    // setTitlebarAppearsTransparent + hidden title text so
-                    // it reads as "no title bar — just traffic lights
-                    // floating in the corner".
-                    //
-                    // Finally, set the contentView's CALayer cornerRadius +
-                    // masksToBounds. The OS rounds the window outline, but
-                    // CSS content (and the vibrancy view) renders inside
-                    // the contentView. Without masksToBounds, that content
-                    // paints square corners INSIDE the rounded outline.
-                    // The radius (10) matches `--radius-window` in
-                    // app/src/index.css — keep them in sync.
-                    //
-                    // Reference: github.com/cloudworxx/tauri-plugin-mac-rounded-corners
-                    use cocoa::appkit::{NSWindow, NSWindowStyleMask, NSWindowTitleVisibility};
-                    use cocoa::base::{id, YES};
-                    use objc::{msg_send, sel, sel_impl};
-
-                    if let Ok(ns_window_ptr) = window.ns_window() {
-                        let ns_window = ns_window_ptr as id;
-                        if !ns_window.is_null() {
-                            unsafe {
-                                let mut mask = ns_window.styleMask();
-                                mask |= NSWindowStyleMask::NSFullSizeContentViewWindowMask;
-                                mask |= NSWindowStyleMask::NSTitledWindowMask;
-                                mask |= NSWindowStyleMask::NSClosableWindowMask;
-                                mask |= NSWindowStyleMask::NSMiniaturizableWindowMask;
-                                mask |= NSWindowStyleMask::NSResizableWindowMask;
-                                ns_window.setStyleMask_(mask);
-                                ns_window.setTitlebarAppearsTransparent_(YES);
-                                ns_window.setTitleVisibility_(
-                                    NSWindowTitleVisibility::NSWindowTitleHidden,
-                                );
-                                ns_window.setHasShadow_(YES);
-
-                                let content_view: id = ns_window.contentView();
-                                if !content_view.is_null() {
-                                    let _: () = msg_send![content_view, setWantsLayer: YES];
-                                    let layer: id = msg_send![content_view, layer];
-                                    if !layer.is_null() {
-                                        let _: () = msg_send![layer, setCornerRadius: 10.0_f64];
-                                        let _: () = msg_send![layer, setMasksToBounds: YES];
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 #[cfg(target_os = "windows")]
