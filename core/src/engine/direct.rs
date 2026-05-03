@@ -139,6 +139,12 @@ where
     /// reasoning out of the stream so it surfaces to the UI but
     /// stays out of TTS. Toggle via [`Self::with_thinking`].
     enable_thinking: bool,
+    /// Strip parenthesised `(...)` emotion cues from each LLM
+    /// sentence before TTS / handler / broadcast see it. Each tag
+    /// re-emits as `EngineEvent::EmotionCue`. Default `false`
+    /// preserves the historical pass-through behaviour. Toggle via
+    /// [`Self::with_emotion_cues`].
+    parse_emotion_cues: bool,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -167,6 +173,7 @@ where
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
             enable_thinking: false,
+            parse_emotion_cues: false,
         }
     }
 
@@ -176,6 +183,18 @@ where
     /// [`crate::inference::traits::GenerationRequest::enable_thinking`].
     pub fn with_thinking(mut self, enable: bool) -> Self {
         self.enable_thinking = enable;
+        self
+    }
+
+    /// Strip parenthesised `(...)` emotion cues from each LLM
+    /// sentence before it reaches TTS, the `AgentHandler`, and the
+    /// broadcast `LlmSentence`. Each parsed tag is re-broadcast as
+    /// [`crate::event::EngineEvent::EmotionCue`] so an avatar
+    /// frontend (`voxpett`-style) can drive expressions off cues
+    /// without the TTS reading "open paren sigh close paren" aloud.
+    /// Default `false` (cues pass through unchanged).
+    pub fn with_emotion_cues(mut self, enable: bool) -> Self {
+        self.parse_emotion_cues = enable;
         self
     }
 
@@ -622,6 +641,7 @@ where
             broadcast_tx: broadcast_tx.clone(),
             synth_tx,
             handler,
+            parse_emotion_cues: self.parse_emotion_cues,
         });
 
         // --- Thinking-sound orchestrator ---------------------------

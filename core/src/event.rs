@@ -184,6 +184,18 @@ pub enum EngineEvent {
         turn_id: u64,
         reason: FinishReason,
     },
+    /// Non-verbal emotion / action cue extracted from an LLM
+    /// sentence by the engine's cue parser, when
+    /// `with_emotion_cues(true)` is set on the builder. Each
+    /// `(...)` tag in the sentence becomes one event; the cleaned
+    /// sentence (cues removed) is what reaches TTS and surfaces in
+    /// `LlmSentence`. Frontends drive avatar / orb expressions off
+    /// these.
+    EmotionCue {
+        tag: String,
+        turn_id: u64,
+        at: Timestamp,
+    },
     TurnMetrics(TurnMetrics),
 
     // ---- TTS / Playback ------------------------------------------
@@ -666,6 +678,11 @@ mod serde_tests {
                 at: Instant::now().into(),
             },
             EngineEvent::TtsSentenceCompleted {
+                turn_id: 1,
+                at: Instant::now().into(),
+            },
+            EngineEvent::EmotionCue {
+                tag: "sigh".into(),
                 turn_id: 1,
                 at: Instant::now().into(),
             },

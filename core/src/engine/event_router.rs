@@ -32,6 +32,7 @@
 //! no handler hook fires, broadcast still goes out via the tail
 //! `broadcast_tx.send`. No engine-specific hook is needed here.
 
+use crate::engine::cue_parser;
 use crate::engine::handler::AgentHandler;
 use crate::engine::pipeline::direct::PipelineEvent;
 use crate::engine::synth_worker::SynthRequest;
@@ -46,6 +47,13 @@ pub(crate) struct EventRouterConfig<H: AgentHandler> {
     pub(crate) broadcast_tx: broadcast::Sender<EngineEvent>,
     pub(crate) synth_tx: mpsc::Sender<SynthRequest>,
     pub(crate) handler: H,
+    /// When `true`, parenthesised `(...)` emotion / action tags are
+    /// stripped from each `LlmSentence` before it reaches TTS / the
+    /// handler / the broadcast `LlmSentence`, and re-broadcast as
+    /// `EngineEvent::EmotionCue` events. Default `false` preserves
+    /// the historical pass-through behaviour. See
+    /// `EngineBuilder::with_emotion_cues`.
+    pub(crate) parse_emotion_cues: bool,
 }
 
 /// Spawn the event router task. Returns the join handle so the engine
@@ -56,10 +64,32 @@ pub(crate) fn spawn<H: AgentHandler>(cfg: EventRouterConfig<H>) -> JoinHandle<()
         broadcast_tx,
         synth_tx,
         mut handler,
+        parse_emotion_cues,
     } = cfg;
 
     tokio::spawn(async move {
-        while let Some(ev) = event_rx.recv().await {
+        while let Some(mut ev) = event_rx.recv().await {
+            // Pre-pass: strip emotion cues out of an LlmSentence
+            // before any downstream consumer sees the text. Done
+            // here (in the shared router) rather than at synth_tx
+            // alone so the broadcast `LlmSentence` and the handler
+            // hook see the cleaned text too — otherwise UI chat
+            // bubbles would render `(sigh)` markers while the bot
+            // speaks the cleaned version, a visible mismatch.
+            if parse_emotion_cues {
+                if let PipelineEvent::LlmSentence { text, turn_id, at } = &mut ev {
+                    let (cues, cleaned) = cue_parser::split_cues(text);
+                    for tag in cues {
+                        let _ = broadcast_tx.send(EngineEvent::EmotionCue {
+                            tag,
+                            turn_id: *turn_id,
+                            at: (*at).into(),
+                        });
+                    }
+                    *text = cleaned;
+                }
+            }
+
             // Mirror the LlmSentence text into a SynthRequest before
             // we move `text` into broadcast/handler dispatch below.
             //

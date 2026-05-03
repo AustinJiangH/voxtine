@@ -58,6 +58,10 @@ where
     /// the engine unification refactor wires both engines through the
     /// shared `engine::voice_ux::thinking_sound::setup` helper.
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
+    /// Strip parenthesised `(...)` emotion cues from each LLM
+    /// sentence before TTS / handler / broadcast see it. Symmetric
+    /// with `EngineBuilder::parse_emotion_cues` in Direct mode.
+    parse_emotion_cues: bool,
 }
 
 impl<V, S, B, T> BrainEngineBuilder<V, S, B, T>
@@ -79,6 +83,7 @@ where
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
+            parse_emotion_cues: false,
         }
     }
 
@@ -138,6 +143,16 @@ where
         thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
     ) -> Self {
         self.thinking_sound = thinking_sound;
+        self
+    }
+
+    /// Strip parenthesised `(...)` emotion cues from each LLM
+    /// sentence before it reaches TTS, the `AgentHandler`, and the
+    /// broadcast `LlmSentence`. Each parsed tag is re-broadcast as
+    /// [`crate::event::EngineEvent::EmotionCue`]. Symmetric with
+    /// `EngineBuilder::with_emotion_cues` in Direct mode.
+    pub fn with_emotion_cues(mut self, enable: bool) -> Self {
+        self.parse_emotion_cues = enable;
         self
     }
 
@@ -283,6 +298,7 @@ where
             broadcast_tx: broadcast_tx.clone(),
             synth_tx,
             handler,
+            parse_emotion_cues: self.parse_emotion_cues,
         });
 
         // --- Thinking-sound orchestrator ---------------------------

@@ -37,6 +37,7 @@
 //! separately — that's the divergence pattern Phases A–D unwound.
 
 pub mod agent;
+pub(crate) mod cue_parser;
 pub mod direct;
 pub(crate) mod event_router;
 pub(crate) mod handler;
