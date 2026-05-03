@@ -12,12 +12,10 @@
 //     2's cross-platform chrome story is uneven, so we draw our own.
 //
 // Surface strategy:
-//   - The `.app-surface` wrapper carries a translucent fill (~40%
-//     light / ~55% dark, see index.css `--color-surface-base`). The
-//     OS vibrancy material renders BEHIND that fill — visible at
-//     ~50% strength. Without the fill, text contrast against an
-//     arbitrary desktop blur is unreliable; with too much fill, the
-//     vibrancy doesn't show. This is the balance.
+//   - Sidebar carries a heavily translucent fill via
+//     `--color-sidebar-surface`, so OS-level vibrancy dominates the
+//     left column. Main pane is fully opaque (`--color-background`)
+//     so content has consistent contrast.
 //   - The `.window-bg` div is a fallback gradient — only used when
 //     `prefers-reduced-transparency` is on (vibrancy disabled).
 //

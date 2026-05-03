@@ -320,27 +320,11 @@ body,
  * separator.
  * ============================================================ */
 @layer components {
-  .app-surface {
-    background-color: var(--color-surface-base);
-  }
-  .app-elevated {
-    background-color: var(--color-surface-elevated);
-  }
-
-  /* List-row interaction styles — Codex's nav, command palette,
-   * and dropdown items all share these. */
-  .row-hover:hover {
-    background-color: var(--color-surface-hover);
-  }
-  .row-active {
-    background-color: var(--color-surface-active);
-  }
-
-  /* Inner-panel glass utilities — kept for back-compat with
-   * pages built before this remake (TalkPage cards, modals,
-   * etc.). Lighter blur than the prior macOS 26 design because
-   * the OS-level vibrancy now does the heavy lifting; these
-   * sit on top as a second-tier elevation. The reduced-
+  /* Inner-panel glass utilities — second-tier elevation that
+   * sits on top of the OS-level vibrancy material. Used by
+   * Modal (ModalShell), Sidebar pre-Codex pages, and a few
+   * inline cards. Lighter blur than the source material since
+   * vibrancy is doing the heavy lifting. The reduced-
    * transparency rule below collapses them to opaque. */
   .glass {
     background-color: var(--color-surface-base);
@@ -454,8 +438,6 @@ body,
  * raw desktop pixels.
  * ============================================================ */
 @media (prefers-reduced-transparency) {
-  .app-surface,
-  .app-elevated,
   .glass,
   .glass-1,
   .glass-2 {

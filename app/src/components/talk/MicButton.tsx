@@ -11,7 +11,7 @@ import { MicIcon, StopIcon } from "../ui/icons";
 // derives from this object.
 const MIC_STATES = {
   uninitialized: {
-    label: "Initialize first",
+    label: "Getting ready…",
     buttonClass:
       "bg-[var(--color-surface-1)] text-[var(--color-text-tertiary)] border-[var(--color-hairline)]",
   },
@@ -21,7 +21,7 @@ const MIC_STATES = {
       "bg-[var(--color-surface-1)] text-[var(--color-text-tertiary)] border-[var(--color-hairline)]",
   },
   ready: {
-    label: "Tap to start",
+    label: "Tap the mic to talk",
     buttonClass:
       "bg-[var(--color-accent)] text-white border-transparent shadow-[inset_0_1px_0_rgba(255,255,255,0.3),var(--shadow-orb)] hover:bg-[var(--color-accent-hover)]",
   },
@@ -41,7 +41,7 @@ const MIC_STATES = {
       "bg-[var(--color-accent)] text-white border-transparent",
   },
   error: {
-    label: "Engine error",
+    label: "Something went wrong",
     buttonClass: "bg-[var(--color-danger)] text-white border-transparent",
   },
 } as const;
