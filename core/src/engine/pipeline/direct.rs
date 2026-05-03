@@ -145,6 +145,17 @@ pub enum PipelineEvent {
         at: Instant,
         turn_id: u64,
     },
+    /// Reasoning content from the LLM's `<think>...</think>` block.
+    /// Only emitted when the request had `enable_thinking: true`.
+    /// Goes to the UI in a separate chat bubble; never reaches TTS
+    /// (the synth worker filters this out — and the LLM runtime
+    /// doesn't run reasoning content through the sentence
+    /// accumulator that the TTS pipeline subscribes to anyway).
+    LlmThinkingDelta {
+        text: String,
+        at: Instant,
+        turn_id: u64,
+    },
     /// LLM emitted a tool call request. Subscribers (typically the
     /// agent handler) are expected to dispatch the tool and re-launch
     /// generation with the result appended as `Message::tool(...)`.
@@ -227,6 +238,12 @@ where
     /// `None` = unbounded; the caller is responsible for staying inside
     /// the model's context window.
     history_limit: Option<usize>,
+    /// Forward to every `GenerationRequest` we hand the LLM. False
+    /// (default) appends the suppression marker to skip
+    /// reasoning-mode entirely on capable models. True lets the
+    /// model emit `<think>...</think>` content; the runtime parses
+    /// it out so it surfaces to the UI without going to TTS.
+    enable_thinking: bool,
     /// Whether the conversation is currently active. When false, audio
     /// frames are drained (so the cpal channel doesn't backpressure)
     /// but VAD / STT / LLM / TTS work is skipped entirely. Defaults to
@@ -263,9 +280,18 @@ where
             sampling: SamplingParams::default(),
             history: Arc::new(StdMutex::new(Vec::new())),
             history_limit: None,
+            enable_thinking: false,
             conversation_active: true,
             conv_rx: None,
         }
+    }
+
+    /// Forward `enable_thinking` to every `GenerationRequest` this
+    /// pipeline produces. Default `false`. See
+    /// `GenerationRequest::enable_thinking` for what changes.
+    pub fn with_thinking(mut self, enable: bool) -> Self {
+        self.enable_thinking = enable;
+        self
     }
 
     /// Wire a conversation control channel. The engine builder calls
@@ -588,6 +614,7 @@ where
                             self.sampling.clone(),
                             self.history.clone(),
                             self.history_limit,
+                            self.enable_thinking,
                             self.transcription.bot_response_in_flight(),
                         )
                         .await?;
@@ -608,6 +635,7 @@ where
                         self.sampling.clone(),
                         self.history.clone(),
                         self.history_limit,
+                        self.enable_thinking,
                         self.transcription.bot_response_in_flight(),
                     )
                     .await?;
@@ -680,6 +708,7 @@ where
             self.sampling.clone(),
             user_message.clone(),
             self.current_tool_defs(),
+            self.enable_thinking,
         );
 
         let mut llm = self.llm.lock().await;
@@ -761,6 +790,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
     sampling: SamplingParams,
     history: Arc<StdMutex<Vec<Message>>>,
     history_limit: Option<usize>,
+    enable_thinking: bool,
     bot_response_in_flight: Arc<AtomicBool>,
 ) -> Result<()> {
     let turn_id = barge.reset_for_new_generation();
@@ -785,6 +815,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
         sampling,
         user_message.clone(),
         tools.clone(),
+        enable_thinking,
     );
     let (initial_tx, initial_rx) = mpsc::channel::<LlmEvent>(32);
     {
@@ -885,6 +916,21 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                         PipelineEvent::LlmToolCall {
                             call,
                             at: Instant::now(),
+                            turn_id,
+                        }
+                    }
+                    LlmEvent::ThinkingDelta(t) => {
+                        // Reasoning content. Forwarded to the UI for
+                        // rendering in a separate bubble; deliberately
+                        // NOT appended to `assistant_text_so_far`
+                        // (which becomes the assistant message
+                        // committed to history) and NOT counted as
+                        // first-token / first-sentence (those gate
+                        // the user-perceived response). Reasoning is
+                        // a UI-only side channel.
+                        PipelineEvent::LlmThinkingDelta {
+                            text: t.text,
+                            at: t.emitted_at,
                             turn_id,
                         }
                     }
@@ -1067,6 +1113,7 @@ fn build_request_with_history(
     sampling: SamplingParams,
     user_message: Message,
     tools: Vec<crate::inference::traits::ToolDef>,
+    enable_thinking: bool,
 ) -> GenerationRequest {
     let mut messages = {
         let h = history.lock().unwrap();
@@ -1086,6 +1133,7 @@ fn build_request_with_history(
         max_tokens: None,
         stop: Vec::new(),
         tools,
+        enable_thinking,
     }
 }
 
@@ -1142,6 +1190,7 @@ fn build_continuation_request_with_segments(
         max_tokens: template.max_tokens,
         stop: template.stop.clone(),
         tools: template.tools.clone(),
+        enable_thinking: template.enable_thinking,
     }
 }
 
@@ -1633,6 +1682,11 @@ fn to_pipe_event(event: LlmEvent, turn_id: u64) -> Option<PipelineEvent> {
         LlmEvent::ToolCall(call) => Some(PipelineEvent::LlmToolCall {
             call,
             at: Instant::now(),
+            turn_id,
+        }),
+        LlmEvent::ThinkingDelta(t) => Some(PipelineEvent::LlmThinkingDelta {
+            text: t.text,
+            at: t.emitted_at,
             turn_id,
         }),
         // PromptProcessed is pipeline-internal metadata — captured into
@@ -2618,6 +2672,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("u2".to_string()),
             Vec::new(),
+            false,
         );
         assert_eq!(req.system_prompt.as_deref(), Some("system"));
         assert_eq!(req.messages.len(), 3);
@@ -2645,6 +2700,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("u3".to_string()),
             Vec::new(),
+            false,
         );
         // 4 historical + 1 new = 5; capped to 2 keeps the last 2.
         assert_eq!(req.messages.len(), 2);
@@ -2679,6 +2735,7 @@ mod tests {
             SamplingParams::default(),
             Message::user("hi".to_string()),
             tools.clone(),
+            false,
         );
         assert_eq!(
             req.tools.len(),

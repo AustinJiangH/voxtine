@@ -186,7 +186,7 @@ mcp = ["serde", "dep:rmcp", "dep:schemars", "dep:async-trait"]
 #
 # Default off — pure-Rust consumers using the `EngineEvent` enum
 # directly don't pay for serde monomorphisation.
-serde = ["dep:serde", "dep:serde_json"]
+serde = ["dep:serde", "dep:serde_json", "dep:toml"]
 
 # The full-pipeline demo needs all three real backends. Declaring it
 # as `required-features` means `cargo run --example talking_demo`
@@ -291,6 +291,10 @@ rusqlite = { version = "0.31", optional = true, features = ["bundled"] }
 # `McpServerSettings` (de)serialisation when settings persistence lands.
 rmcp = { version = "1.5", optional = true, features = ["client", "transport-child-process"] }
 serde = { workspace = true, optional = true }
+# `toml` powers the embedded `model_catalog.toml` parser. Pulled in
+# alongside `serde` because the catalog defines `Serialize` /
+# `Deserialize` types — there's no useful catalog without serde.
+toml = { version = "0.8", default-features = false, features = ["parse"], optional = true }
 schemars = { version = "0.8", optional = true }
 # `async_trait` is used on the `McpClient` trait so our own mock
 # implementations + the real `RmcpClient` can share one vtable. Pulled

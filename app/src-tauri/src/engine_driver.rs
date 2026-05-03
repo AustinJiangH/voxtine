@@ -323,19 +323,36 @@ async fn build_and_install<R: tauri::Runtime>(
     let active_voice = resolve_active_voice(&settings);
 
     push!("Configuring backends", 15);
-    let core_settings = build_engine_settings(&paths, active_voice);
+    // Developer escape hatches. Settings file is the source of truth;
+    // the historical env vars (`VOIXTIN_DISABLE_VPIO`,
+    // `VOIXTIN_DISABLE_COREML`) still override when set so existing
+    // CLI workflows / test scripts keep working without code change.
+    let disable_vpio = env_truthy("VOIXTIN_DISABLE_VPIO")
+        .unwrap_or(settings.advanced.disable_vpio);
+    let disable_coreml = env_truthy("VOIXTIN_DISABLE_COREML")
+        .unwrap_or(settings.advanced.disable_coreml);
+    let core_settings =
+        build_engine_settings(&paths, active_voice, disable_coreml, &settings.models)?;
 
     push!("Loading models (5–15s on cold cache)", 30);
     let mut builder = core_settings
         .build_direct()
         .map_err(|e| format!("build_direct: {e:#}"))?
-        .auto_audio_io()
+        .auto_audio_io(disable_vpio)
         .map_err(|e| format!("auto_audio_io: {e:#}"))?
         .with_manual_start();
 
     if let Some(prompt) = config.system_prompt.as_deref().filter(|s| !s.is_empty()) {
         builder = builder.with_system_prompt(prompt);
     }
+    // Thinking-mode toggle. Precedence: per-call `config` override
+    // beats the persisted `settings.engine.thinking_enabled`. Default
+    // is false (suppress reasoning blocks for low-latency turns).
+    let thinking_enabled = config
+        .thinking_enabled
+        .unwrap_or(settings.engine.thinking_enabled);
+    builder = builder.with_thinking(thinking_enabled);
+    log::info!("engine: thinking_enabled={thinking_enabled}");
     if let Some(text) = config
         .greeting
         .as_deref()
@@ -763,7 +780,36 @@ fn resolve_active_voice(
     })
 }
 
-fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice>) -> Settings {
+/// Read a "yes/no" env var the way the engine used to interpret
+/// `VOIXTIN_DISABLE_*` flags: `1` / `true` / `yes` / `on`
+/// (case-insensitive) → `Some(true)`; `0` / `false` / `no` / `off` /
+/// empty → `Some(false)`; unset → `None`. Returning `Option<bool>`
+/// (rather than `bool`) lets the caller distinguish "env explicitly
+/// said off" from "no env override" — only the latter falls back to
+/// the persisted setting.
+fn env_truthy(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        other => {
+            log::warn!(
+                "engine: ignoring unrecognised value for env {key}={other:?}; \
+                 using persisted setting"
+            );
+            None
+        }
+    }
+}
+
+fn build_engine_settings(
+    paths: &ResolvedPaths,
+    active_voice: Option<ActiveVoice>,
+    disable_coreml: bool,
+    models: &crate::settings::ModelSettings,
+) -> Result<Settings, String> {
     let vad = VadSettings::Silero {
         model: Some(paths.vad_file.clone()),
         sample_rate: 16_000,
@@ -813,6 +859,7 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
             use_gpu: cfg!(target_os = "macos"),
             initial_prompt: None,
             intra_op_threads: None,
+            disable_coreml,
         }
     };
     // GPU layer offload. 99 is "offload everything llama.cpp can"; on
@@ -843,114 +890,391 @@ fn build_engine_settings(paths: &ResolvedPaths, active_voice: Option<ActiveVoice
         threads: 0,
     };
     // TTS choice precedence:
-    //   1. Active voice with a Chatterbox reference  → Chatterbox
-    //   2. Active voice that's Kokoro / Sine         → that engine
-    //   3. Kokoro model exists in cache              → Kokoro
-    //   4. Otherwise                                 → Piper
+    //   1. `models.tts_engine` (the Models page's primary control)
+    //      maps to a concrete TtsSettings variant. Cloning engines
+    //      (Chatterbox / ChatterboxMtl / Qwen3-TTS) additionally
+    //      consult `active_voice` to pick a reference recording.
+    //   2. Empty `tts_engine` (legacy / pre-existing settings) falls
+    //      back to the active-voice-driven ladder so users who never
+    //      visited the Models page keep their old behaviour.
+    //   3. Final fallback: Kokoro if its model is cached, else Piper.
     //
-    // The caller handles the "voice failed to load" case by passing
-    // `active_voice = None`, so we don't need fallback branches here
-    // for missing reference WAVs — by the time we see Some(active)
-    // with `engine = Chatterbox`, the reference is loaded.
-    let tts = match active_voice {
-        Some(ActiveVoice {
-            engine: crate::voices::VoiceEngineKind::Chatterbox,
-            reference: Some(vref),
-            ..
-        }) => TtsSettings::Chatterbox {
-            // model_dir = None → resolver falls through to
-            // `ModelsSettings::tts_chatterbox` ("chatterbox-turbo-ONNX").
-            model_dir: None,
-            voice_reference: Some(vref),
-            repetition_penalty: 1.2,
-            max_new_tokens: 1000,
-            max_phrase_chars: voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None,
-        },
-        Some(ActiveVoice {
-            engine: crate::voices::VoiceEngineKind::ChatterboxMultilingual,
-            reference: Some(vref),
-            language,
-            ..
-        }) => TtsSettings::ChatterboxMultilingual {
-            // model_dir = None → resolver falls through to
-            // `ModelsSettings::tts_chatterbox_mtl` ("chatterbox-multilingual-ONNX").
-            model_dir: None,
-            voice_reference: Some(vref),
-            language: language.unwrap_or_else(|| "en".to_string()),
-            max_new_tokens: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
-            repetition_penalty: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
-            max_phrase_chars: voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None,
-        },
-        Some(ActiveVoice {
-            engine: crate::voices::VoiceEngineKind::Qwen3Tts,
-            reference: Some(vref),
-            language,
-            ..
-        }) => TtsSettings::Qwen3Tts {
-            // model_dir = None → resolver falls through to
-            // `ModelsSettings::tts_qwen3_tts` ("qwen3-tts-streaming-onnx").
-            model_dir: None,
-            voice_reference: Some(vref),
-            language: language.unwrap_or_else(|| "en".to_string()),
-            max_new_tokens: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
-            repetition_penalty: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
-            max_phrase_chars: voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None,
-        },
-        Some(ActiveVoice {
-            engine: crate::voices::VoiceEngineKind::Kokoro,
-            ..
-        }) => TtsSettings::Kokoro {
-            model: Some(paths.kokoro_model.clone()),
-            voices_dir: None,
-            voice: None,
-            speed: 1.0,
-            british_english: false,
-            max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
-            intra_op_threads: None,
-        },
-        Some(ActiveVoice {
-            engine: crate::voices::VoiceEngineKind::Sine,
-            ..
-        }) => TtsSettings::Sine { sample_rate: 48_000 },
-        // Chatterbox engine selected but reference failed to load —
-        // shouldn't happen because `resolve_active_voice` returns
-        // None in that case, but the type system can't prove it; fall
-        // through to the default ladder.
-        Some(_) | None => {
-            if paths.kokoro_model.exists() {
-                TtsSettings::Kokoro {
-                    model: Some(paths.kokoro_model.clone()),
-                    voices_dir: None,
-                    voice: None,
-                    speed: 1.0,
-                    british_english: false,
-                    max_phrase_chars: voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
-                    intra_op_threads: None,
-                }
-            } else {
-                TtsSettings::Piper {
-                    model: Some(paths.piper_voice.clone()),
-                    voice: None,
-                    length_scale: 1.0,
-                    noise_scale: 0.667,
-                    noise_w: 0.8,
-                }
-            }
-        }
-    };
+    // Important: the Models page sets `tts_engine` directly, so a
+    // user who picks Chatterbox there expects the engine to honour
+    // that pick — not silently fall back to the Voices-page choice.
+    // That mismatch was why Chatterbox would "show Active" but the
+    // engine would still load Kokoro until app restart.
+    let tts = build_tts_settings(paths, active_voice, &models.tts_engine)?;
 
     let models = ModelsSettings {
         cache_dir: paths.models_root.clone(),
         ..ModelsSettings::default()
     };
 
-    Settings::new()
+    Ok(Settings::new()
         .with_vad(vad)
         .with_stt(stt)
         .with_llm(llm)
         .with_tts(tts)
-        .with_models(models)
+        .with_models(models))
+}
+
+/// Resolve the engine's `TtsSettings` from the Models-page choice
+/// (`tts_engine` string) plus the optional active voice (which
+/// supplies a reference recording for cloning engines).
+///
+/// Behaviour:
+/// * `tts_engine == "kokoro"` / `"piper"` → that engine, ignoring
+///   `active_voice` (those backends don't take a voice ref).
+/// * `tts_engine == "chatterbox"` / `"chatterbox_multilingual"` /
+///   `"qwen3_tts"` → matching cloning engine. If `active_voice`
+///   matches, use its reference. Otherwise return an error: the
+///   silent fallback to Kokoro that used to live here was the same
+///   "looks Active but isn't" trap we already fixed elsewhere on
+///   this branch. Surfacing as `EngineStatus::Error` lets the UI
+///   render an actionable message ("pick a voice on the Voices
+///   page") instead of leaving the user staring at Kokoro audio
+///   while the log file silently scolds them.
+/// * Empty `tts_engine` → preserves the legacy active-voice-driven
+///   ladder for users who haven't touched the Models page.
+fn build_tts_settings(
+    paths: &ResolvedPaths,
+    active_voice: Option<ActiveVoice>,
+    tts_engine: &str,
+) -> Result<TtsSettings, String> {
+    use crate::voices::VoiceEngineKind;
+    // One-line trace of the inputs so we can tell, from the log
+    // alone, whether a Kokoro-load happened because the user picked
+    // it, because tts_engine was empty (legacy), or because of a
+    // cloning-engine fallback (warning would print just below).
+    log::info!(
+        "engine: TTS routing — tts_engine={:?}, active_voice_engine={:?}, has_reference={}",
+        tts_engine,
+        active_voice.as_ref().map(|v| format!("{:?}", v.engine)),
+        active_voice.as_ref().map(|v| v.reference.is_some()).unwrap_or(false),
+    );
+    match tts_engine.trim() {
+        "kokoro" => Ok(kokoro_tts(paths)),
+        "piper" => Ok(piper_tts(paths)),
+        "chatterbox" => match active_voice {
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::Chatterbox,
+                reference: Some(vref),
+                ..
+            }) => Ok(TtsSettings::Chatterbox {
+                model_dir: None,
+                voice_reference: Some(vref),
+                repetition_penalty: 1.2,
+                max_new_tokens: 1000,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            }),
+            _ => Err(missing_voice_msg("Chatterbox")),
+        },
+        "chatterbox_multilingual" => match active_voice {
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::ChatterboxMultilingual,
+                reference: Some(vref),
+                language,
+                ..
+            }) => Ok(TtsSettings::ChatterboxMultilingual {
+                model_dir: None,
+                voice_reference: Some(vref),
+                language: language.unwrap_or_else(|| "en".to_string()),
+                max_new_tokens:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+                repetition_penalty:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            }),
+            _ => Err(missing_voice_msg("Chatterbox Multilingual")),
+        },
+        "qwen3_tts" => match active_voice {
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::Qwen3Tts,
+                reference: Some(vref),
+                language,
+                ..
+            }) => Ok(TtsSettings::Qwen3Tts {
+                model_dir: None,
+                voice_reference: Some(vref),
+                language: language.unwrap_or_else(|| "en".to_string()),
+                max_new_tokens:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+                repetition_penalty:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            }),
+            _ => Err(missing_voice_msg("Qwen3-TTS")),
+        },
+        // Empty / unrecognised: legacy path. The active voice picks
+        // the engine; if there's no voice or it's the Kokoro/Sine
+        // kind, we land at the disk-presence fallback.
+        _ => Ok(match active_voice {
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::Chatterbox,
+                reference: Some(vref),
+                ..
+            }) => TtsSettings::Chatterbox {
+                model_dir: None,
+                voice_reference: Some(vref),
+                repetition_penalty: 1.2,
+                max_new_tokens: 1000,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            },
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::ChatterboxMultilingual,
+                reference: Some(vref),
+                language,
+                ..
+            }) => TtsSettings::ChatterboxMultilingual {
+                model_dir: None,
+                voice_reference: Some(vref),
+                language: language.unwrap_or_else(|| "en".to_string()),
+                max_new_tokens:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+                repetition_penalty:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            },
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::Qwen3Tts,
+                reference: Some(vref),
+                language,
+                ..
+            }) => TtsSettings::Qwen3Tts {
+                model_dir: None,
+                voice_reference: Some(vref),
+                language: language.unwrap_or_else(|| "en".to_string()),
+                max_new_tokens:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+                repetition_penalty:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+                max_phrase_chars:
+                    voixtin_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
+                intra_op_threads: None,
+            },
+            Some(ActiveVoice {
+                engine: VoiceEngineKind::Sine, ..
+            }) => TtsSettings::Sine { sample_rate: 48_000 },
+            _ => {
+                if paths.kokoro_model.exists() {
+                    kokoro_tts(paths)
+                } else {
+                    piper_tts(paths)
+                }
+            }
+        }),
+    }
+}
+
+/// User-facing message for the cloning-engine-without-voice case.
+/// Names the specific engine the user picked, points at the fix
+/// (Voices page), and avoids implementation jargon. Surfaced via
+/// `EngineStatus::Error` so the UI can render it.
+fn missing_voice_msg(engine_label: &str) -> String {
+    format!(
+        "{engine_label} needs a reference voice to synthesise. \
+         Open the Voices page, pick {engine_label} from the engine \
+         dropdown, then click Use on a voice (or add one with the \
+         buttons on the right)."
+    )
+}
+
+fn kokoro_tts(paths: &ResolvedPaths) -> TtsSettings {
+    TtsSettings::Kokoro {
+        model: Some(paths.kokoro_model.clone()),
+        voices_dir: None,
+        voice: None,
+        speed: 1.0,
+        british_english: false,
+        max_phrase_chars:
+            voixtin_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+        intra_op_threads: None,
+    }
+}
+
+fn piper_tts(paths: &ResolvedPaths) -> TtsSettings {
+    TtsSettings::Piper {
+        model: Some(paths.piper_voice.clone()),
+        voice: None,
+        length_scale: 1.0,
+        noise_scale: 0.667,
+        noise_w: 0.8,
+    }
+}
+
+#[cfg(test)]
+mod tts_routing_tests {
+    //! Routing-table coverage for [`build_tts_settings`]. The
+    //! function fans out across `tts_engine` strings × active-voice
+    //! kinds, with cloning engines erroring on missing-voice and
+    //! the empty-engine path falling back through a small ladder.
+    //! Pin every cell so a future regression has to rewrite the
+    //! test rather than slip through silently.
+
+    use super::*;
+    use crate::voices::VoiceEngineKind;
+    use std::path::PathBuf;
+    use voixtin_core::inference::voice::VoiceReference;
+    use voixtin_core::settings::TtsSettings;
+
+    fn fake_paths() -> ResolvedPaths {
+        ResolvedPaths {
+            models_root: PathBuf::from("/tmp/voixtin-test"),
+            stt_whisper: PathBuf::from("/tmp/voixtin-test/whisper.bin"),
+            vad_file: PathBuf::from("/tmp/voixtin-test/silero.onnx"),
+            llm_file: PathBuf::from("/tmp/voixtin-test/llm.gguf"),
+            piper_voice: PathBuf::from("/tmp/voixtin-test/piper/voice.onnx"),
+            kokoro_model: PathBuf::from("/tmp/voixtin-test/kokoro.onnx"),
+        }
+    }
+
+    fn fake_voice(engine: VoiceEngineKind, with_ref: bool) -> ActiveVoice {
+        ActiveVoice {
+            engine,
+            reference: if with_ref {
+                Some(VoiceReference::from_pcm(vec![0.0; 24_000], 24_000, ""))
+            } else {
+                None
+            },
+            name: "test".into(),
+            language: Some("en".into()),
+        }
+    }
+
+    #[test]
+    fn kokoro_engine_routes_to_kokoro_regardless_of_voice() {
+        let p = fake_paths();
+        // No voice
+        let r = build_tts_settings(&p, None, "kokoro").expect("kokoro: None ok");
+        assert!(matches!(r, TtsSettings::Kokoro { .. }));
+        // Chatterbox voice present — still ignored, kokoro doesn't
+        // take a reference.
+        let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
+        let r = build_tts_settings(&p, v, "kokoro").expect("kokoro: vref ignored");
+        assert!(matches!(r, TtsSettings::Kokoro { .. }));
+    }
+
+    #[test]
+    fn piper_engine_routes_to_piper_regardless_of_voice() {
+        let p = fake_paths();
+        let r = build_tts_settings(&p, None, "piper").expect("piper: None ok");
+        assert!(matches!(r, TtsSettings::Piper { .. }));
+    }
+
+    #[test]
+    fn chatterbox_with_matching_voice_and_reference_routes_to_chatterbox() {
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
+        let r = build_tts_settings(&p, v, "chatterbox").expect("chatterbox happy path");
+        assert!(matches!(r, TtsSettings::Chatterbox { .. }));
+    }
+
+    #[test]
+    fn chatterbox_with_no_voice_errors_with_actionable_message() {
+        let p = fake_paths();
+        let err = build_tts_settings(&p, None, "chatterbox")
+            .expect_err("chatterbox without voice should error");
+        // Don't pin the wording too tightly, but it should name
+        // the engine and the Voices page so the UI can render
+        // something useful.
+        assert!(err.contains("Chatterbox"), "missing engine name: {err}");
+        assert!(err.contains("Voices"), "missing fix pointer: {err}");
+    }
+
+    #[test]
+    fn chatterbox_with_wrong_engine_voice_still_errors() {
+        // User has a Multilingual voice active but picked the
+        // Turbo engine in the dropdown — should error, not silently
+        // route to the wrong engine.
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::ChatterboxMultilingual, true));
+        assert!(build_tts_settings(&p, v, "chatterbox").is_err());
+    }
+
+    #[test]
+    fn chatterbox_with_voice_lacking_reference_errors() {
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Chatterbox, false));
+        assert!(build_tts_settings(&p, v, "chatterbox").is_err());
+    }
+
+    #[test]
+    fn chatterbox_multilingual_happy_and_error_paths() {
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::ChatterboxMultilingual, true));
+        assert!(matches!(
+            build_tts_settings(&p, v, "chatterbox_multilingual").unwrap(),
+            TtsSettings::ChatterboxMultilingual { .. }
+        ));
+        assert!(build_tts_settings(&p, None, "chatterbox_multilingual").is_err());
+    }
+
+    #[test]
+    fn qwen3_tts_happy_and_error_paths() {
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Qwen3Tts, true));
+        assert!(matches!(
+            build_tts_settings(&p, v, "qwen3_tts").unwrap(),
+            TtsSettings::Qwen3Tts { .. }
+        ));
+        assert!(build_tts_settings(&p, None, "qwen3_tts").is_err());
+    }
+
+    #[test]
+    fn empty_engine_with_chatterbox_voice_routes_to_chatterbox() {
+        // Legacy ladder: no `tts_engine` set → active voice picks.
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
+        assert!(matches!(
+            build_tts_settings(&p, v, "").unwrap(),
+            TtsSettings::Chatterbox { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_engine_with_no_voice_falls_back_to_piper_when_kokoro_absent() {
+        // The disk-presence fallback at the bottom of the legacy
+        // ladder picks Kokoro when its model exists, else Piper.
+        // Our fake paths point at a non-existent kokoro model, so
+        // we land at Piper.
+        let p = fake_paths();
+        assert!(matches!(
+            build_tts_settings(&p, None, "").unwrap(),
+            TtsSettings::Piper { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_engine_sine_voice_routes_to_sine() {
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Sine, false));
+        assert!(matches!(
+            build_tts_settings(&p, v, "").unwrap(),
+            TtsSettings::Sine { .. }
+        ));
+    }
+
+    #[test]
+    fn unrecognised_engine_string_takes_legacy_path() {
+        // Any non-empty string we don't recognise drops to the
+        // active-voice ladder. Pin that — a typo shouldn't error;
+        // it should behave like "no engine set".
+        let p = fake_paths();
+        let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
+        assert!(matches!(
+            build_tts_settings(&p, v, "totally-bogus").unwrap(),
+            TtsSettings::Chatterbox { .. }
+        ));
+    }
 }

@@ -6,10 +6,11 @@
 //   │              [ MicButton ]               │
 //   └──────────────────────────────────────────┘
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import type { ConversationState } from "../../hooks/useEvents";
 import { VoicePicker } from "../voices/VoicePicker";
+import { ModalShell } from "../voices/AddVoiceModal";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
 import { ConversationLog } from "./ConversationLog";
@@ -18,8 +19,8 @@ export function TalkPage({
   onGoToModels,
 }: {
   /** App-shell hook: switches the visible page to the Models view.
-   * Used by the "models not ready" banner so the user can navigate
-   * to the Models page in one click. */
+   * Used by the missing-models dialog so the user can navigate to
+   * the Models page in one click. */
   onGoToModels?: () => void;
 } = {}) {
   // Initialization is handled at the App level (auto-fires on mount
@@ -29,11 +30,23 @@ export function TalkPage({
   const { start, end, pending } = engine;
   const { entries, partial, audioLevel, status } = conversation;
 
-  // Models-not-ready banner: visible only when the gate has probed
-  // (`ready`) AND something required is missing. We don't show it on
-  // the brief tick before the gate's first probe lands — that would
-  // flash the banner on every cold start while we're still checking.
+  // Missing-models dialog: visible only when the gate has probed
+  // (`ready`) AND something required isn't on disk. Tracked with a
+  // local "dismissed" flag so the user can close it to look around;
+  // it re-arms when the gate's `requiredAllPresent` flips back to
+  // false (e.g. they delete a model on the Models page and come
+  // back) and on initial mount.
   const modelsNotReady = modelGate.ready && !modelGate.requiredAllPresent;
+  const [dialogDismissed, setDialogDismissed] = useState(false);
+  // If the gate flips to "all present" (e.g. download completed
+  // while user was on Models page), reset the dismiss state so the
+  // dialog re-arms next time models go missing.
+  useEffect(() => {
+    if (modelGate.requiredAllPresent && dialogDismissed) {
+      setDialogDismissed(false);
+    }
+  }, [modelGate.requiredAllPresent, dialogDismissed]);
+  const showMissingModelsDialog = modelsNotReady && !dialogDismissed;
 
   const micState: MicState = useMemo(
     () => deriveMicState(status, partial),
@@ -77,28 +90,11 @@ export function TalkPage({
       <div className="absolute top-3 right-4 z-10 pointer-events-auto">
         <VoicePicker />
       </div>
-      {modelsNotReady && (
-        <div className="absolute top-3 left-4 right-32 z-10 pointer-events-auto">
-          <div className="rounded-[8px] border border-[var(--color-warn)] bg-[var(--color-warn)]/10 px-3 py-2.5 flex items-center gap-3">
-            <div className="min-w-0 flex-1">
-              <p className="m-0 text-[13px] font-medium">
-                Required models aren't downloaded yet.
-              </p>
-              <p className="m-0 mt-0.5 text-[12px] text-[var(--color-text-secondary)]">
-                The engine can't start until you download the models for
-                your chosen STT / LLM / TTS.
-              </p>
-            </div>
-            {onGoToModels && (
-              <button
-                onClick={onGoToModels}
-                className="shrink-0 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)]"
-              >
-                Open Models
-              </button>
-            )}
-          </div>
-        </div>
+      {showMissingModelsDialog && (
+        <MissingModelsDialog
+          onClose={() => setDialogDismissed(true)}
+          onGoToModels={onGoToModels}
+        />
       )}
       <ConversationLog
         entries={entries}
@@ -148,4 +144,50 @@ function deriveMicState(
       if (partial) return "listening";
       return "listening";
   }
+}
+
+/// Centered dialog shown when the user lands on Talk but at least
+/// one required model isn't downloaded. Reuses `ModalShell` for the
+/// glass styling + click-backdrop-to-close pattern that
+/// `AddVoiceModal` / `VoiceboxImportModal` already use, so the look
+/// matches the rest of the app.
+///
+/// Dismissable: the user can close to look around (Settings, etc.)
+/// even though the engine can't start. Re-arms automatically on
+/// next render if the gate is still failing — see
+/// `dialogDismissed` reset in `TalkPage`.
+function MissingModelsDialog({
+  onClose,
+  onGoToModels,
+}: {
+  onClose: () => void;
+  onGoToModels?: () => void;
+}) {
+  return (
+    <ModalShell title="Models not ready" onClose={onClose}>
+      <div className="flex flex-col gap-4">
+        <p className="m-0 text-[14px] leading-relaxed text-[var(--color-text-secondary)]">
+          The engine can't start until the models for your chosen
+          STT, LLM, and TTS are downloaded. Open the Models page to
+          pick what you want and download anything missing.
+        </p>
+        <div className="flex items-center justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="rounded-[6px] border border-[var(--color-hairline)] px-3 py-1.5 text-[12px] text-[var(--color-text-secondary)] hover:border-[var(--color-text-secondary)]"
+          >
+            Not now
+          </button>
+          {onGoToModels && (
+            <button
+              onClick={onGoToModels}
+              className="rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)]"
+            >
+              Open Models
+            </button>
+          )}
+        </div>
+      </div>
+    </ModalShell>
+  );
 }

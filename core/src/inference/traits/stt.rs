@@ -27,6 +27,13 @@ pub struct SttConfig {
     /// allocator so STT doesn't fight LLM/TTS for cores. See
     /// [[2026-04-27 Hardware Resource Orchestration]].
     pub intra_op_threads: Option<usize>,
+    /// Force the Whisper-ONNX encoder onto the CPU EP even when
+    /// `use_gpu = true`. Developer / debugging knob honoured only by
+    /// `arch-whisper-onnx` on macOS; ignored on other platforms /
+    /// backends. Used to be the `VOIXTIN_DISABLE_COREML` env var;
+    /// promoted to a typed setting so every runtime decision flows
+    /// from a `Settings` value the caller built.
+    pub disable_coreml: bool,
 }
 
 impl Default for SttConfig {
@@ -37,6 +44,7 @@ impl Default for SttConfig {
             use_gpu: false,
             initial_prompt: None,
             intra_op_threads: None,
+            disable_coreml: false,
         }
     }
 }

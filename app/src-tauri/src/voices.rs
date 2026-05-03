@@ -91,6 +91,13 @@ pub enum VoiceSource {
     /// Imported from a local Voicebox install. `profile_id` lets the
     /// UI flag duplicates if the user re-imports the same voice.
     ImportedVoicebox { profile_id: String },
+    /// Bundled with the app — written to disk on first launch from
+    /// `app/src-tauri/resources/default_voices/`. Lets users try
+    /// cloning engines (Chatterbox, etc.) without first having to
+    /// upload their own reference recording. Deleted bundled voices
+    /// stay deleted; re-seeding only happens when the voices
+    /// directory is completely empty.
+    Bundled,
 }
 
 /// Frontend-friendly summary of a Voicebox profile that's available
@@ -120,6 +127,145 @@ pub fn voice_dir(voices_root: &Path, voice_id: &str) -> PathBuf {
 ///
 /// Best-effort: a single corrupt manifest is logged and skipped, not
 /// fatal — the rest of the library should still surface.
+/// Default voice references bundled with the app, embedded into the
+/// binary at compile time so first-launch doesn't depend on network
+/// or external file paths. Each tuple is `(stable_id, name,
+/// transcript, audio_bytes)`. The first time `voices_root` exists
+/// but is empty, [`seed_default_voices`] writes one directory per
+/// entry so the user has a working Chatterbox reference out of the
+/// box.
+///
+/// The audio files live at `app/src-tauri/resources/default_voices/`
+/// and are committed to the repo (~1.2 MB total). All three are
+/// public-domain or CC0 — see `NOTICE.md` for attributions.
+const BUNDLED_VOICES: &[BundledVoice] = &[
+    BundledVoice {
+        id: "default-ljspeech-female-1",
+        name: "Default — Linda (LJ Speech)",
+        // First sentence of the LJ Speech sample LJ001-0001.
+        transcript:
+            "Printing, in the only sense with which we are at present concerned, \
+             differs from most if not from all the arts and crafts represented in the Exhibition.",
+        audio: include_bytes!("../resources/default_voices/ljspeech_female_1.wav"),
+    },
+    BundledVoice {
+        id: "default-ljspeech-female-2",
+        name: "Default — Linda alt (LJ Speech)",
+        transcript:
+            "The invention of typography, as the chairman of the committee said,",
+        audio: include_bytes!("../resources/default_voices/ljspeech_female_2.wav"),
+    },
+    BundledVoice {
+        id: "default-jfk-male",
+        name: "Default — JFK (public domain)",
+        transcript:
+            "And so my fellow Americans, ask not what your country can do for you. \
+             Ask what you can do for your country.",
+        audio: include_bytes!("../resources/default_voices/jfk_male.wav"),
+    },
+];
+
+struct BundledVoice {
+    id: &'static str,
+    name: &'static str,
+    transcript: &'static str,
+    audio: &'static [u8],
+}
+
+/// Seed the bundled default voices into `voices_root` if the
+/// directory is empty (or doesn't exist yet). Idempotent: a user
+/// who deletes a default voice and restarts won't see it come back,
+/// because the seeding only fires when the directory has zero
+/// voices in it. Wiping every voice and restarting re-seeds — which
+/// is what we want, since "no voices at all" means the user can't
+/// use any cloning engine.
+///
+/// Errors writing individual voices are logged but not propagated:
+/// a missing default is annoying but shouldn't refuse to launch the
+/// app. The caller (`commands::list_voices`) calls this lazily on
+/// every list — cheap because the empty-dir check short-circuits in
+/// the steady state.
+pub fn seed_default_voices(voices_root: &Path) {
+    // If voices_root contains any directory with a manifest, treat
+    // the user as having "set up voices" and skip — even a single
+    // imported voice means we shouldn't undo their choice to delete
+    // a default.
+    if has_any_voice(voices_root) {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(voices_root) {
+        log::warn!("seed_default_voices: mkdir {voices_root:?} failed: {e}");
+        return;
+    }
+    log::info!("seed_default_voices: writing {} bundled voices", BUNDLED_VOICES.len());
+    for bv in BUNDLED_VOICES {
+        if let Err(e) = write_bundled_voice(voices_root, bv) {
+            log::warn!(
+                "seed_default_voices: failed to write {} ({}): {e:#}",
+                bv.id,
+                bv.name
+            );
+        }
+    }
+}
+
+fn has_any_voice(voices_root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(voices_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join(MANIFEST_FILENAME).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
+    if !looks_like_wav(bv.audio) {
+        return Err(anyhow!(
+            "bundled voice {} is not a WAV (build-time bug — fix the bytes at \
+             resources/default_voices/)",
+            bv.id
+        ));
+    }
+    let dir = voice_dir(voices_root, bv.id);
+    // Half-write rollback: if any step after `mkdir` fails, remove
+    // the directory we just created so `has_any_voice` correctly
+    // reports the seeding spot as still-empty next launch — without
+    // this, a partial write would leave an orphan dir, the next
+    // `seed_default_voices` would short-circuit on
+    // `has_any_voice = true` (the orphan), and the user would never
+    // see the bundled voices again.
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("voices: mkdir {dir:?}"))?;
+    let result = (|| {
+        std::fs::write(dir.join(AUDIO_FILENAME), bv.audio)
+            .with_context(|| format!("voices: write bundled audio under {dir:?}"))?;
+        let manifest = VoiceManifest {
+            id: bv.id.to_string(),
+            name: bv.name.to_string(),
+            transcript: bv.transcript.to_string(),
+            engine: VoiceEngineKind::Chatterbox,
+            language: Some("en".to_string()),
+            source: VoiceSource::Bundled,
+            created_at: now_iso8601(),
+        };
+        write_manifest(&dir.join(MANIFEST_FILENAME), &manifest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Err(rm_err) = std::fs::remove_dir_all(&dir) {
+            log::warn!(
+                "write_bundled_voice: rollback of partial dir {dir:?} failed: {rm_err}; \
+                 next seed may skip due to orphan directory"
+            );
+        }
+    }
+    result
+}
+
 pub fn list_voices(voices_root: &Path) -> Result<Vec<VoiceManifest>> {
     if !voices_root.exists() {
         return Ok(Vec::new());

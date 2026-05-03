@@ -132,6 +132,13 @@ where
     /// long synthesis waits. See
     /// [[2026-04-26 Per-Response Streaming Latency]].
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
+    /// Whether reasoning-capable LLMs (Qwen3 family etc.) emit a
+    /// `<think>...</think>` block before their answer. Default
+    /// `false` — keeps turns low-latency by suppressing the
+    /// model-side reasoning pass. When `true`, the runtime parses
+    /// reasoning out of the stream so it surfaces to the UI but
+    /// stays out of TTS. Toggle via [`Self::with_thinking`].
+    enable_thinking: bool,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -159,7 +166,17 @@ where
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
+            enable_thinking: false,
         }
+    }
+
+    /// Enable model-side reasoning blocks (`<think>...</think>`).
+    /// Default `false`. See `EngineBuilder.enable_thinking`'s doc
+    /// for the trade-off; runtime behaviour is documented on
+    /// [`crate::inference::traits::GenerationRequest::enable_thinking`].
+    pub fn with_thinking(mut self, enable: bool) -> Self {
+        self.enable_thinking = enable;
+        self
     }
 
     /// Enable a looping thinking sound that plays during the gap
@@ -349,24 +366,23 @@ where
     /// (hardware AEC). Otherwise -> [`cpal_defaults`] (cross-platform
     /// default, no AEC).
     ///
-    /// Runtime opt-out: setting `VOIXTIN_DISABLE_VPIO` to `1` or
-    /// `true` (case-insensitive) forces the cpal fallback even on
-    /// macOS. Useful when VPIO is misbehaving on a specific machine
-    /// and you need to verify the rest of the pipeline. Other values
-    /// — including the empty string and `0` / `false` — are ignored,
-    /// so a stale empty entry in a `.env` file doesn't silently
-    /// disable hardware AEC.
-    pub fn auto_audio_io(self) -> Result<Self> {
+    /// `disable_vpio = true` forces the cpal fallback even on macOS.
+    /// Useful when VPIO misbehaves on a specific machine. Replaces
+    /// the historical `VOIXTIN_DISABLE_VPIO` env var; the caller
+    /// (the Tauri app) reads its persisted setting and passes it in
+    /// here so the runtime never reads process env directly.
+    pub fn auto_audio_io(self, disable_vpio: bool) -> Result<Self> {
         #[cfg(all(target_os = "macos", feature = "vpio"))]
         {
-            if crate::audio::io::vpio::disabled_via_env() {
-                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+            if disable_vpio {
+                log::warn!("VPIO disabled via Settings.audio.disable_vpio; using cpal");
                 return self.cpal_defaults();
             }
             return self.vpio_defaults();
         }
         #[cfg(not(all(target_os = "macos", feature = "vpio")))]
         {
+            let _ = disable_vpio;
             self.cpal_defaults()
         }
     }
@@ -507,6 +523,11 @@ where
                 max_tokens: Some(1),
                 stop: Vec::new(),
                 tools: prime_tools,
+                // Priming sends a single dummy token; thinking-mode
+                // is irrelevant either way. Pass the engine-wide
+                // value so the cache primes the same code path turns
+                // will hit.
+                enable_thinking: self.enable_thinking,
             };
             log::info!(
                 "engine: priming LLM cache (10–30s on cold cache for a 4B model)"
@@ -537,6 +558,7 @@ where
         if let Some(limit) = self.history_limit {
             pipeline = pipeline.with_history_limit(limit);
         }
+        pipeline = pipeline.with_thinking(self.enable_thinking);
         let barge = pipeline.barge_in();
         // AudioSink: Flushable, so the same Arc satisfies both contracts.
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);

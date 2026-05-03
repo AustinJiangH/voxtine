@@ -12,6 +12,7 @@ import {
   getSettings,
   listenModelDownloadProgress,
   openModelsDir,
+  reinitializeEngine,
   updateSettings,
 } from "../../lib/tauri";
 import { GlassSelect, GlassTooltip } from "../ui/GlassControls";
@@ -29,22 +30,28 @@ type ModelChoice = {
 const STT_CHOICES: ModelChoice[] = [
   {
     id: "whisper-base-en-ggml",
-    label: "Whisper base.en (GGML, Metal)",
-    selectLabel: "Whisper base.en — fast, GGML + Metal",
+    label: "Whisper base.en (GGML, Metal + ANE)",
+    selectLabel: "Whisper base.en — fastest, GGML + Metal + ANE",
     description:
-      "Smallest English-only Whisper. Runs encoder + decoder on the Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default for fast dictation on Apple Silicon.",
-    traits: ["Fastest", "English", "Apple Silicon GPU"],
-    assetIds: ["whisper_ggml", "silero_vad"],
+      "Smallest English-only Whisper. Encoder runs on the Apple Neural Engine via the .mlmodelc companion (~3× faster than Metal); decoder runs on Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default on Apple Silicon.",
+    traits: ["Fastest", "English", "ANE encoder", "Metal decoder"],
+    // Includes the .mlmodelc.zip ANE encoder companion: the backend
+    // marks it `required: true` whenever this GGML is selected, so
+    // the bundle's "Active" badge mirrors the engine's startup gate
+    // (`required_all_present`). Without this, users could see
+    // "Active" while the engine refuses to boot.
+    assetIds: ["whisper_ggml", "whisper_ggml_coreml", "silero_vad"],
     settings: { stt: "whisper-ggml/ggml-base.en.bin", vad: "" },
   },
   {
     id: "whisper-large-v3-turbo-ggml",
-    label: "Whisper large-v3-turbo (GGML, Metal)",
-    selectLabel: "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal",
+    label: "Whisper large-v3-turbo (GGML, Metal + ANE)",
+    selectLabel:
+      "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal + ANE",
     description:
-      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Runs on Apple Silicon GPU. Pick this on a powerful machine.",
-    traits: ["Accurate", "Multilingual", "Apple Silicon GPU"],
-    assetIds: ["whisper_ltv_ggml", "silero_vad"],
+      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Encoder on the Apple Neural Engine (~3× faster than Metal), decoder on Apple Silicon GPU. Pick this on a powerful machine.",
+    traits: ["Accurate", "Multilingual", "ANE encoder", "Metal decoder"],
+    assetIds: ["whisper_ltv_ggml", "whisper_ltv_ggml_coreml", "silero_vad"],
     settings: { stt: "whisper-ggml/ggml-large-v3-turbo.bin", vad: "" },
   },
   {
@@ -144,16 +151,27 @@ const TTS_CHOICES: ModelChoice[] = [
   },
   {
     id: "chatterbox",
-    label: "Chatterbox Turbo",
+    label: "Chatterbox Turbo (~3.1 GB)",
     selectLabel: "Chatterbox Turbo — voice cloning, English",
     description:
-      "MIT-licensed English voice cloning. After downloading, go to Voices to add a reference recording and activate Chatterbox.",
-    traits: ["Voice cloning", "English", "MIT"],
+      "MIT-licensed English voice cloning. ~3.1 GB total — each ONNX graph ships with a separate `.onnx_data` weight file that ORT auto-loads when present. After downloading, go to Voices to add a reference recording and activate Chatterbox.",
+    traits: ["Voice cloning", "English", "MIT", "3.1 GB"],
+    // The four ONNX graphs each ship as a `.onnx` (graph metadata,
+    // ~1-2 MB) plus an `.onnx_data` sidecar (the actual tensor
+    // weights, hundreds of MB to >1 GB). Without the sidecar files,
+    // ORT can load the graph but every weight tensor is empty —
+    // model produces noise. Listing both halves of each pair here
+    // is what makes the bundle's "Active" badge actually mean
+    // "model can run".
     assetIds: [
       "chatterbox_embed_tokens",
+      "chatterbox_embed_tokens_data",
       "chatterbox_speech_encoder",
+      "chatterbox_speech_encoder_data",
       "chatterbox_language_model",
+      "chatterbox_language_model_data",
       "chatterbox_conditional_decoder",
+      "chatterbox_conditional_decoder_data",
       "chatterbox_tokenizer",
     ],
     settings: { tts_engine: "chatterbox" },
@@ -174,11 +192,25 @@ const TTS_CHOICES: ModelChoice[] = [
 ];
 
 // Build a static asset-id → sectionId map for routing progress events.
+//
+// All three sections (STT / LLM / TTS) live on this page — Models is
+// the single home for "what files are on disk." For STT and LLM,
+// Apply both downloads files AND switches the engine to that
+// bundle. For TTS, Apply ONLY downloads — engine + voice selection
+// happens on the Voices page (which scopes itself to whatever's
+// been downloaded here). Keeps the two responsibilities clean:
+// Models = installation, Voices = selection.
 const ALL_SECTION_CONFIGS = [
   { sectionId: "stt", sectionLabel: "STT", label: "Speech to text", choices: STT_CHOICES },
   { sectionId: "llm", sectionLabel: "LLM", label: "Assistant", choices: LLM_CHOICES },
   { sectionId: "tts", sectionLabel: "TTS", label: "Text to speech", choices: TTS_CHOICES },
 ] as const;
+
+/// Sections whose Apply button only downloads files (doesn't write
+/// the bundle's `settings` patch or trigger an engine reinit).
+/// TTS engine selection lives on the Voices page; the Models page
+/// just gets the bytes onto disk.
+const DOWNLOAD_ONLY_SECTIONS = new Set<string>(["tts"]);
 
 const ASSET_SECTION_MAP = new Map<string, string>();
 ALL_SECTION_CONFIGS.forEach(({ sectionId, choices }) => {
@@ -290,6 +322,20 @@ export function ModelDownloadPage() {
         // progress bar itself is no longer meaningful.
         clearSectionProgress(sectionId);
       }
+      // Download-only sections (TTS today) just want files on disk;
+      // engine activation happens elsewhere (Voices page). Skip
+      // settings persistence + engine reinit for those, but still
+      // refresh the cache state so the bundle's "Downloaded"
+      // affordance flips immediately.
+      if (DOWNLOAD_ONLY_SECTIONS.has(sectionId)) {
+        const finalCache = await getModelCacheStatus();
+        setState((prev) =>
+          prev.kind === "loaded" ? { ...prev, cache: finalCache } : prev,
+        );
+        await modelGate.refresh();
+        return;
+      }
+
       const current = await getSettings();
       const next: AppSettings = {
         ...current,
@@ -307,11 +353,13 @@ export function ModelDownloadPage() {
       // engine won't auto-warm even though the missing model just
       // landed on disk.
       await modelGate.refresh();
-      if (
-        conversation.status.kind === "uninitialized" ||
-        conversation.status.kind === "error"
-      ) {
+      // Apply the new model choice to the engine. If nothing is
+      // running yet, do a cold initialize. Otherwise reinitialize.
+      const status = conversation.status.kind;
+      if (status === "uninitialized" || status === "error") {
         await engine.initialize({});
+      } else {
+        await reinitializeEngine();
       }
     } catch (e) {
       setSectionError((prev) => ({ ...prev, [sectionId]: String(e) }));
@@ -387,7 +435,8 @@ export function ModelDownloadPage() {
     tts: setTtsId,
   };
 
-  // Bundles with at least one file on disk — shown in the Downloaded section.
+  // Bundles with at least one file on disk — shown in the Downloaded
+  // section.
   const downloadedBundles = ALL_SECTION_CONFIGS.flatMap(
     ({ sectionLabel, choices }) =>
       (choices as ModelChoice[]).flatMap((choice) => {
@@ -447,6 +496,7 @@ export function ModelDownloadPage() {
               choices={choices as ModelChoice[]}
               missingCount={missingCount}
               isActive={isActive}
+              downloadOnly={DOWNLOAD_ONLY_SECTIONS.has(sectionId)}
               downloading={downloading}
               progress={sectionProgress[sectionId] ?? null}
               error={sectionError[sectionId] ?? ""}
@@ -516,6 +566,7 @@ function ChoicePanel({
   choices,
   missingCount,
   isActive,
+  downloadOnly,
   downloading,
   progress,
   error,
@@ -527,6 +578,11 @@ function ChoicePanel({
   choices: ModelChoice[];
   missingCount: number;
   isActive: boolean;
+  /// True for sections whose Apply only downloads — no settings
+  /// patch, no engine reinit. Suppresses the "Active" badge (engine
+  /// status is meaningful elsewhere) and changes the post-download
+  /// button label so it doesn't claim to "Use" the choice.
+  downloadOnly: boolean;
   downloading: boolean;
   progress: ModelDownloadProgress | null;
   error: string;
@@ -534,6 +590,9 @@ function ChoicePanel({
   onApply: () => void;
 }) {
   const choice = mustFind(choices, value);
+  const fullyDownloaded = missingCount === 0;
+  const showActiveBadge = !downloadOnly && isActive && fullyDownloaded;
+  const showDownloadedBadge = downloadOnly && fullyDownloaded;
 
   return (
     <section className="rounded-[8px] border border-[var(--color-hairline)] bg-[var(--color-surface-0)] p-3">
@@ -551,11 +610,17 @@ function ChoicePanel({
             }))}
           />
         </div>
-        {isActive && missingCount === 0 ? (
-          // Truly active: settings point here AND every asset is on
-          // disk. The button is hidden because there's nothing to do.
+        {showActiveBadge ? (
           <span className="shrink-0 text-[11px] font-medium text-[var(--color-ok)]">
             Active
+          </span>
+        ) : showDownloadedBadge ? (
+          // TTS bundles surface as "Downloaded" rather than "Active"
+          // here — picking the engine to actually run lives on the
+          // Voices page. Bare label, no button: the bytes are on disk
+          // and there's nothing more to do from this page.
+          <span className="shrink-0 text-[11px] font-medium text-[var(--color-text-tertiary)]">
+            Downloaded
           </span>
         ) : (
           <button
@@ -563,23 +628,26 @@ function ChoicePanel({
             disabled={downloading}
             className="shrink-0 rounded-[6px] bg-[var(--color-accent)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
             title={
-              isActive && missingCount > 0
-                ? "Selected — but files are missing. Click to download."
-                : missingCount > 0
-                  ? "Download the files for this choice"
-                  : "Switch to this choice"
+              downloadOnly
+                ? "Download the files for this choice (engine activation lives on the Voices page)"
+                : isActive && missingCount > 0
+                  ? "Selected — but files are missing. Click to download."
+                  : missingCount > 0
+                    ? "Download the files for this choice"
+                    : "Switch to this choice"
             }
           >
             {downloading
               ? "Downloading…"
               : missingCount > 0
-                ? // "Active but incomplete" path: settings already point
-                  // here, files just aren't on disk. Tell the user the
-                  // download is what's needed, not a re-pick.
-                  isActive
+                ? downloadOnly
                   ? `Download (${missingCount} missing)`
-                  : "Download"
-                : "Use"}
+                  : isActive
+                    ? `Download (${missingCount} missing)`
+                    : "Download"
+                : downloadOnly
+                  ? "Download"
+                  : "Use"}
           </button>
         )}
       </div>

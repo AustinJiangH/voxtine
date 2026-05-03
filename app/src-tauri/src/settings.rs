@@ -38,6 +38,13 @@ pub struct AppSettings {
     pub models: ModelSettings,
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Developer-facing escape hatches. These used to be process env
+    /// vars (`VOIXTIN_DISABLE_VPIO`, `VOIXTIN_DISABLE_COREML`) read
+    /// inside `voixtin-core`; promoted to typed settings so the core
+    /// stays free of global environment reads and every runtime
+    /// decision flows from a `Settings` value the app constructs.
+    #[serde(default)]
+    pub advanced: AdvancedSettings,
     /// Currently-selected voice library entry. Set via the
     /// `set_active_voice` Tauri command. The engine driver looks the
     /// id up under `<app_data>/voixtin/voices/<id>/` and feeds the
@@ -82,6 +89,54 @@ pub struct EngineSettings {
     /// are set, the thinking sound wins (it covers a longer window).
     #[serde(default = "default_true")]
     pub thinking_sound_enabled: bool,
+    /// Allow the LLM to produce a `<think>...</think>` reasoning
+    /// trace before its final answer. Default `false` because
+    /// thinking blocks add multiple seconds of latency per turn —
+    /// the model emits hundreds of tokens of reasoning before the
+    /// first user-visible token of the actual answer.
+    ///
+    /// When false: the engine appends `<think>\n\n</think>\n\n` to
+    /// the assistant turn so models that support thinking-mode
+    /// (Qwen3 family, etc.) skip the reasoning step entirely.
+    /// Other models ignore the marker and behave as before.
+    ///
+    /// When true: the engine leaves the prompt alone. Reasoning
+    /// content streams to the UI in a separate "thinking" chat
+    /// bubble; only the post-`</think>` final answer is sent to
+    /// TTS, so the user sees reasoning text without hearing it
+    /// spoken.
+    #[serde(default = "default_false")]
+    pub thinking_enabled: bool,
+}
+
+/// Developer / advanced toggles. Surfaced in a "Developer" section
+/// of the Settings page and also editable directly in
+/// `settings.toml`. Defaults match the historical "everything fast"
+/// behaviour — both flags off — so existing installs see no change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdvancedSettings {
+    /// Force the cpal audio backend on macOS even when the `vpio`
+    /// feature is built in. Useful when AVAudioEngine misbehaves on
+    /// a specific machine (driver bug, exotic interface, etc.) and
+    /// the user needs to fall back to the cross-platform path
+    /// without rebuilding. No-op on non-macOS.
+    #[serde(default = "default_false")]
+    pub disable_vpio: bool,
+    /// Force the Whisper-ONNX encoder onto the CPU EP even when the
+    /// host is macOS. Useful when CoreML EP misbehaves on a specific
+    /// machine. No-op for the GGML / whisper-cpp path (which has its
+    /// own Metal toggle elsewhere).
+    #[serde(default = "default_false")]
+    pub disable_coreml: bool,
+}
+
+impl Default for AdvancedSettings {
+    fn default() -> Self {
+        Self {
+            disable_vpio: false,
+            disable_coreml: false,
+        }
+    }
 }
 
 /// Per-backend model paths. Empty string = "use the built-in
@@ -151,9 +206,40 @@ fn default_greeting() -> String {
     "Hi, how can I help you today?".into()
 }
 
-fn default_system_prompt() -> String {
+/// Previous default system prompts that we now refresh in place on
+/// load. Anyone whose saved `engine.system_prompt` exactly matches
+/// one of these is running the historical default rather than a real
+/// customisation, so we swap it for the current default. Real
+/// customisations (any string not in this list) are left alone.
+///
+/// Append the old text whenever you change `default_system_prompt`,
+/// otherwise users with the previous default stuck in their
+/// settings.toml never see the new one.
+const HISTORICAL_DEFAULT_SYSTEM_PROMPTS: &[&str] = &[
     "You are a helpful, concise voice assistant. Keep replies short \
-     and conversational; the user is listening, not reading."
+     and conversational; the user is listening, not reading.",
+];
+
+fn default_system_prompt() -> String {
+    // The reply is read aloud by a TTS engine, not rendered as text.
+    // Anything that's purely visual formatting (markdown, bullet
+    // lists, code fences, headers) gets read literally by the synth
+    // — "asterisk asterisk bold asterisk asterisk" — and breaks the
+    // illusion of a conversation. Spell the constraint out so the
+    // model doesn't reach for those by default.
+    "You are a helpful, concise voice assistant. Your reply is read \
+     aloud by a text-to-speech engine, so write the way you would \
+     speak. Keep replies short and conversational; the user is \
+     listening, not reading.\n\
+     \n\
+     Plain text only. No markdown of any kind: no **bold**, no \
+     *italics*, no `code`, no code fences, no headers, no bullet \
+     lists, no numbered lists, no tables, no horizontal rules. No \
+     emoji. Do not spell out URLs, file paths, or long alphanumeric \
+     IDs. Write numbers, symbols, and units as a person would say \
+     them (\"fifty percent\" not \"50%\", \"and\" not \"&\"). If you \
+     need to enumerate items, weave them into sentences (\"first… \
+     second… and finally…\") instead of using a list."
         .into()
 }
 
@@ -165,6 +251,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
@@ -172,6 +262,7 @@ impl Default for EngineSettings {
             system_prompt: default_system_prompt(),
             filler_enabled: default_filler_enabled(),
             thinking_sound_enabled: true,
+            thinking_enabled: false,
         }
     }
 }
@@ -182,6 +273,7 @@ impl Default for AppSettings {
             engine: EngineSettings::default(),
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            advanced: AdvancedSettings::default(),
             active_voice_id: None,
         }
     }
@@ -246,8 +338,14 @@ pub fn load() -> AppSettings {
     };
 
     // Current schema.
-    if let Ok(s) = toml::from_str::<AppSettings>(&raw) {
+    if let Ok(mut s) = toml::from_str::<AppSettings>(&raw) {
         log::info!("settings: loaded from {path:?}");
+        if refresh_default_system_prompt(&mut s) {
+            log::info!("settings: refreshed stale default system_prompt");
+            if let Err(e) = save(&s) {
+                log::warn!("settings: persist after prompt refresh failed: {e:#}");
+            }
+        }
         return s;
     }
 
@@ -261,9 +359,11 @@ pub fn load() -> AppSettings {
                 system_prompt: legacy.system_prompt,
                 filler_enabled: legacy.filler_enabled,
                 thinking_sound_enabled: true,
+                thinking_enabled: false,
             },
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
+            advanced: AdvancedSettings::default(),
             active_voice_id: None,
         };
         // Persist immediately so the next load takes the fast
@@ -281,6 +381,40 @@ pub fn load() -> AppSettings {
     AppSettings::default()
 }
 
+/// One-shot migration: if the loaded `system_prompt` exactly matches
+/// a past default, overwrite with the current default and return
+/// true so the caller knows to persist. Real user customisations
+/// (anything not in `HISTORICAL_DEFAULT_SYSTEM_PROMPTS`) are
+/// untouched. Idempotent — once the prompt has been refreshed, the
+/// stored value matches `default_system_prompt()` and this returns
+/// false on subsequent loads.
+///
+/// Comparison is on a whitespace-collapsed normalisation of both
+/// sides: trim, then merge any run of whitespace (spaces, tabs,
+/// CR/LF) into a single space. That way an editor reflowing the
+/// prompt across line breaks, or someone normalising their
+/// settings.toml's line endings, doesn't pin them to a stale
+/// default forever just because byte-equality drifted.
+fn refresh_default_system_prompt(settings: &mut AppSettings) -> bool {
+    let current_norm = normalize_prompt(&settings.engine.system_prompt);
+    let matches_past = HISTORICAL_DEFAULT_SYSTEM_PROMPTS
+        .iter()
+        .any(|past| normalize_prompt(past) == current_norm);
+    if matches_past {
+        settings.engine.system_prompt = default_system_prompt();
+        return true;
+    }
+    false
+}
+
+/// Whitespace-insensitive prompt comparison key. Trims and
+/// collapses every run of ASCII whitespace into a single space.
+/// Used only for "is this prompt one of our historical defaults"
+/// — never persisted, never shown.
+fn normalize_prompt(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Persist settings to disk. Errors propagate so the UI can show a
 /// toast — but disk writes failing is rare on a desktop install.
 pub fn save(settings: &AppSettings) -> Result<()> {
@@ -289,6 +423,45 @@ pub fn save(settings: &AppSettings) -> Result<()> {
     std::fs::write(&path, body).with_context(|| format!("writing {path:?}"))?;
     log::info!("settings: saved to {path:?}");
     Ok(())
+}
+
+/// Process-wide lock serialising compound read-modify-write
+/// operations against `settings.toml`. Plain `load()` reads don't
+/// take it (they're short and the worst case is reading a slightly
+/// stale snapshot); but every command that does
+/// `load → mutate → save` MUST go through [`modify`] so two
+/// concurrent commands don't drop each other's writes by
+/// interleaving their load/save pairs (e.g. the user double-clicks
+/// "Use voice" and the second `set_active_voice` clobbers the
+/// `tts_engine` write that just landed).
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomic compound update on `settings.toml`. Locks
+/// [`SETTINGS_LOCK`], loads the current settings, hands them to
+/// `f` mutably, and saves the result. The closure may return an
+/// error to abort the update without persisting.
+///
+/// Use this for any command that needs to read-and-then-write the
+/// settings file in a single logical step. Plain `update_settings`
+/// (full replace) and the new `activate_voice` (compound patch)
+/// both route through here so there's exactly one critical section
+/// guarding the on-disk file.
+pub fn modify<F>(f: F) -> Result<AppSettings>
+where
+    F: FnOnce(&mut AppSettings) -> Result<()>,
+{
+    // Poisoned-mutex recovery: a panic inside a previous `modify`
+    // closure poisons the lock, but the on-disk file is still
+    // valid (we never start writing without holding the lock to
+    // completion). Reclaim and continue rather than punish the
+    // next caller for someone else's panic.
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut s = load();
+    f(&mut s)?;
+    save(&s)?;
+    Ok(s)
 }
 
 /// List candidate model files in the platform cache dir. Used by
@@ -323,7 +496,7 @@ pub fn model_cache_status() -> ModelCacheStatus {
     let settings = load();
     let required_ids = required_asset_ids(&settings);
     let required: Vec<ModelAssetStatus> = default_model_assets()
-        .into_iter()
+        .iter()
         .map(|asset| {
             // Zip-bundle assets (path ends `.zip`): the downloader
             // extracts adjacent and deletes the zip, so the live
@@ -333,7 +506,7 @@ pub fn model_cache_status() -> ModelCacheStatus {
             let disk_path = if is_zip_bundle {
                 root.join(asset.path.trim_end_matches(".zip"))
             } else {
-                root.join(asset.path)
+                root.join(&asset.path)
             };
             let present = if is_zip_bundle {
                 disk_path.is_dir()
@@ -347,12 +520,12 @@ pub fn model_cache_status() -> ModelCacheStatus {
                 disk_path.metadata().map(|m| m.len()).ok()
             };
             ModelAssetStatus {
-                id: asset.id.to_string(),
-                label: asset.label.to_string(),
-                path: asset.path.to_string(),
-                url: asset.url.to_string(),
+                id: asset.id.clone(),
+                label: asset.label.clone(),
+                path: asset.path.clone(),
+                url: asset.url.clone(),
                 kind: asset.kind,
-                required: required_ids.contains(asset.id),
+                required: required_ids.contains(asset.id.as_str()),
                 present,
                 size_bytes,
             }
@@ -404,16 +577,18 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     let stt_dir_prefix = format!("{}/", stt_choice);
     for asset in default_model_assets() {
         if asset.path == stt_choice || asset.path.starts_with(&stt_dir_prefix) {
-            req.insert(asset.id);
+            req.insert(asset.id.as_str());
         }
     }
-    // Optional ANE encoder bundles: the matching `.mlmodelc.zip`
-    // companion to a GGML file isn't strictly required (whisper.cpp
-    // falls back to its Metal encoder if the bundle is missing), but
-    // marking it required when the user has the matching GGML
-    // selected nudges them to download it for the ~3× encoder
-    // speedup. If we wanted it strictly optional, we'd handle that
-    // here — for now, ANE is part of the "everything is fast" story.
+    // ANE encoder companion (`.mlmodelc.zip`) is part of the bundle
+    // for the matching GGML file. whisper.cpp auto-detects the
+    // unpacked `.mlmodelc/` directory next to the GGML weights and
+    // runs the encoder on the Apple Neural Engine (~3× speedup over
+    // Metal). We mark it required so the platform-default experience
+    // is the fast one — bundle Active iff ANE is on disk too. (Falls
+    // back gracefully to the Metal encoder if a user manually deletes
+    // the .mlmodelc directory, but the default install always
+    // downloads it.)
     if stt_choice == "whisper-ggml/ggml-base.en.bin" {
         req.insert("whisper_ggml_coreml");
     } else if stt_choice == "whisper-ggml/ggml-large-v3-turbo.bin" {
@@ -428,7 +603,7 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     };
     for asset in default_model_assets() {
         if asset.path == llm_choice {
-            req.insert(asset.id);
+            req.insert(asset.id.as_str());
         }
     }
 
@@ -538,265 +713,19 @@ pub struct ModelAssetStatus {
     pub size_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct DefaultModelAsset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub path: &'static str,
-    pub url: &'static str,
-    pub kind: ModelKind,
-}
+/// Re-export of [`voixtin_core::catalog::ModelAsset`] under the
+/// historical name. The catalog itself lives in core
+/// (`core/model_catalog.toml`) so any consumer of `voixtin-core` —
+/// CLI, integration tests, alternate frontends — can discover the
+/// same set of supported models. The Tauri app is just one consumer.
+pub type DefaultModelAsset = voixtin_core::catalog::ModelAsset;
 
-pub fn default_model_assets() -> Vec<DefaultModelAsset> {
-    vec![
-        // Primary STT path on macOS: whisper.cpp + Metal +
-        // flash-attention via the `arch-whisper-cpp` build. Single
-        // GGML-format file, ~150 MB, runs encoder + decoder on the
-        // Apple Silicon GPU. This is what `cargo app-metal` uses by
-        // default (see `engine_driver::build_engine_settings`).
-        DefaultModelAsset {
-            id: "whisper_ggml",
-            label: "Whisper base.en (GGML, whisper.cpp + Metal)",
-            path: "whisper-ggml/ggml-base.en.bin",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
-            kind: ModelKind::SttWhisper,
-        },
-        // ANE encoder bundle for base.en. Optional companion to
-        // `whisper_ggml`. When present in the same directory as the
-        // GGML file, whisper.cpp (built with `WHISPER_COREML=1` via
-        // our `whisper-rs/coreml` feature) auto-detects it and runs
-        // the encoder on the Apple Neural Engine instead of Metal —
-        // ~3× encoder speedup per Apple's published numbers. The
-        // download path ends in `.zip`; the model downloader extracts
-        // it adjacent to itself and removes the zip. The
-        // present-check looks at the unpacked `.mlmodelc/` directory.
-        DefaultModelAsset {
-            id: "whisper_ggml_coreml",
-            label: "Whisper base.en — Apple Neural Engine encoder (CoreML)",
-            path: "whisper-ggml/ggml-base.en-encoder.mlmodelc.zip",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-encoder.mlmodelc.zip",
-            kind: ModelKind::SttWhisper,
-        },
-        // Larger GGML variant: distilled large-v3 (turbo). Multilingual,
-        // ~3x slower than base.en on Metal but materially more accurate
-        // on accented English / cross-lingual input. ~1.6 GB. Optional
-        // by default — user opts in via the Models page picker; once
-        // selected, the engine driver routes WhisperCpp at this file.
-        DefaultModelAsset {
-            id: "whisper_ltv_ggml",
-            label: "Whisper large-v3-turbo (GGML, whisper.cpp + Metal)",
-            path: "whisper-ggml/ggml-large-v3-turbo.bin",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
-            kind: ModelKind::SttWhisper,
-        },
-        // ANE encoder bundle for large-v3-turbo. Same role as
-        // `whisper_ggml_coreml` but for the larger model — the
-        // encoder cost is more visible on turbo so the ANE win is
-        // proportionally larger.
-        DefaultModelAsset {
-            id: "whisper_ltv_ggml_coreml",
-            label: "Whisper large-v3-turbo — Apple Neural Engine encoder (CoreML)",
-            path: "whisper-ggml/ggml-large-v3-turbo-encoder.mlmodelc.zip",
-            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip",
-            kind: ModelKind::SttWhisper,
-        },
-        // Fallback STT path: ONNX Whisper via ORT + CoreML EP. Used
-        // when whisper.cpp isn't viable on the host or when the user
-        // explicitly selects SttSettings::WhisperOnnx. Three files
-        // (encoder + merged-decoder + tokenizer + preprocessor
-        // config) — kept downloadable so the fallback is always
-        // available.
-        DefaultModelAsset {
-            id: "whisper_encoder",
-            label: "Whisper base.en encoder (ONNX, fallback)",
-            path: "whisper-base.en/encoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            // Merged decoder. The Optimum export with KV-cache support
-            // (`decoder_model_merged.onnx`) replaces the plain
-            // `decoder_model.onnx` because the runtime now uses
-            // `past_key_values.*` to avoid the O(n²) prefix re-feed
-            // that dominated transcribe latency. Slightly larger on
-            // disk (~140 MB vs ~85 MB) but ~3-5× faster decode.
-            // Existing installs that still have `decoder_model.onnx`
-            // are honoured by the runtime's fall-back resolution path.
-            id: "whisper_decoder",
-            label: "Whisper base.en decoder (merged, KV-cache)",
-            path: "whisper-base.en/decoder_model_merged.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model_merged.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_tokenizer",
-            label: "Whisper base.en tokenizer",
-            path: "whisper-base.en/tokenizer.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/tokenizer.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_preprocessor",
-            label: "Whisper base.en preprocessor config",
-            path: "whisper-base.en/preprocessor_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/preprocessor_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_config",
-            label: "Whisper base.en config",
-            path: "whisper-base.en/config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_generation_config",
-            label: "Whisper base.en generation config",
-            path: "whisper-base.en/generation_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/generation_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "silero_vad",
-            label: "Silero VAD",
-            path: "silero-vad/silero_vad.onnx",
-            url: "https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx",
-            kind: ModelKind::Vad,
-        },
-        DefaultModelAsset {
-            id: "kokoro_model",
-            label: "Kokoro 82M quantized model",
-            path: "kokoro/model_quantized.onnx",
-            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-            kind: ModelKind::TtsKokoro,
-        },
-        DefaultModelAsset {
-            id: "kokoro_voice_af_heart",
-            label: "Kokoro af_heart voice",
-            path: "kokoro/voices/af_heart.bin",
-            url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin",
-            kind: ModelKind::TtsKokoro,
-        },
-        DefaultModelAsset {
-            id: "piper_voice",
-            label: "Piper Ukrainian voice",
-            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx",
-            kind: ModelKind::TtsPiper,
-        },
-        DefaultModelAsset {
-            id: "piper_voice_config",
-            label: "Piper Ukrainian voice config",
-            path: "piper/uk_UA-ukrainian_tts-medium/voice.onnx.json",
-            url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx.json",
-            kind: ModelKind::TtsPiper,
-        },
-        DefaultModelAsset {
-            id: "qwen3_4b_gguf",
-            label: "Qwen3 4B Instruct GGUF",
-            path: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_8b_gguf",
-            label: "Qwen3 8B Instruct GGUF",
-            path: "llm/Qwen3-8B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_30b_a3b_gguf",
-            label: "Qwen3 30B-A3B Instruct GGUF",
-            path: "llm/Qwen3-30B-A3B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "qwen3_32b_gguf",
-            label: "Qwen3 32B Instruct GGUF",
-            path: "llm/Qwen3-32B-Q4_K_M.gguf",
-            url: "https://huggingface.co/unsloth/Qwen3-32B-GGUF/resolve/main/Qwen3-32B-Q4_K_M.gguf",
-            kind: ModelKind::Llm,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_encoder",
-            label: "Whisper large-v3-turbo encoder",
-            path: "whisper-large-v3-turbo/encoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/encoder_model_quantized.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_decoder",
-            label: "Whisper large-v3-turbo decoder",
-            path: "whisper-large-v3-turbo/decoder_model.onnx",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/decoder_model_quantized.onnx",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_tokenizer",
-            label: "Whisper large-v3-turbo tokenizer",
-            path: "whisper-large-v3-turbo/tokenizer.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/tokenizer.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_preprocessor",
-            label: "Whisper large-v3-turbo preprocessor config",
-            path: "whisper-large-v3-turbo/preprocessor_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/preprocessor_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_config",
-            label: "Whisper large-v3-turbo config",
-            path: "whisper-large-v3-turbo/config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "whisper_ltv_gen_config",
-            label: "Whisper large-v3-turbo generation config",
-            path: "whisper-large-v3-turbo/generation_config.json",
-            url: "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/generation_config.json",
-            kind: ModelKind::SttWhisper,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_embed_tokens",
-            label: "Chatterbox Turbo embed_tokens",
-            path: "chatterbox-turbo-ONNX/embed_tokens.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/embed_tokens.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_speech_encoder",
-            label: "Chatterbox Turbo speech_encoder",
-            path: "chatterbox-turbo-ONNX/speech_encoder.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/speech_encoder.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_language_model",
-            label: "Chatterbox Turbo language_model",
-            path: "chatterbox-turbo-ONNX/language_model.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/language_model.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_conditional_decoder",
-            label: "Chatterbox Turbo conditional_decoder",
-            path: "chatterbox-turbo-ONNX/conditional_decoder.onnx",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/conditional_decoder.onnx",
-            kind: ModelKind::TtsChatterbox,
-        },
-        DefaultModelAsset {
-            id: "chatterbox_tokenizer",
-            label: "Chatterbox Turbo tokenizer",
-            path: "chatterbox-turbo-ONNX/tokenizer.json",
-            url: "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/tokenizer.json",
-            kind: ModelKind::TtsChatterbox,
-        },
-    ]
+/// Catalog of downloadable model assets. Thin pass-through to
+/// [`voixtin_core::catalog::assets`] kept as a stable name for the
+/// rest of `voixtin-app` to call against. Add new entries by editing
+/// `core/model_catalog.toml`; no Rust change required.
+pub fn default_model_assets() -> &'static [DefaultModelAsset] {
+    voixtin_core::catalog::assets()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -811,17 +740,10 @@ pub struct CachedModel {
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelKind {
-    Llm,
-    SttWhisper,
-    TtsKokoro,
-    TtsPiper,
-    TtsChatterbox,
-    Vad,
-    Other,
-}
+/// Re-export of [`voixtin_core::catalog::ModelKind`]. Lives in core
+/// so the catalog and the engine speak the same vocabulary; the app
+/// just passes the value through to the UI as snake_case JSON.
+pub use voixtin_core::catalog::ModelKind;
 
 fn resolve_models_root() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("VOIXTIN_MODEL_DIR") {

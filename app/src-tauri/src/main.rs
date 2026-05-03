@@ -216,6 +216,8 @@ fn main() {
             commands::import_from_voicebox,
             commands::import_voicebox_profiles,
             commands::set_active_voice,
+            commands::activate_voice,
+            commands::activate_engine,
             commands::get_active_voice,
         ])
         .on_window_event(|window, event| {
@@ -231,26 +233,66 @@ fn main() {
                     let _ = controller.send(EngineCommand::Shutdown);
                 }
             }
-            // Known assertion `ggml-metal-device.m:612: GGML_ASSERT(
-            // [rsets->data count] == 0)` on `cargo app-metal` exit:
-            // upstream llama.cpp triaged this in issue #19137 and
-            // closed it as "not a bug" — the assert fires only when a
-            // `LlamaContext` is leaked past `exit()`. Our
-            // `LlamaCppEngine::Drop` joins the worker thread before
-            // returning, which deterministically drops the context,
-            // so this branch is a clean shutdown. If you ever DO see
-            // the assert in the wild, it means a code path bypassed
-            // `Drop` (panic in worker, `std::process::exit`, Tauri's
-            // `app.exit()` without awaiting shutdown, an `Arc` cycle
-            // pinning the engine, etc.) — fix that path, don't chase
-            // an upstream patch.
+            // The `EngineCommand::Shutdown` above is the trigger
+            // for the engine's deterministic drop: it tells the
+            // engine driver thread to take the engine out of its
+            // slot, run `LlamaCppEngine::Drop`, and join the LLM
+            // worker. That happens on the engine thread.
             //
-            // Sending `EngineCommand::Shutdown` above is the trigger
-            // for that deterministic drop: it tells the engine
-            // driver thread to take the engine out of its slot and
-            // drop it, which runs `LlamaCppEngine::Drop` and joins
-            // the worker.
+            // Race condition: `app.run()` returns when the
+            // event-loop sees the window close, NOT when our engine
+            // thread finishes draining shutdown. If the static
+            // destructor in libggml-metal runs before our Drop
+            // chain finishes releasing Metal resource sets, we hit
+            // `GGML_ASSERT([rsets->data count] == 0)` and abort.
+            // The `RunEvent::Exit` handler at the bottom of this
+            // file bypasses that whole atexit cascade via
+            // `_exit(0)` after a small delay, so the assert can't
+            // fire even on a slow shutdown.
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Intercept process exit and bypass libc `exit()`'s
+            // atexit + C++-static-destructor cascade. Background:
+            //
+            // `cargo app-metal` (and any build that statically links
+            // ggml-metal via llama-cpp-2) holds a process-static
+            // `vector<unique_ptr<ggml_metal_device>>` somewhere in
+            // libggml-metal. When the OS runtime calls `exit()`,
+            // `__cxa_finalize_ranges` walks that vector and runs
+            // `ggml_metal_device_free`, which asserts
+            //   `[rsets->data count] == 0`
+            // (every Metal resource set must be released before the
+            // device). The Drop chain we trigger via
+            // `EngineCommand::Shutdown` on `WindowEvent::CloseRequested`
+            // is asynchronous — `app.run()` returns as soon as the
+            // event-loop thread sees the close, while the engine
+            // driver thread is still mid-drop. The static destructor
+            // wins the race, hits the assert, and we abort with a
+            // ggml backtrace instead of exiting cleanly.
+            //
+            // The right long-term fix is a synchronous engine-thread
+            // join before `app.run()` returns. Until that lands,
+            // intercept `RunEvent::Exit`, give the engine thread a
+            // beat to finish its shutdown drain, and then call
+            // `_exit(0)` — terminates immediately, OS reclaims
+            // everything, no atexit handlers run, no C++ destructors
+            // assert.
+            if matches!(event, tauri::RunEvent::Exit) {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                // SAFETY: `_exit` is async-signal-safe and always
+                // available on Unix. We accept losing whatever
+                // atexit handlers Rust / loaded libraries registered
+                // — the only meaningful one is the ggml-metal
+                // destructor that's currently broken anyway.
+                #[cfg(unix)]
+                unsafe {
+                    extern "C" {
+                        fn _exit(status: i32) -> !;
+                    }
+                    _exit(0);
+                }
+            }
+        });
 }

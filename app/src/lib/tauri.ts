@@ -69,6 +69,7 @@ export type EngineSettings = {
   greeting: string;
   system_prompt: string;
   filler_enabled: boolean;
+  thinking_enabled: boolean;
 };
 
 export type ModelSettings = {
@@ -95,10 +96,25 @@ export type McpSettings = {
   servers: McpServer[];
 };
 
+/** Developer / advanced toggles. Replaces the historical
+ *  `VOIXTIN_DISABLE_VPIO` and `VOIXTIN_DISABLE_COREML` env vars with
+ *  typed settings the engine reads on init. Defaults to all-off
+ *  (everything-fast). */
+export type AdvancedSettings = {
+  /** macOS only: force the cpal audio backend instead of VPIO
+   *  (hardware AEC). Useful for diagnosing audio-driver issues. */
+  disable_vpio: boolean;
+  /** macOS only: force the Whisper-ONNX encoder onto the CPU EP
+   *  instead of CoreML / ANE. Useful when CoreML EP misbehaves on a
+   *  specific machine. */
+  disable_coreml: boolean;
+};
+
 export type AppSettings = {
   engine: EngineSettings;
   models: ModelSettings;
   mcp: McpSettings;
+  advanced: AdvancedSettings;
   /** Currently-selected voice id (a key from the voice library). */
   active_voice_id: string | null;
 };
@@ -218,7 +234,8 @@ export type VoiceEngineKind =
 
 export type VoiceSource =
   | { kind: "uploaded" }
-  | { kind: "imported_voicebox"; profile_id: string };
+  | { kind: "imported_voicebox"; profile_id: string }
+  | { kind: "bundled" };
 
 export type VoiceManifest = {
   id: string;
@@ -285,6 +302,35 @@ export async function importVoiceboxProfiles(args: {
 
 export async function setActiveVoice(id: string | null): Promise<void> {
   return invoke("set_active_voice", { id });
+}
+
+/** Atomic engine + voice activation. Writes `models.tts_engine`
+ *  and `active_voice_id` together under one settings-mutex critical
+ *  section. Use this from voice rows when picking a specific
+ *  cloning voice — both fields change as a single transition. */
+export async function activateVoice(args: {
+  ttsEngine: string;
+  voiceId: string | null;
+}): Promise<void> {
+  return invoke("activate_voice", {
+    ttsEngine: args.ttsEngine,
+    voiceId: args.voiceId,
+  });
+}
+
+/** Atomic engine-only activation. Writes `models.tts_engine` and
+ *  optionally clears `active_voice_id`. Use from engine cards:
+ *  `clearVoice: true` for Kokoro / Piper (drop any stale cloning-
+ *  voice selection), `clearVoice: false` for cloning engines (keep
+ *  the user's previously-picked voice). */
+export async function activateEngine(args: {
+  ttsEngine: string;
+  clearVoice: boolean;
+}): Promise<void> {
+  return invoke("activate_engine", {
+    ttsEngine: args.ttsEngine,
+    clearVoice: args.clearVoice,
+  });
 }
 
 export async function getActiveVoice(): Promise<string | null> {

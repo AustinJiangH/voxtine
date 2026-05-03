@@ -4,35 +4,37 @@
 // restart). The header surfaces this explicitly.
 //
 // Sections:
-//   * Engine — greeting, system prompt, filler audio
-//   * Models — per-backend model paths (LLM / STT / TTS / VAD).
-//              Picker lists files found in the platform cache dir;
-//              "Default" entry falls back to env-var / built-in.
+//   * Engine — greeting, system prompt, filler audio, thinking mode
 //   * MCP servers — list of stdio MCP server entries (add / remove
 //                   / enable / edit command + args).
+//
+// Model selection lives on its own page (`/models`); this page
+// intentionally does NOT expose per-backend model paths to avoid two
+// disagreeing sources of truth for "what model is active".
 
-import { useEffect, useState } from "react";
-import {
-  AppSettings,
-  CachedModel,
-  ModelKind,
-  ModelSettings,
-  getSettings,
-  listCachedModels,
-  updateSettings,
-} from "../../lib/tauri";
+import { useEffect, useRef, useState } from "react";
+import { AppSettings, getSettings, updateSettings } from "../../lib/tauri";
 
 type LoadState =
   | { kind: "loading" }
   | { kind: "loaded"; saved: AppSettings; draft: AppSettings }
   | { kind: "error"; message: string };
 
+type SaveStatus =
+  | { kind: "idle" }
+  | { kind: "pending" }
+  | { kind: "saving" }
+  | { kind: "saved"; at: number }
+  | { kind: "error"; message: string };
+
+// Debounce window before an edit becomes a write. Long enough that
+// typing in the system_prompt textarea coalesces into one save per
+// pause, short enough that toggles feel instant.
+const AUTO_SAVE_DEBOUNCE_MS = 400;
+
 export function SettingsPage() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
-  const [saving, setSaving] = useState(false);
-  const [savedAt, setSavedAt] = useState<number | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [cachedModels, setCachedModels] = useState<CachedModel[]>([]);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
 
   useEffect(() => {
     let alive = true;
@@ -45,16 +47,47 @@ export function SettingsPage() {
         if (!alive) return;
         setState({ kind: "error", message: String(e) });
       });
-    listCachedModels()
-      .then((ms) => alive && setCachedModels(ms))
-      .catch(() => {
-        /* missing model dir is non-fatal — picker just shows
-         * "Default" only. */
-      });
     return () => {
       alive = false;
     };
   }, []);
+
+  // Auto-save: every time `draft` diverges from `saved`, schedule a
+  // debounced write. The latest draft always wins — if the user
+  // types four characters in 100ms only the final value is sent.
+  // Keep the timer in a ref so cleanup can cancel a pending save when
+  // a fresh edit arrives or the component unmounts.
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (state.kind !== "loaded") return;
+    if (deepEqual(state.draft, state.saved)) return;
+    setSaveStatus({ kind: "pending" });
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    const draftSnapshot = state.draft;
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      setSaveStatus({ kind: "saving" });
+      updateSettings(draftSnapshot)
+        .then(() => {
+          setState((prev) =>
+            prev.kind === "loaded"
+              ? { ...prev, saved: draftSnapshot }
+              : prev,
+          );
+          setSaveStatus({ kind: "saved", at: Date.now() });
+        })
+        .catch((e: unknown) => {
+          console.error("auto-save failed", e);
+          setSaveStatus({ kind: "error", message: String(e) });
+        });
+    }, AUTO_SAVE_DEBOUNCE_MS);
+    return () => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+    };
+  }, [state]);
 
   if (state.kind === "loading") {
     return (
@@ -78,8 +111,6 @@ export function SettingsPage() {
     );
   }
 
-  const dirty = JSON.stringify(state.draft) !== JSON.stringify(state.saved);
-
   const update = (patch: Partial<AppSettings>) => {
     setState((prev) =>
       prev.kind === "loaded"
@@ -89,31 +120,10 @@ export function SettingsPage() {
   };
   const updateEngine = (patch: Partial<AppSettings["engine"]>) =>
     update({ engine: { ...state.draft.engine, ...patch } });
-  const updateModels = (patch: Partial<AppSettings["models"]>) =>
-    update({ models: { ...state.draft.models, ...patch } });
   const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
     update({ mcp: { ...state.draft.mcp, ...patch } });
-
-  const save = async () => {
-    if (!dirty || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await updateSettings(state.draft);
-      setState({ kind: "loaded", saved: state.draft, draft: state.draft });
-      setSavedAt(Date.now());
-    } catch (e) {
-      console.error("save settings failed", e);
-      setSaveError(String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const reset = () => {
-    if (state.kind !== "loaded") return;
-    setState({ kind: "loaded", saved: state.saved, draft: state.saved });
-  };
+  const updateAdvanced = (patch: Partial<AppSettings["advanced"]>) =>
+    update({ advanced: { ...state.draft.advanced, ...patch } });
 
   return (
     <Sheet>
@@ -121,14 +131,10 @@ export function SettingsPage() {
         <div>
           <h2 className="m-0 mb-0.5 text-[22px] font-semibold">Settings</h2>
           <p className="m-0 text-[var(--color-text-secondary)] text-[13px]">
-            Changes apply on the next app launch.
+            Changes save automatically and apply on the next app launch.
           </p>
         </div>
-        {savedAt && !dirty && !saveError && (
-          <span className="text-[11px] text-[var(--color-ok)] font-medium">
-            Saved
-          </span>
-        )}
+        <SaveIndicator status={saveStatus} />
       </header>
 
       <Section
@@ -165,13 +171,13 @@ export function SettingsPage() {
       </Section>
 
       <Section
-        label="Models"
-        hint="Empty = use the env var or built-in default. Picker lists files found in the platform cache dir (typically ~/.cache/voixtin/models)."
+        label="Thinking mode"
+        hint="When enabled, reasoning-capable models (Qwen3, etc.) emit a private reasoning step before their reply. Adds latency; reasoning is rendered in a separate bubble and never spoken."
       >
-        <ModelPickers
-          models={state.draft.models}
-          cached={cachedModels}
-          onChange={(patch) => updateModels(patch)}
+        <Toggle
+          checked={state.draft.engine.thinking_enabled}
+          onChange={(v) => updateEngine({ thinking_enabled: v })}
+          label={state.draft.engine.thinking_enabled ? "Enabled" : "Disabled"}
         />
       </Section>
 
@@ -185,31 +191,129 @@ export function SettingsPage() {
         />
       </Section>
 
-      {(dirty || saveError) && (
-        <div className="sticky bottom-[-12px] -mx-9 mt-6 px-9 py-3 flex items-center justify-end gap-2 bg-[var(--color-surface-1)] border-t border-[var(--color-hairline)] backdrop-blur-[20px]">
-          {saveError && (
-            <span className="mr-auto text-[12px] text-[var(--color-danger)]">
-              Save failed: {saveError}
-            </span>
-          )}
-          <button
-            onClick={reset}
-            disabled={saving}
-            className="px-3.5 py-1.5 rounded-[10px] text-[12px] font-medium text-[var(--color-text-secondary)] hover:bg-[var(--color-accent-soft)] disabled:opacity-50"
-          >
-            Discard
-          </button>
-          <button
-            onClick={save}
-            disabled={saving || !dirty}
-            className="px-4 py-1.5 rounded-[10px] text-[12px] font-medium bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] disabled:opacity-50"
-          >
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </div>
-      )}
+      <DeveloperSection
+        advanced={state.draft.advanced}
+        onChange={updateAdvanced}
+      />
     </Sheet>
   );
+}
+
+function DeveloperSection({
+  advanced,
+  onChange,
+}: {
+  advanced: AppSettings["advanced"];
+  onChange: (patch: Partial<AppSettings["advanced"]>) => void;
+}) {
+  // Collapsed by default — these toggles are escape hatches for
+  // diagnosing audio / inference oddities, not consumer knobs.
+  // Keeping them out of the main flow stops users wandering in and
+  // disabling hardware acceleration without realising what they
+  // gave up.
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="mb-5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-baseline gap-2 mb-2 text-left"
+      >
+        <span className="text-[12px] uppercase tracking-[0.06em] font-semibold text-[var(--color-text-tertiary)]">
+          Developer
+        </span>
+        <span className="text-[11px] text-[var(--color-text-tertiary)]">
+          {open ? "▾ hide" : "▸ show"}
+        </span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+            Escape hatches for hardware acceleration. Leave off unless
+            you're diagnosing a specific issue. Both flags only affect
+            macOS; on other platforms they're no-ops.
+          </p>
+          <div className="flex items-start gap-3">
+            <Toggle
+              checked={advanced.disable_vpio}
+              onChange={(v) => onChange({ disable_vpio: v })}
+              label="Disable VPIO"
+            />
+            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+              Force the cpal audio backend instead of VPIO (hardware
+              echo cancellation). Use if AVAudioEngine misbehaves on
+              this machine.
+            </p>
+          </div>
+          <div className="flex items-start gap-3">
+            <Toggle
+              checked={advanced.disable_coreml}
+              onChange={(v) => onChange({ disable_coreml: v })}
+              label="Disable CoreML for Whisper-ONNX"
+            />
+            <p className="m-0 text-[12px] text-[var(--color-text-tertiary)] leading-snug">
+              Force the Whisper-ONNX encoder onto the CPU EP instead
+              of CoreML / ANE. No effect on the GGML / whisper.cpp
+              path.
+            </p>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SaveIndicator({ status }: { status: SaveStatus }) {
+  switch (status.kind) {
+    case "idle":
+      return null;
+    case "pending":
+    case "saving":
+      return (
+        <span className="text-[11px] font-medium text-[var(--color-text-tertiary)]">
+          Saving…
+        </span>
+      );
+    case "saved":
+      return (
+        <span className="text-[11px] font-medium text-[var(--color-ok)]">
+          Saved
+        </span>
+      );
+    case "error":
+      return (
+        <span
+          title={status.message}
+          className="text-[11px] font-medium text-[var(--color-danger)]"
+        >
+          Save failed
+        </span>
+      );
+  }
+}
+
+// Structural deep-equal that's stable for our settings shape (toml-
+// roundtrip-safe primitives + plain objects/arrays). `JSON.stringify`
+// would also work but isn't reorder-stable; keys arrive in the same
+// order from `getSettings`/`updateSettings` today, so this is just
+// belt-and-braces.
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null) return a === b;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => deepEqual(v, b[i]));
+  }
+  if (typeof a === "object") {
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const akeys = Object.keys(ao);
+    const bkeys = Object.keys(bo);
+    if (akeys.length !== bkeys.length) return false;
+    return akeys.every((k) => deepEqual(ao[k], bo[k]));
+  }
+  return false;
 }
 
 // ---- Layout primitives -----------------------------------------
@@ -248,107 +352,6 @@ function Section({
       {children}
     </section>
   );
-}
-
-// ---- Model pickers ---------------------------------------------
-
-function ModelPickers({
-  models,
-  cached,
-  onChange,
-}: {
-  models: ModelSettings;
-  cached: CachedModel[];
-  onChange: (patch: Partial<ModelSettings>) => void;
-}) {
-  return (
-    <div className="flex flex-col gap-2">
-      <ModelPicker
-        label="LLM"
-        kind="llm"
-        value={models.llm}
-        cached={cached}
-        onChange={(v) => onChange({ llm: v })}
-      />
-      <ModelPicker
-        label="STT (Whisper)"
-        kind="stt_whisper"
-        value={models.stt}
-        cached={cached}
-        onChange={(v) => onChange({ stt: v })}
-      />
-      <ModelPicker
-        label="TTS (Kokoro)"
-        kind="tts_kokoro"
-        value={models.tts_kokoro}
-        cached={cached}
-        onChange={(v) => onChange({ tts_kokoro: v })}
-      />
-      <ModelPicker
-        label="TTS (Piper)"
-        kind="tts_piper"
-        value={models.tts_piper}
-        cached={cached}
-        onChange={(v) => onChange({ tts_piper: v })}
-      />
-      <ModelPicker
-        label="VAD (Silero)"
-        kind="vad"
-        value={models.vad}
-        cached={cached}
-        onChange={(v) => onChange({ vad: v })}
-      />
-    </div>
-  );
-}
-
-function ModelPicker({
-  label,
-  kind,
-  value,
-  cached,
-  onChange,
-}: {
-  label: string;
-  kind: ModelKind;
-  value: string;
-  cached: CachedModel[];
-  onChange: (v: string) => void;
-}) {
-  const options = cached.filter((m) => m.kind === kind);
-  return (
-    <div className="grid grid-cols-[120px_1fr] gap-3 items-center">
-      <span className="text-[12px] text-[var(--color-text-secondary)]">
-        {label}
-      </span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] transition-[border-color,box-shadow] duration-150"
-      >
-        <option value="">Default</option>
-        {options.map((m) => (
-          <option key={m.path} value={m.path}>
-            {m.path} ({formatBytes(m.size_bytes)})
-          </option>
-        ))}
-        {/* Allow keeping a custom value that isn't in the cached
-         * list (e.g. user typed a path manually in the TOML or the
-         * model was deleted from the cache after selection). */}
-        {value &&
-          !options.some((m) => m.path === value) && (
-            <option value={value}>{value} (custom)</option>
-          )}
-      </select>
-    </div>
-  );
-}
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
 // ---- MCP servers editor ----------------------------------------

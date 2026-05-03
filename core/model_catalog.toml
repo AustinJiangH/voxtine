@@ -1,0 +1,291 @@
+# Model catalog — single source of truth for downloadable model
+# assets the Tauri app exposes on the Models page.
+#
+# Format: each `[[asset]]` block describes one downloadable file. The
+# downloader fetches `url` into `<models_root>/<path>` and the engine
+# reads it from there at boot. Add new entries by appending another
+# block; nothing in Rust needs to change. The file is embedded into
+# the binary at build time via `include_str!` so a stale catalog
+# can't be shipped against new code.
+#
+# Fields:
+#   id    — short stable identifier referenced from `STT_CHOICES` /
+#           `LLM_CHOICES` / `TTS_CHOICES` in the frontend Models page
+#           and from `required_asset_ids` in settings.rs. Renaming is
+#           a breaking change.
+#   label — human-readable name shown in the UI.
+#   path  — relative path under the models cache root. `.zip`
+#           extensions trigger the unpack-after-download path
+#           (.mlmodelc bundles).
+#   url   — direct file URL. HuggingFace `/resolve/main/...` URLs are
+#           ideal — they bypass the LFS pointer dance and stream the
+#           real bytes.
+#   kind  — one of `llm | stt_whisper | tts_kokoro | tts_piper |
+#           tts_chatterbox | vad | other`. Drives icon + section
+#           routing in the cached-models picker.
+#
+# When adding a multi-file model (e.g. ONNX with external weights),
+# list each file as its own `[[asset]]`. The bundle ties them
+# together via the `assetIds` array on the matching `ModelChoice`.
+
+# ---- STT: Whisper GGML (whisper.cpp + Metal, primary on Apple) ----
+
+[[asset]]
+id    = "whisper_ggml"
+label = "Whisper base.en (GGML, whisper.cpp + Metal)"
+path  = "whisper-ggml/ggml-base.en.bin"
+url   = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"
+kind  = "stt_whisper"
+
+# ANE encoder companion: when present, whisper.cpp runs the encoder
+# on the Apple Neural Engine (~3× speedup). The `.zip` path triggers
+# auto-unpack into the `.mlmodelc/` directory next to the GGML file.
+[[asset]]
+id    = "whisper_ggml_coreml"
+label = "Whisper base.en — Apple Neural Engine encoder (CoreML)"
+path  = "whisper-ggml/ggml-base.en-encoder.mlmodelc.zip"
+url   = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-encoder.mlmodelc.zip"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_ggml"
+label = "Whisper large-v3-turbo (GGML, whisper.cpp + Metal)"
+path  = "whisper-ggml/ggml-large-v3-turbo.bin"
+url   = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_ggml_coreml"
+label = "Whisper large-v3-turbo — Apple Neural Engine encoder (CoreML)"
+path  = "whisper-ggml/ggml-large-v3-turbo-encoder.mlmodelc.zip"
+url   = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip"
+kind  = "stt_whisper"
+
+# ---- STT: Whisper ONNX (ORT + CoreML EP, fallback) --------------
+
+[[asset]]
+id    = "whisper_encoder"
+label = "Whisper base.en encoder (ONNX, fallback)"
+path  = "whisper-base.en/encoder_model.onnx"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/encoder_model.onnx"
+kind  = "stt_whisper"
+
+# Merged decoder with KV-cache support — ~3-5× faster decode than
+# the plain `decoder_model.onnx`. Slightly larger on disk.
+[[asset]]
+id    = "whisper_decoder"
+label = "Whisper base.en decoder (merged, KV-cache)"
+path  = "whisper-base.en/decoder_model_merged.onnx"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/onnx/decoder_model_merged.onnx"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_tokenizer"
+label = "Whisper base.en tokenizer"
+path  = "whisper-base.en/tokenizer.json"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/tokenizer.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_preprocessor"
+label = "Whisper base.en preprocessor config"
+path  = "whisper-base.en/preprocessor_config.json"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/preprocessor_config.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_config"
+label = "Whisper base.en config"
+path  = "whisper-base.en/config.json"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/config.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_generation_config"
+label = "Whisper base.en generation config"
+path  = "whisper-base.en/generation_config.json"
+url   = "https://huggingface.co/onnx-community/whisper-base.en/resolve/main/generation_config.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_encoder"
+label = "Whisper large-v3-turbo encoder"
+path  = "whisper-large-v3-turbo/encoder_model.onnx"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/encoder_model_quantized.onnx"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_decoder"
+label = "Whisper large-v3-turbo decoder"
+path  = "whisper-large-v3-turbo/decoder_model.onnx"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/onnx/decoder_model_quantized.onnx"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_tokenizer"
+label = "Whisper large-v3-turbo tokenizer"
+path  = "whisper-large-v3-turbo/tokenizer.json"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/tokenizer.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_preprocessor"
+label = "Whisper large-v3-turbo preprocessor config"
+path  = "whisper-large-v3-turbo/preprocessor_config.json"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/preprocessor_config.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_config"
+label = "Whisper large-v3-turbo config"
+path  = "whisper-large-v3-turbo/config.json"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/config.json"
+kind  = "stt_whisper"
+
+[[asset]]
+id    = "whisper_ltv_gen_config"
+label = "Whisper large-v3-turbo generation config"
+path  = "whisper-large-v3-turbo/generation_config.json"
+url   = "https://huggingface.co/onnx-community/whisper-large-v3-turbo/resolve/main/generation_config.json"
+kind  = "stt_whisper"
+
+# ---- VAD --------------------------------------------------------
+
+[[asset]]
+id    = "silero_vad"
+label = "Silero VAD"
+path  = "silero-vad/silero_vad.onnx"
+url   = "https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx"
+kind  = "vad"
+
+# ---- TTS: Kokoro ------------------------------------------------
+
+[[asset]]
+id    = "kokoro_model"
+label = "Kokoro 82M quantized model"
+path  = "kokoro/model_quantized.onnx"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx"
+kind  = "tts_kokoro"
+
+[[asset]]
+id    = "kokoro_voice_af_heart"
+label = "Kokoro af_heart voice"
+path  = "kokoro/voices/af_heart.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin"
+kind  = "tts_kokoro"
+
+# ---- TTS: Piper -------------------------------------------------
+
+[[asset]]
+id    = "piper_voice"
+label = "Piper Ukrainian voice"
+path  = "piper/uk_UA-ukrainian_tts-medium/voice.onnx"
+url   = "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx"
+kind  = "tts_piper"
+
+[[asset]]
+id    = "piper_voice_config"
+label = "Piper Ukrainian voice config"
+path  = "piper/uk_UA-ukrainian_tts-medium/voice.onnx.json"
+url   = "https://huggingface.co/rhasspy/piper-voices/resolve/main/uk/uk_UA/ukrainian_tts/medium/uk_UA-ukrainian_tts-medium.onnx.json"
+kind  = "tts_piper"
+
+# ---- TTS: Chatterbox Turbo (ResembleAI) -------------------------
+# Files live under the `onnx/` subdirectory in the upstream HF repo,
+# but the runtime expects them at the bundle's directory root, so
+# the download path is flat. Each `.onnx` file uses external weights
+# (`.onnx_data` sidecar) — both must be downloaded; ORT auto-loads
+# the sidecar when it sits next to the `.onnx`.
+
+[[asset]]
+id    = "chatterbox_embed_tokens"
+label = "Chatterbox Turbo embed_tokens"
+path  = "chatterbox-turbo-ONNX/embed_tokens.onnx"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/embed_tokens.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_embed_tokens_data"
+label = "Chatterbox Turbo embed_tokens (external weights)"
+path  = "chatterbox-turbo-ONNX/embed_tokens.onnx_data"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/embed_tokens.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_speech_encoder"
+label = "Chatterbox Turbo speech_encoder"
+path  = "chatterbox-turbo-ONNX/speech_encoder.onnx"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/speech_encoder.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_speech_encoder_data"
+label = "Chatterbox Turbo speech_encoder (external weights)"
+path  = "chatterbox-turbo-ONNX/speech_encoder.onnx_data"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/speech_encoder.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_language_model"
+label = "Chatterbox Turbo language_model"
+path  = "chatterbox-turbo-ONNX/language_model.onnx"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/language_model.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_language_model_data"
+label = "Chatterbox Turbo language_model (external weights)"
+path  = "chatterbox-turbo-ONNX/language_model.onnx_data"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/language_model.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_conditional_decoder"
+label = "Chatterbox Turbo conditional_decoder"
+path  = "chatterbox-turbo-ONNX/conditional_decoder.onnx"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/conditional_decoder.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_conditional_decoder_data"
+label = "Chatterbox Turbo conditional_decoder (external weights)"
+path  = "chatterbox-turbo-ONNX/conditional_decoder.onnx_data"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/onnx/conditional_decoder.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_tokenizer"
+label = "Chatterbox Turbo tokenizer"
+path  = "chatterbox-turbo-ONNX/tokenizer.json"
+url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/tokenizer.json"
+kind  = "tts_chatterbox"
+
+# ---- LLM: Qwen3 family ------------------------------------------
+
+[[asset]]
+id    = "qwen3_4b_gguf"
+label = "Qwen3 4B Instruct GGUF"
+path  = "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+url   = "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+kind  = "llm"
+
+[[asset]]
+id    = "qwen3_8b_gguf"
+label = "Qwen3 8B Instruct GGUF"
+path  = "llm/Qwen3-8B-Q4_K_M.gguf"
+url   = "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"
+kind  = "llm"
+
+[[asset]]
+id    = "qwen3_30b_a3b_gguf"
+label = "Qwen3 30B-A3B Instruct GGUF"
+path  = "llm/Qwen3-30B-A3B-Q4_K_M.gguf"
+url   = "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf"
+kind  = "llm"
+
+[[asset]]
+id    = "qwen3_32b_gguf"
+label = "Qwen3 32B Instruct GGUF"
+path  = "llm/Qwen3-32B-Q4_K_M.gguf"
+url   = "https://huggingface.co/unsloth/Qwen3-32B-GGUF/resolve/main/Qwen3-32B-Q4_K_M.gguf"
+kind  = "llm"

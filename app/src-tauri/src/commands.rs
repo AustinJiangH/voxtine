@@ -28,6 +28,10 @@ pub struct AppEngineConfig {
     pub filler_enabled: Option<bool>,
     #[serde(default)]
     pub thinking_sound_enabled: Option<bool>,
+    /// Forwarded to `EngineBuilder::with_thinking`. None falls
+    /// through to the persisted setting in `EngineSettings`.
+    #[serde(default)]
+    pub thinking_enabled: Option<bool>,
 }
 
 #[tauri::command]
@@ -80,6 +84,9 @@ async fn initialize_inner(
         thinking_sound_enabled: config
             .thinking_sound_enabled
             .or(Some(settings.engine.thinking_sound_enabled)),
+        thinking_enabled: config
+            .thinking_enabled
+            .or(Some(settings.engine.thinking_enabled)),
     };
     let (reply, rx) = oneshot::channel();
     let cmd = if reinit {
@@ -129,7 +136,18 @@ pub fn get_settings() -> AppSettings {
 
 #[tauri::command]
 pub fn update_settings(settings: AppSettings) -> Result<(), String> {
-    settings::save(&settings).map_err(|e| format!("{e:#}"))
+    // Take the settings lock for symmetry with `set_active_voice`
+    // and `activate_voice` — every settings.toml writer goes
+    // through `settings::modify` so a "full replace" save can't
+    // interleave with a compound-update RMW. Throw away the
+    // returned snapshot (we don't need to read it back; the
+    // frontend already has the value it just wrote).
+    settings::modify(|cur| {
+        *cur = settings;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -163,8 +181,8 @@ pub async fn download_default_models<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ModelCacheStatus, String> {
     let ids = settings::default_model_assets()
-        .into_iter()
-        .map(|asset| asset.id.to_string())
+        .iter()
+        .map(|asset| asset.id.clone())
         .collect::<Vec<_>>();
     download_model_assets_inner(app, ids).await
 }
@@ -217,7 +235,7 @@ pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, S
             .iter()
             .find(|a| a.id == id.as_str())
             .ok_or_else(|| format!("unknown asset id: {id}"))?;
-        let path = root.join(asset.path);
+        let path = root.join(&asset.path);
         if let Some(parent) = path.parent() {
             touched_parents.insert(parent.to_path_buf());
         }
@@ -285,13 +303,12 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
     let root = settings::default_models_root();
     std::fs::create_dir_all(&root).map_err(|e| format!("creating model cache {root:?}: {e}"))?;
     let catalog = settings::default_model_assets();
-    let assets = asset_ids
+    let assets: Vec<&settings::DefaultModelAsset> = asset_ids
         .iter()
         .map(|id| {
             catalog
                 .iter()
-                .find(|asset| asset.id == id)
-                .copied()
+                .find(|asset| asset.id == *id)
                 .ok_or_else(|| format!("unknown model asset id: {id}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -304,7 +321,7 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
     };
 
     for (idx, asset) in assets.iter().enumerate() {
-        let dest = root.join(asset.path);
+        let dest = root.join(&asset.path);
         let completed = idx + 1;
         if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
             emit_progress(
@@ -329,14 +346,14 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
         let _ = std::fs::remove_file(&partial);
 
         // Fetch content-length first so we can show byte progress.
-        let bytes_total = get_content_length(curl, asset.url).await.unwrap_or(0);
+        let bytes_total = get_content_length(curl, &asset.url).await.unwrap_or(0);
 
         emit_progress(&app, asset, "downloading", idx, total, 0, bytes_total, None);
 
         let mut child = Command::new(curl)
             .args(["-L", "--fail", "--show-error", "--silent", "--output"])
             .arg(&partial)
-            .arg(asset.url)
+            .arg(&asset.url)
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("starting curl for {}: {e}", asset.label))?;
@@ -347,9 +364,9 @@ async fn download_model_assets_inner<R: tauri::Runtime>(
         // Poll the partial file size every 400ms and emit byte progress.
         let poll_partial = partial.clone();
         let poll_app = app.clone();
-        let poll_asset_id = asset.id.to_string();
-        let poll_asset_label = asset.label.to_string();
-        let poll_asset_path = asset.path.to_string();
+        let poll_asset_id = asset.id.clone();
+        let poll_asset_label = asset.label.clone();
+        let poll_asset_path = asset.path.clone();
         let poll_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let poll_done2 = poll_done.clone();
 
@@ -570,10 +587,16 @@ fn emit_progress<R: tauri::Runtime>(
 // State — it's cheap (a few `dirs::config_dir` lookups) and keeps the
 // command bodies small.
 
-/// List every voice in the local library, newest-first.
+/// List every voice in the local library, newest-first. Lazily
+/// seeds the bundled default voices on first call when the voices
+/// directory is empty — so a fresh install gets working Chatterbox
+/// references without the user having to upload anything. The seed
+/// is a no-op once any voice exists on disk, so the cost is one
+/// `read_dir` per call after that.
 #[tauri::command]
 pub fn list_voices() -> Result<Vec<VoiceManifest>, String> {
     let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    voices::seed_default_voices(&root);
     voices::list_voices(&root).map_err(|e| format!("{e:#}"))
 }
 
@@ -650,9 +673,67 @@ pub fn import_voicebox_profiles(
 /// wants the change applied immediately.
 #[tauri::command]
 pub fn set_active_voice(id: Option<String>) -> Result<(), String> {
-    let mut s = settings::load();
-    s.active_voice_id = id;
-    settings::save(&s).map_err(|e| format!("{e:#}"))
+    settings::modify(|s| {
+        s.active_voice_id = id;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomic engine-and-voice activation. Sets `models.tts_engine`
+/// and `active_voice_id` together under a single `settings::modify`
+/// critical section so two concurrent activations (rapid
+/// double-click) can't drop one of the writes.
+///
+/// Use this from voice rows — both fields change as a single
+/// observable transition. For engine cards that should NOT touch
+/// the active voice (cloning engines, where the user picked a
+/// voice earlier and we just want to switch which engine reads
+/// it), use [`activate_engine`] instead.
+///
+/// The previous flow was `update_settings → set_active_voice` from
+/// the frontend, two separate Tauri calls each doing their own
+/// load+save. Last-write-wins on the second `save` could clobber
+/// the first call's `tts_engine` write whenever a fresh activation
+/// arrived mid-flight.
+#[tauri::command]
+pub fn activate_voice(
+    tts_engine: String,
+    voice_id: Option<String>,
+) -> Result<(), String> {
+    settings::modify(|s| {
+        s.models.tts_engine = tts_engine;
+        s.active_voice_id = voice_id;
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomic engine-only activation. Sets `models.tts_engine` and
+/// optionally clears `active_voice_id` (for non-cloning engines,
+/// where a stale active voice would just confuse the UI).
+///
+/// `clear_voice = true` for Kokoro / Piper (the active voice is
+/// irrelevant; clearing prevents a "ghost" Active badge against an
+/// unrelated cloning voice). `clear_voice = false` for cloning
+/// engines, where the user's previously-picked voice should
+/// persist as the active one.
+#[tauri::command]
+pub fn activate_engine(
+    tts_engine: String,
+    clear_voice: bool,
+) -> Result<(), String> {
+    settings::modify(|s| {
+        s.models.tts_engine = tts_engine;
+        if clear_voice {
+            s.active_voice_id = None;
+        }
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// Convenience getter — `get_settings()` already exposes the field,

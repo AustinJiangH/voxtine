@@ -65,6 +65,13 @@ function Entry({ entry }: { entry: ConversationEntry }) {
         </Row>
       );
 
+    case "assistant_thinking":
+      return (
+        <Row align="left">
+          <ThinkingBubble>{entry.text}</ThinkingBubble>
+        </Row>
+      );
+
     case "assistant_streaming":
     case "assistant_sentence":
       return (
@@ -162,6 +169,23 @@ function Bubble({
   return (
     <div className={`${base} ${roleClass} ${partialClass} ${streamingClass}`}>
       {children}
+    </div>
+  );
+}
+
+function ThinkingBubble({ children }: { children: React.ReactNode }) {
+  // Reasoning content from `<think>` blocks. Visually distinct from
+  // the answer bubble: muted text, italic, dashed border, and a
+  // small "Thinking" label so the user can tell it's not the
+  // assistant's actual reply.
+  return (
+    <div className="max-w-[70%] rounded-[16px] rounded-bl-[6px] border border-dashed border-[var(--color-hairline)] bg-[var(--color-surface-0)] px-3.5 py-2.5">
+      <div className="mb-1 text-[10px] uppercase tracking-[0.06em] font-semibold text-[var(--color-text-tertiary)]">
+        Thinking
+      </div>
+      <div className="text-[13px] italic leading-[1.45] text-[var(--color-text-secondary)] whitespace-pre-wrap break-words">
+        {children}
+      </div>
     </div>
   );
 }

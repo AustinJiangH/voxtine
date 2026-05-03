@@ -176,17 +176,23 @@ where
 
     /// Pick the best audio I/O for the current platform + feature
     /// set. Symmetric with [`crate::engine::EngineBuilder::auto_audio_io`].
-    pub fn auto_audio_io(self) -> Result<Self> {
+    ///
+    /// `disable_vpio = true` forces the cpal fallback even on macOS.
+    /// Replaces the historical `VOIXTIN_DISABLE_VPIO` env var; the
+    /// caller (the Tauri app) reads its persisted setting and passes
+    /// it in here.
+    pub fn auto_audio_io(self, disable_vpio: bool) -> Result<Self> {
         #[cfg(all(target_os = "macos", feature = "vpio"))]
         {
-            if crate::audio::io::vpio::disabled_via_env() {
-                log::warn!("VPIO disabled via VOIXTIN_DISABLE_VPIO; using cpal");
+            if disable_vpio {
+                log::warn!("VPIO disabled via Settings.audio.disable_vpio; using cpal");
                 return self.cpal_defaults();
             }
             return self.vpio_defaults();
         }
         #[cfg(not(all(target_os = "macos", feature = "vpio")))]
         {
+            let _ = disable_vpio;
             self.cpal_defaults()
         }
     }

@@ -125,6 +125,11 @@ pub(crate) fn spawn<H: AgentHandler>(cfg: EventRouterConfig<H>) -> JoinHandle<()
                 }
                 PipelineEvent::LlmToken { text, .. } => handler.on_token(text),
                 PipelineEvent::LlmSentence { text, .. } => handler.on_sentence(text),
+                PipelineEvent::LlmThinkingDelta { .. } => {
+                    // Reasoning content has no handler hook today —
+                    // it's a UI-only side channel surfaced via the
+                    // broadcast tail (`EngineEvent::LlmThinkingDelta`).
+                }
                 PipelineEvent::LlmToolCall { .. } => {}
                 PipelineEvent::LlmFinished { .. } => {}
                 PipelineEvent::TurnMetrics(m) => handler.on_turn_metrics(m),

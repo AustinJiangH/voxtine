@@ -157,6 +157,17 @@ pub enum EngineEvent {
         at: Timestamp,
         turn_id: u64,
     },
+    /// Streaming reasoning content (`<think>...</think>`). Only
+    /// emitted when the engine has `enable_thinking = true`. The
+    /// frontend renders this in a separate "thinking" chat bubble
+    /// distinct from the main response. TTS does NOT speak this —
+    /// the LLM runtime never sends reasoning text through the
+    /// sentence accumulator that drives synthesis.
+    LlmThinkingDelta {
+        text: String,
+        at: Timestamp,
+        turn_id: u64,
+    },
     /// LLM is requesting a tool invocation. Subscribers (typically a
     /// dispatcher in the agent layer) are expected to execute the tool
     /// and re-launch generation with the result appended as
@@ -365,6 +376,9 @@ impl From<PipelineEvent> for EngineEvent {
             }
             PipelineEvent::LlmSentence { text, at, turn_id } => {
                 EngineEvent::LlmSentence { text, at: at.into(), turn_id }
+            }
+            PipelineEvent::LlmThinkingDelta { text, at, turn_id } => {
+                EngineEvent::LlmThinkingDelta { text, at: at.into(), turn_id }
             }
             PipelineEvent::LlmToolCall { call, at, turn_id } => {
                 EngineEvent::LlmToolCall { call, at: at.into(), turn_id }

@@ -94,18 +94,9 @@ pub(crate) fn mic_permission() -> MicPermission {
     MicPermission::Authorized
 }
 
-/// Runtime opt-out check for the `VOIXTIN_DISABLE_VPIO` env var.
-/// Returns true only for explicit affirmative values (`1`, `true`,
-/// case-insensitive). Empty / unset / `0` / `false` all leave VPIO
-/// enabled — so a stale empty entry in a `.env` file doesn't
-/// silently disable hardware AEC.
-#[cfg(all(target_os = "macos", feature = "vpio"))]
-pub(crate) fn disabled_via_env() -> bool {
-    match std::env::var("VOIXTIN_DISABLE_VPIO") {
-        Ok(val) => {
-            let v = val.trim().to_ascii_lowercase();
-            matches!(v.as_str(), "1" | "true")
-        }
-        Err(_) => false,
-    }
-}
+// `disabled_via_env` used to live here and read `VOIXTIN_DISABLE_VPIO`
+// out of the process env. It was removed in favour of a typed
+// `disable_vpio` parameter on `EngineBuilder::auto_audio_io`, fed by
+// the caller's persisted settings — keeps core free of global
+// environment reads. The Tauri app reads its `[advanced]` section in
+// `engine_driver` and passes the value in.
