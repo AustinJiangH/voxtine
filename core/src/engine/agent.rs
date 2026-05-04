@@ -162,7 +162,12 @@ where
     }
 
     /// Emit [`crate::event::EngineEvent::TtsAmplitude`] at ~50 Hz
-    /// during bot playback. Symmetric with
+    /// during bot playback (peak + RMS over a rolling 20 ms
+    /// window). Useful for lip-sync / orb-pulse animations.
+    /// Default `false` — embedders that don't drive avatars don't
+    /// pay for the broadcast. The boundary events
+    /// (`TtsPlaybackStarted` / `TtsPlaybackEnded`) always fire
+    /// regardless of this flag. Symmetric with
     /// `EngineBuilder::with_amplitude_stream` in Direct mode.
     pub fn with_amplitude_stream(mut self, enable: bool) -> Self {
         self.stream_amplitude = enable;

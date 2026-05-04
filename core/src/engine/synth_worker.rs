@@ -432,6 +432,19 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
         // with what the user is hearing AND yields the runtime
         // every window so the watchdog can fire its boundary
         // events on time.
+        //
+        // The yield is gated on a window filling. Implicit
+        // assumption: a TTS backend produces enough audio per
+        // frame that at least one ~20 ms window fills before the
+        // synth queue runs dry. Every backend in tree today
+        // (Kokoro / Piper / Chatterbox / Chatterbox-MTL /
+        // Qwen3-TTS) emits frames in the tens-to-hundreds-of-ms
+        // range, so this holds. If a future backend ever produces
+        // sub-20 ms frames, the inner loop loses its yield path
+        // and `TtsPlaybackStarted` ordering can slip again — at
+        // that point either move the yield to the per-frame
+        // branch unconditionally (cheap `tokio::task::yield_now`)
+        // or shrink the window.
         let mut amp_pace_start: Option<Instant> = None;
         let mut amp_windows_emitted: u32 = 0;
 
