@@ -964,6 +964,25 @@ impl RunningEngine {
         Ok(())
     }
 
+    /// Push a synthetic user message into the conversation, bypassing
+    /// VAD + STT. The pipeline runs LLM + TTS on `text` exactly as if
+    /// it had been transcribed from the mic — same history append, same
+    /// barge-in semantics, same event stream.
+    ///
+    /// Use cases: programmatic nudges from a UI ("the user touched
+    /// your hat" from a click handler), scripted demos, deterministic
+    /// tests. Silently dropped if `start_conversation()` hasn't been
+    /// called yet (matches what would happen to a real STT result
+    /// during the inactive state).
+    pub async fn inject_user_text(&self, text: String) -> Result<()> {
+        if let Some(tx) = self.core.conv_cmd_tx.as_ref() {
+            tx.send(ConversationCommand::InjectUserText(text))
+                .await
+                .map_err(|_| anyhow!("pipeline is no longer running"))?;
+        }
+        Ok(())
+    }
+
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.core.pipeline_task.await;

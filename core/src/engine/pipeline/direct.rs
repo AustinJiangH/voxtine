@@ -32,6 +32,13 @@ pub enum ConversationCommand {
     /// 4. Mark the conversation inactive — audio is drained but no VAD
     ///    / STT / LLM work happens until `Start` fires again.
     End,
+    /// Inject a synthetic user message into the conversation, bypassing
+    /// VAD + STT. The pipeline runs the LLM + TTS on `text` exactly as
+    /// if it had been transcribed from the mic — same history append,
+    /// same barge-in semantics, same event stream. Use cases: programmatic
+    /// nudges (e.g. "the user touched your hat" from a UI click handler),
+    /// scripted demos, deterministic tests.
+    InjectUserText(String),
 }
 
 /// Sender handle for conversation commands. Held by the engine surface
@@ -432,6 +439,41 @@ where
                         Some(ConversationCommand::Start) => self.handle_start_conversation(),
                         Some(ConversationCommand::End) => {
                             self.handle_end_conversation().await;
+                        }
+                        Some(ConversationCommand::InjectUserText(text)) => {
+                            // Drop on the floor if the conversation isn't
+                            // active — matches what would happen to a
+                            // real STT result during inactive state, no
+                            // need to special-case.
+                            if !self.conversation_active {
+                                tracing::debug!(
+                                    "pipeline: ignoring InjectUserText while conversation inactive"
+                                );
+                                continue;
+                            }
+                            // Synthetic timing — there's no speech to
+                            // measure against. STT-final-latency = zero
+                            // since we skipped STT. speculation_hit =
+                            // None because nothing speculated on it.
+                            let now = Instant::now();
+                            spawn_normal_llm_run(
+                                self.llm.clone(),
+                                text,
+                                self.event_tx.clone(),
+                                self.transcription.barge_in(),
+                                now,
+                                now,
+                                Duration::ZERO,
+                                None,
+                                #[cfg(feature = "mcp")]
+                                self.mcp_dispatcher.clone(),
+                                self.system_prompt.clone(),
+                                self.sampling.clone(),
+                                self.history.clone(),
+                                self.history_limit,
+                                self.enable_thinking,
+                                self.transcription.bot_response_in_flight(),
+                            ).await?;
                         }
                         None => {
                             // Channel closed — engine dropped its sender.
