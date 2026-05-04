@@ -42,10 +42,12 @@ import { VoiceboxImportModal } from "./VoiceboxImportModal";
 /// Engines surfaced in the Voices page picker. This is a smaller
 /// set than the engines voxtine-core can run — it lists the ones
 /// the user can actually pick + activate from this UI today.
-/// `chatterbox_multilingual` and `qwen3_tts` are valid backends in
-/// core but have no card here yet (no model bundle in the
-/// catalog); add them back when the bundles ship.
-type EngineKey = "kokoro" | "piper" | "chatterbox";
+type EngineKey =
+  | "kokoro"
+  | "piper"
+  | "chatterbox"
+  | "chatterbox_multilingual"
+  | "qwen3_tts";
 
 type EngineCard = {
   key: EngineKey;
@@ -106,6 +108,48 @@ const ENGINES: EngineCard[] = [
       "chatterbox_conditional_decoder",
       "chatterbox_conditional_decoder_data",
       "chatterbox_tokenizer",
+    ],
+  },
+  {
+    key: "chatterbox_multilingual",
+    ttsEngineValue: "chatterbox_multilingual",
+    voiceEngineKind: "chatterbox_multilingual",
+    label: "Chatterbox Multilingual (~3.1 GB)",
+    description:
+      "MIT-licensed voice cloning across 23 languages. Pick or upload a reference recording below; set the language on the voice manifest.",
+    cloning: true,
+    bundleAssetIds: [
+      "chatterbox_mtl_tokenizer",
+      "chatterbox_mtl_embed_tokens",
+      "chatterbox_mtl_embed_tokens_data",
+      "chatterbox_mtl_speech_encoder",
+      "chatterbox_mtl_speech_encoder_data",
+      "chatterbox_mtl_language_model",
+      "chatterbox_mtl_language_model_data",
+      "chatterbox_mtl_conditional_decoder",
+      "chatterbox_mtl_conditional_decoder_data",
+    ],
+  },
+  {
+    key: "qwen3_tts",
+    ttsEngineValue: "qwen3_tts",
+    voiceEngineKind: "qwen3_tts",
+    label: "Qwen3-TTS Base (~5.8 GB)",
+    description:
+      "Apache-2.0 streaming voice cloning across 10 languages. Larger and slower than Chatterbox; uses greedy sampling in v1.",
+    cloning: true,
+    bundleAssetIds: [
+      "qwen3_tts_speaker_encoder",
+      "qwen3_tts_text_embed_proj",
+      "qwen3_tts_codec_embed",
+      "qwen3_tts_talker_prefill",
+      "qwen3_tts_talker_step",
+      "qwen3_tts_local_prefill",
+      "qwen3_tts_local_step",
+      "qwen3_tts_local_lm_head",
+      "qwen3_tts_codec_decoder",
+      "qwen3_tts_vocab",
+      "qwen3_tts_merges",
     ],
   },
 ];

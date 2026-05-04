@@ -260,6 +260,167 @@ path  = "chatterbox-turbo-ONNX/tokenizer.json"
 url   = "https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/resolve/main/tokenizer.json"
 kind  = "tts_chatterbox"
 
+# ---- TTS: Chatterbox Multilingual (23 languages) ----------------
+# Same four-file ONNX shape as Turbo + tokenizer.json, but the
+# upstream HF repo nests the ONNX files under `onnx/` and the
+# runtime expects them at `<model_dir>/onnx/...`. Local paths
+# mirror the upstream layout so the runtime auto-resolves under
+# `<cache_dir>/chatterbox-multilingual-ONNX/` (matches
+# `core/src/settings/models.rs::tts_chatterbox_mtl` default).
+# Each `.onnx` ships paired with a `.onnx_data` external-weights
+# sidecar; both must be downloaded.
+
+[[asset]]
+id    = "chatterbox_mtl_tokenizer"
+label = "Chatterbox Multilingual tokenizer"
+path  = "chatterbox-multilingual-ONNX/tokenizer.json"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/tokenizer.json"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_embed_tokens"
+label = "Chatterbox Multilingual embed_tokens"
+path  = "chatterbox-multilingual-ONNX/onnx/embed_tokens.onnx"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/embed_tokens.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_embed_tokens_data"
+label = "Chatterbox Multilingual embed_tokens (external weights)"
+path  = "chatterbox-multilingual-ONNX/onnx/embed_tokens.onnx_data"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/embed_tokens.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_speech_encoder"
+label = "Chatterbox Multilingual speech_encoder"
+path  = "chatterbox-multilingual-ONNX/onnx/speech_encoder.onnx"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/speech_encoder.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_speech_encoder_data"
+label = "Chatterbox Multilingual speech_encoder (external weights)"
+path  = "chatterbox-multilingual-ONNX/onnx/speech_encoder.onnx_data"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/speech_encoder.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_language_model"
+label = "Chatterbox Multilingual language_model"
+path  = "chatterbox-multilingual-ONNX/onnx/language_model.onnx"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/language_model.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_language_model_data"
+label = "Chatterbox Multilingual language_model (external weights)"
+path  = "chatterbox-multilingual-ONNX/onnx/language_model.onnx_data"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/language_model.onnx_data"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_conditional_decoder"
+label = "Chatterbox Multilingual conditional_decoder"
+path  = "chatterbox-multilingual-ONNX/onnx/conditional_decoder.onnx"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/conditional_decoder.onnx"
+kind  = "tts_chatterbox"
+
+[[asset]]
+id    = "chatterbox_mtl_conditional_decoder_data"
+label = "Chatterbox Multilingual conditional_decoder (external weights)"
+path  = "chatterbox-multilingual-ONNX/onnx/conditional_decoder.onnx_data"
+url   = "https://huggingface.co/onnx-community/chatterbox-multilingual-ONNX/resolve/main/onnx/conditional_decoder.onnx_data"
+kind  = "tts_chatterbox"
+
+# ---- TTS: Qwen3-TTS Base (10 languages, streaming) --------------
+# Nine self-contained ONNX files (no `.onnx_data` sidecars — these
+# bake their weights inline) plus `configs/vocab.json` and
+# `configs/merges.txt` for the Qwen2 BPE tokenizer. Local paths
+# match the runtime's `<cache_dir>/qwen3-tts-streaming-onnx/...`
+# default (see `core/src/settings/models.rs::tts_qwen3_tts`).
+# Upstream nests the ONNX files under `qwen3-tts_onnx/`, but the
+# runtime expects them at the bundle root, so the download path is
+# flat. ~5.8 GB total — talker prefill + step (~1.7 GB each) and
+# text_embed_proj (~1.2 GB) dominate.
+
+[[asset]]
+id    = "qwen3_tts_speaker_encoder"
+label = "Qwen3-TTS speaker_encoder"
+path  = "qwen3-tts-streaming-onnx/speaker_encoder_model.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/speaker_encoder_model.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_text_embed_proj"
+label = "Qwen3-TTS text_embed_proj"
+path  = "qwen3-tts-streaming-onnx/text_embed_proj_model.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/text_embed_proj_model.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_codec_embed"
+label = "Qwen3-TTS talker_codec_embed"
+path  = "qwen3-tts-streaming-onnx/talker_codec_embed_model.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_codec_embed_model.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_talker_prefill"
+label = "Qwen3-TTS talker prefill (28-layer LM)"
+path  = "qwen3-tts-streaming-onnx/talker_model_prefill.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_model_prefill.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_talker_step"
+label = "Qwen3-TTS talker step (28-layer LM)"
+path  = "qwen3-tts-streaming-onnx/talker_model_step.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_model_step.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_local_prefill"
+label = "Qwen3-TTS local talker prefill"
+path  = "qwen3-tts-streaming-onnx/talker_local_model_prefill.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_local_model_prefill.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_local_step"
+label = "Qwen3-TTS local talker step"
+path  = "qwen3-tts-streaming-onnx/talker_local_model_step.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_local_model_step.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_local_lm_head"
+label = "Qwen3-TTS local LM head"
+path  = "qwen3-tts-streaming-onnx/talker_local_lm_head.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/talker_local_lm_head.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_codec_decoder"
+label = "Qwen3-TTS codec decoder (streaming)"
+path  = "qwen3-tts-streaming-onnx/codec_decoder_model.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/codec_decoder_model.onnx"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_vocab"
+label = "Qwen3-TTS BPE vocab"
+path  = "qwen3-tts-streaming-onnx/configs/vocab.json"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/configs/vocab.json"
+kind  = "other"
+
+[[asset]]
+id    = "qwen3_tts_merges"
+label = "Qwen3-TTS BPE merges"
+path  = "qwen3-tts-streaming-onnx/configs/merges.txt"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/configs/merges.txt"
+kind  = "other"
+
 # ---- LLM: Qwen3 family ------------------------------------------
 
 [[asset]]

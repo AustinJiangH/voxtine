@@ -681,27 +681,50 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
     }
 
     // TTS: pick the right bundle. `Auto` = legacy empty-string
-    // path → kokoro. ChatterboxMultilingual / Qwen3Tts / Sine
-    // don't have a model_catalog bundle today, so they report
-    // kokoro as required (matches the pre-typed match arm's
-    // `_` fallback).
+    // path → kokoro. `Sine` has no bundle (synthetic test
+    // backend); falls through to kokoro so the gate doesn't lie
+    // about a missing bundle.
     match settings.models.tts_engine {
         TtsEngine::Chatterbox => {
             req.insert("chatterbox_embed_tokens");
+            req.insert("chatterbox_embed_tokens_data");
             req.insert("chatterbox_speech_encoder");
+            req.insert("chatterbox_speech_encoder_data");
             req.insert("chatterbox_language_model");
+            req.insert("chatterbox_language_model_data");
             req.insert("chatterbox_conditional_decoder");
+            req.insert("chatterbox_conditional_decoder_data");
             req.insert("chatterbox_tokenizer");
+        }
+        TtsEngine::ChatterboxMultilingual => {
+            req.insert("chatterbox_mtl_tokenizer");
+            req.insert("chatterbox_mtl_embed_tokens");
+            req.insert("chatterbox_mtl_embed_tokens_data");
+            req.insert("chatterbox_mtl_speech_encoder");
+            req.insert("chatterbox_mtl_speech_encoder_data");
+            req.insert("chatterbox_mtl_language_model");
+            req.insert("chatterbox_mtl_language_model_data");
+            req.insert("chatterbox_mtl_conditional_decoder");
+            req.insert("chatterbox_mtl_conditional_decoder_data");
+        }
+        TtsEngine::Qwen3Tts => {
+            req.insert("qwen3_tts_speaker_encoder");
+            req.insert("qwen3_tts_text_embed_proj");
+            req.insert("qwen3_tts_codec_embed");
+            req.insert("qwen3_tts_talker_prefill");
+            req.insert("qwen3_tts_talker_step");
+            req.insert("qwen3_tts_local_prefill");
+            req.insert("qwen3_tts_local_step");
+            req.insert("qwen3_tts_local_lm_head");
+            req.insert("qwen3_tts_codec_decoder");
+            req.insert("qwen3_tts_vocab");
+            req.insert("qwen3_tts_merges");
         }
         TtsEngine::Piper => {
             req.insert("piper_voice");
             req.insert("piper_voice_config");
         }
-        TtsEngine::Auto
-        | TtsEngine::Kokoro
-        | TtsEngine::ChatterboxMultilingual
-        | TtsEngine::Qwen3Tts
-        | TtsEngine::Sine => {
+        TtsEngine::Auto | TtsEngine::Kokoro | TtsEngine::Sine => {
             req.insert("kokoro_model");
             req.insert("kokoro_voice_af_heart");
         }
