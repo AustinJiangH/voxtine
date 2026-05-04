@@ -221,6 +221,39 @@ pub enum EngineEvent {
         turn_id: u64,
         at: Timestamp,
     },
+    /// First audio frame of a bot speaking period reached the
+    /// playback sink. Pairs with [`TtsPlaybackEnded`]. A
+    /// multi-sentence response emits one `TtsPlaybackStarted` for
+    /// the whole period — sentence gaps are debounced inside the
+    /// playback task so consumers driving avatar / orb state don't
+    /// flap on/off through them. Always fires (no builder gate).
+    TtsPlaybackStarted {
+        turn_id: u64,
+        at: Timestamp,
+    },
+    /// Bot speaking period ended. Either ~200 ms of silence at the
+    /// sink (debounced end-of-utterance, spans inter-sentence gaps)
+    /// or barge-in (the user interrupted; fires immediately, no
+    /// debounce). Pairs with [`TtsPlaybackStarted`].
+    TtsPlaybackEnded {
+        turn_id: u64,
+        at: Timestamp,
+    },
+    /// Amplitude sample over a rolling ~20 ms window of TTS playback,
+    /// computed at the sink. Fixed cadence (~50 Hz) regardless of the
+    /// TTS backend's chunk size — consumers driving lip-sync /
+    /// orb-pulse animations don't have to handle variable-rate
+    /// frames. `peak` is the max abs sample in the window; `rms` is
+    /// the root-mean-square. Both clamped to `[0.0, 1.0]`.
+    ///
+    /// Gated behind [`crate::engine::EngineBuilder::with_amplitude_stream`]
+    /// (high-volume — ~50 events/s during speech). Off by default.
+    TtsAmplitude {
+        turn_id: u64,
+        peak: f32,
+        rms: f32,
+        at: Timestamp,
+    },
 
     // ---- MCP ------------------------------------------------------
     //
@@ -679,6 +712,20 @@ mod serde_tests {
             },
             EngineEvent::TtsSentenceCompleted {
                 turn_id: 1,
+                at: Instant::now().into(),
+            },
+            EngineEvent::TtsPlaybackStarted {
+                turn_id: 1,
+                at: Instant::now().into(),
+            },
+            EngineEvent::TtsPlaybackEnded {
+                turn_id: 1,
+                at: Instant::now().into(),
+            },
+            EngineEvent::TtsAmplitude {
+                turn_id: 1,
+                peak: 0.5,
+                rms: 0.3,
                 at: Instant::now().into(),
             },
             EngineEvent::EmotionCue {

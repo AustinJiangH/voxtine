@@ -145,6 +145,11 @@ where
     /// preserves the historical pass-through behaviour. Toggle via
     /// [`Self::with_emotion_cues`].
     parse_emotion_cues: bool,
+    /// Emit `EngineEvent::TtsAmplitude` at ~50 Hz during bot
+    /// playback. Default `false` — the boundary events
+    /// (`TtsPlaybackStarted` / `TtsPlaybackEnded`) always fire
+    /// regardless. Toggle via [`Self::with_amplitude_stream`].
+    stream_amplitude: bool,
 }
 
 impl<V, S, L, T> EngineBuilder<V, S, L, T>
@@ -174,6 +179,7 @@ where
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
             enable_thinking: false,
             parse_emotion_cues: false,
+            stream_amplitude: false,
         }
     }
 
@@ -195,6 +201,18 @@ where
     /// Default `false` (cues pass through unchanged).
     pub fn with_emotion_cues(mut self, enable: bool) -> Self {
         self.parse_emotion_cues = enable;
+        self
+    }
+
+    /// Emit [`crate::event::EngineEvent::TtsAmplitude`] at ~50 Hz
+    /// during bot playback (peak + RMS over a rolling 20 ms
+    /// window). Useful for lip-sync / orb-pulse animations.
+    /// Default `false` — embedders that don't drive avatars don't
+    /// pay for the broadcast. The boundary events
+    /// (`TtsPlaybackStarted` / `TtsPlaybackEnded`) always fire
+    /// regardless of this flag.
+    pub fn with_amplitude_stream(mut self, enable: bool) -> Self {
+        self.stream_amplitude = enable;
         self
     }
 
@@ -625,7 +643,13 @@ where
             synth_tx,
             synth_task,
             playback_task,
-        } = synth_worker::spawn(self.tts, Arc::clone(&sink), barge.clone(), broadcast_tx.clone());
+        } = synth_worker::spawn(
+            self.tts,
+            Arc::clone(&sink),
+            barge.clone(),
+            broadcast_tx.clone(),
+            self.stream_amplitude,
+        );
         let synth_tx_for_core = synth_tx.clone();
 
         // --- Event consumer task ------------------------------------

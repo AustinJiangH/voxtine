@@ -118,11 +118,25 @@ pub(crate) struct SynthWorkerHandle {
 /// (capacity 2 = currently-playing + one queued). Both tasks share
 /// the same `BargeInController` so per-frame `generation()` checks
 /// abort a turn the moment the user barges in.
+///
+/// A third "speech-watchdog" task fans the per-frame ping stream
+/// from the playback task into `TtsPlaybackStarted` / `TtsPlaybackEnded`
+/// boundary events. The watchdog debounces inter-sentence gaps
+/// (~200 ms) so a multi-sentence response surfaces as one speaking
+/// period — consumers driving avatar / orb state don't have to
+/// stitch sentence-level events themselves. The watchdog auto-
+/// exits when the playback task drops its sender on shutdown.
+///
+/// `stream_amplitude` (off by default) gates the high-volume
+/// `TtsAmplitude` stream — ~50 events/s during speech, useful for
+/// lip-sync / orb-pulse but unnecessary for the voxtine app
+/// itself. Boundary events are always on regardless.
 pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
     tts: T,
     sink: Arc<dyn AudioSink>,
     barge: BargeInController,
     broadcast_tx: broadcast::Sender<EngineEvent>,
+    stream_amplitude: bool,
 ) -> SynthWorkerHandle {
     let (synth_tx, mut synth_rx) = mpsc::channel::<SynthRequest>(32);
     let synth_tx_for_handle = synth_tx.clone();
@@ -296,16 +310,116 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
         }
     });
 
+    // ---- Speech-watchdog task: boundary events ---------------
+    // Fans per-frame pings from the playback task into the
+    // public `TtsPlaybackStarted` / `TtsPlaybackEnded` events.
+    // Debouncing here (rather than in the playback hot path)
+    // keeps the playback loop simple and lets us span sentence
+    // gaps cleanly: 200 ms after the last frame, the watchdog
+    // emits `TtsPlaybackEnded`. Each frame ping carries the
+    // turn_id, so a turn switch (which shouldn't happen during
+    // a single conversation but could on barge-in re-prompt)
+    // emits Ended-old → Started-new automatically.
+    //
+    // 64-deep channel: per-frame ping rate is the playback frame
+    // rate (~tens/s on Kokoro, hundreds/s on Piper). Watchdog
+    // drains fast enough that backlog is never the issue, but
+    // 64 absorbs a burst without `try_send` drops.
+    let (speech_pulse_tx, mut speech_pulse_rx) = mpsc::channel::<u64>(64);
+    let watchdog_broadcast = broadcast_tx.clone();
+    tokio::spawn(async move {
+        use std::time::Duration;
+        const DEBOUNCE: Duration = Duration::from_millis(200);
+        let mut speaking_turn: Option<u64> = None;
+        loop {
+            // While speaking: race the next ping against the
+            // debounce timeout. While idle: just wait for the
+            // next ping (no timeout — sleeping forever costs
+            // nothing).
+            let recv = if speaking_turn.is_some() {
+                tokio::time::timeout(DEBOUNCE, speech_pulse_rx.recv()).await
+            } else {
+                Ok(speech_pulse_rx.recv().await)
+            };
+            match recv {
+                Ok(Some(turn_id)) => {
+                    if speaking_turn != Some(turn_id) {
+                        if let Some(prev) = speaking_turn.take() {
+                            let _ = watchdog_broadcast.send(EngineEvent::TtsPlaybackEnded {
+                                turn_id: prev,
+                                at: Instant::now().into(),
+                            });
+                            log::info!(
+                                "tts/playback: speech ended turn_id={prev} \
+                                 (turn switch — new turn started before debounce)"
+                            );
+                        }
+                        let _ = watchdog_broadcast.send(EngineEvent::TtsPlaybackStarted {
+                            turn_id,
+                            at: Instant::now().into(),
+                        });
+                        log::info!("tts/playback: speech started turn_id={turn_id}");
+                        speaking_turn = Some(turn_id);
+                    }
+                    // Same turn — ping just renews the debounce.
+                }
+                Ok(None) => {
+                    // Playback task dropped its sender → engine
+                    // shutting down. Flush the pending end event
+                    // if we were speaking, then exit.
+                    if let Some(turn) = speaking_turn.take() {
+                        let _ = watchdog_broadcast.send(EngineEvent::TtsPlaybackEnded {
+                            turn_id: turn,
+                            at: Instant::now().into(),
+                        });
+                        log::info!(
+                            "tts/playback: speech ended turn_id={turn} (engine shutdown)"
+                        );
+                    }
+                    break;
+                }
+                Err(_timeout) => {
+                    if let Some(turn) = speaking_turn.take() {
+                        let _ = watchdog_broadcast.send(EngineEvent::TtsPlaybackEnded {
+                            turn_id: turn,
+                            at: Instant::now().into(),
+                        });
+                        log::info!(
+                            "tts/playback: speech ended turn_id={turn} \
+                             (debounced — 200ms of silence at sink)"
+                        );
+                    }
+                }
+            }
+        }
+    });
+
     // ---- Playback task: drains streamed frames to the sink ----
     let playback_sink = Arc::clone(&sink);
     let playback_barge = barge.clone();
     let playback_broadcast = broadcast_tx.clone();
     let playback_task = tokio::spawn(async move {
+        let sink_rate = playback_sink.sample_rate();
         log::info!(
             "tts: playback task online (sink {} Hz, {} ch)",
-            playback_sink.sample_rate(),
+            sink_rate,
             playback_sink.channels()
         );
+        // Amplitude-window state. Held across requests so
+        // a partial window from one sentence finishes filling
+        // on the next one — the perceived gap is small enough
+        // that "spillover" is the right behaviour for animation
+        // continuity. Reset on a fresh `TtsPlaybackStarted`
+        // boundary (different turn_id) below.
+        let amplitude_window_samples = (sink_rate / 50).max(1) as usize; // ~20 ms
+        let mut amp_buf: Vec<f32> = Vec::with_capacity(amplitude_window_samples * 2);
+        let mut amp_turn: Option<u64> = None;
+        // Counts amplitude windows per turn so we can mirror one
+        // sample per second to the system log without flooding it
+        // (50 windows/s × N subscribers is fine on the broadcast,
+        // but 50 log lines/s is unreadable).
+        let mut amp_log_count: u32 = 0;
+
         while let Some(mut req) = playback_rx.recv().await {
             // Barge could have landed while this request was
             // queued. Drop in that case — frame_rx drops too,
@@ -318,6 +432,14 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                     playback_barge.generation()
                 );
                 continue;
+            }
+            // New turn → discard any spillover samples from the
+            // previous turn so the first amplitude window of the
+            // new turn doesn't carry stale audio.
+            if amp_turn != Some(req.turn_id) {
+                amp_buf.clear();
+                amp_turn = Some(req.turn_id);
+                amp_log_count = 0;
             }
             let playback_started_at = Instant::now();
             log::info!("tts/playback: starting turn_id={}", req.turn_id);
@@ -346,12 +468,51 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                     );
                 }
                 chunks_emitted += 1;
+                // Ping the watchdog so it knows we're still
+                // speaking. `try_send` so we don't block
+                // playback on a busy watchdog (with a 64-deep
+                // channel and a watchdog that drains every
+                // ping, this never blocks in practice).
+                let _ = speech_pulse_tx.try_send(req.turn_id);
                 let _ = playback_broadcast.send(EngineEvent::TtsChunkReady {
                     turn_id: req.turn_id,
                     samples: pushed_samples,
                     duration_ms: pushed_duration_ms,
                     at: Instant::now().into(),
                 });
+                // Amplitude windowing — fill the buffer with the
+                // frame's mono samples, then drain in
+                // ~20 ms-aligned chunks. This emits at a fixed
+                // ~50 Hz cadence regardless of the TTS backend's
+                // chunk size: a backend that emits one big frame
+                // per sentence still produces 50 amplitude
+                // events / s while that frame plays.
+                if stream_amplitude {
+                    amp_buf.extend_from_slice(&frame.samples);
+                    while amp_buf.len() >= amplitude_window_samples {
+                        let drained: Vec<f32> = amp_buf
+                            .drain(..amplitude_window_samples)
+                            .collect();
+                        let (peak, rms) = window_peak_rms(&drained);
+                        let _ = playback_broadcast.send(EngineEvent::TtsAmplitude {
+                            turn_id: req.turn_id,
+                            peak,
+                            rms,
+                            at: Instant::now().into(),
+                        });
+                        // 50 windows/s → log every 50th = ~1 Hz.
+                        // Logs the very first window of a turn too
+                        // so a short utterance always leaves a
+                        // breadcrumb.
+                        if amp_log_count % 50 == 0 {
+                            log::info!(
+                                "tts/playback: amplitude turn={} peak={:.3} rms={:.3}",
+                                req.turn_id, peak, rms
+                            );
+                        }
+                        amp_log_count = amp_log_count.wrapping_add(1);
+                    }
+                }
             }
             if chunks_emitted > 0
                 && playback_barge.generation() == req.turn_id
@@ -368,5 +529,68 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
         synth_tx: synth_tx_for_handle,
         synth_task,
         playback_task,
+    }
+}
+
+/// Compute peak and RMS over a window of mono float samples.
+/// Both clamped to `[0.0, 1.0]` — a misbehaving backend that
+/// returns out-of-range floats won't make the consumer's
+/// animation logic explode.
+fn window_peak_rms(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += (s as f64) * (s as f64);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    (peak.clamp(0.0, 1.0), rms.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod amplitude_tests {
+    use super::*;
+
+    #[test]
+    fn empty_window_returns_zeros() {
+        assert_eq!(window_peak_rms(&[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn silence_is_zero() {
+        let (p, r) = window_peak_rms(&[0.0; 480]);
+        assert_eq!(p, 0.0);
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn full_scale_sine_has_peak_one_and_rms_around_071() {
+        // 1 kHz sine at 24 kHz, full-scale amplitude. RMS of a
+        // sine is amplitude / sqrt(2) ≈ 0.707.
+        let n = 480;
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / 24_000.0;
+            samples.push((2.0 * std::f32::consts::PI * 1000.0 * t).sin());
+        }
+        let (peak, rms) = window_peak_rms(&samples);
+        assert!((peak - 1.0).abs() < 1e-3, "peak = {peak}");
+        assert!((rms - 0.7071).abs() < 1e-2, "rms = {rms}");
+    }
+
+    #[test]
+    fn out_of_range_samples_are_clamped() {
+        // Misbehaving backend hands us 2.0. We clamp at 1.0
+        // rather than poisoning the consumer's animation with
+        // nonsense.
+        let (peak, rms) = window_peak_rms(&[2.0, -2.0, 2.0, -2.0]);
+        assert_eq!(peak, 1.0);
+        assert_eq!(rms, 1.0);
     }
 }

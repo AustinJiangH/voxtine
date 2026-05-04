@@ -62,6 +62,10 @@ where
     /// sentence before TTS / handler / broadcast see it. Symmetric
     /// with `EngineBuilder::parse_emotion_cues` in Direct mode.
     parse_emotion_cues: bool,
+    /// Emit `EngineEvent::TtsAmplitude` at ~50 Hz during bot
+    /// playback. Symmetric with `EngineBuilder::stream_amplitude`
+    /// in Direct mode.
+    stream_amplitude: bool,
 }
 
 impl<V, S, B, T> BrainEngineBuilder<V, S, B, T>
@@ -84,6 +88,7 @@ where
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
             parse_emotion_cues: false,
+            stream_amplitude: false,
         }
     }
 
@@ -153,6 +158,14 @@ where
     /// `EngineBuilder::with_emotion_cues` in Direct mode.
     pub fn with_emotion_cues(mut self, enable: bool) -> Self {
         self.parse_emotion_cues = enable;
+        self
+    }
+
+    /// Emit [`crate::event::EngineEvent::TtsAmplitude`] at ~50 Hz
+    /// during bot playback. Symmetric with
+    /// `EngineBuilder::with_amplitude_stream` in Direct mode.
+    pub fn with_amplitude_stream(mut self, enable: bool) -> Self {
+        self.stream_amplitude = enable;
         self
     }
 
@@ -277,7 +290,13 @@ where
             synth_tx,
             synth_task,
             playback_task,
-        } = synth_worker::spawn(self.tts, Arc::clone(&sink), barge.clone(), broadcast_tx.clone());
+        } = synth_worker::spawn(
+            self.tts,
+            Arc::clone(&sink),
+            barge.clone(),
+            broadcast_tx.clone(),
+            self.stream_amplitude,
+        );
         let synth_tx_for_core = synth_tx.clone();
 
         // Event consumer: broadcast + handler dispatch. Lifted into
