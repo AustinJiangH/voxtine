@@ -21,6 +21,13 @@ import { Field, ModalShell } from "../ui/Modal";
 interface Props {
   onClose: () => void;
   onCreated: (m: VoiceManifest) => void;
+  /** Pre-select a specific engine so the new voice gets tagged
+   * the way the surrounding context expects. The Voices page
+   * passes its currently-selected cloning engine here so a voice
+   * added while Qwen3-TTS is active doesn't accidentally save as
+   * Chatterbox and disappear from the filtered list. Defaults to
+   * `"chatterbox"` for callers that don't supply one. */
+  defaultEngine?: VoiceEngineKind;
 }
 
 const ENGINE_OPTIONS: Array<{ value: VoiceEngineKind; label: string; hint: string }> = [
@@ -85,10 +92,10 @@ const LANGUAGE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "da", label: "Danish" },
 ];
 
-export function AddVoiceModal({ onClose, onCreated }: Props) {
+export function AddVoiceModal({ onClose, onCreated, defaultEngine }: Props) {
   const [name, setName] = useState("");
   const [transcript, setTranscript] = useState("");
-  const [engine, setEngine] = useState<VoiceEngineKind>("chatterbox");
+  const [engine, setEngine] = useState<VoiceEngineKind>(defaultEngine ?? "chatterbox");
   const [language, setLanguage] = useState<string>("en");
   const [file, setFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);

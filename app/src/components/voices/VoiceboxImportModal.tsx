@@ -24,6 +24,10 @@ import { Field, ModalShell } from "../ui/Modal";
 interface Props {
   onClose: () => void;
   onImported: (manifests: VoiceManifest[]) => void;
+  /** Pre-select an engine so imported voices get tagged the way
+   * the surrounding context expects. Mirrors `AddVoiceModal` —
+   * see its doc for the rationale. */
+  defaultEngine?: VoiceEngineKind;
 }
 
 type LoadState =
@@ -31,10 +35,10 @@ type LoadState =
   | { kind: "loaded"; profiles: VoiceboxProfileSummary[] }
   | { kind: "error"; message: string };
 
-export function VoiceboxImportModal({ onClose, onImported }: Props) {
+export function VoiceboxImportModal({ onClose, onImported, defaultEngine }: Props) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [engine, setEngine] = useState<VoiceEngineKind>("chatterbox");
+  const [engine, setEngine] = useState<VoiceEngineKind>(defaultEngine ?? "chatterbox");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

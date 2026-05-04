@@ -250,6 +250,21 @@ export function VoicesPage({
     [reload],
   );
 
+  // Resolve the cloning engine that matches the persisted
+  // tts_engine. Lifted out of CloningVoicesSection so the
+  // Add / Import modals can default to the same engine kind
+  // — without this, the modals always opened on Chatterbox
+  // even when Qwen3-TTS was the active engine, and any voice
+  // added there saved with engine=chatterbox and silently
+  // disappeared from the qwen3_tts-filtered list.
+  const activeCloningKind: VoiceManifest["engine"] | undefined =
+    state.kind === "loaded"
+      ? ENGINES.find(
+          (e) =>
+            e.cloning && e.ttsEngineValue === state.settings.models.tts_engine,
+        )?.voiceEngineKind ?? undefined
+      : undefined;
+
   return (
     <div className="flex-1 flex justify-center overflow-y-auto p-10">
       <div className="w-full max-w-[760px] flex flex-col gap-1 pb-10">
@@ -293,6 +308,7 @@ export function VoicesPage({
             setShowAdd(false);
             reload();
           }}
+          defaultEngine={activeCloningKind}
         />
       )}
       {showImport && (
@@ -302,6 +318,7 @@ export function VoicesPage({
             setShowImport(false);
             reload();
           }}
+          defaultEngine={activeCloningKind}
         />
       )}
     </div>
