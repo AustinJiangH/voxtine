@@ -419,6 +419,21 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
         // (50 windows/s × N subscribers is fine on the broadcast,
         // but 50 log lines/s is unreadable).
         let mut amp_log_count: u32 = 0;
+        // Pacing state for the amplitude stream. The synth queue
+        // fills faster than realtime on cached/Apple-Silicon TTS
+        // (Chatterbox produces a 3-s utterance in <200 ms), and
+        // `playback_sink.push_frame` is a non-blocking enqueue, so
+        // without pacing the entire amplitude broadcast drains
+        // before audio actually starts coming out of the speaker —
+        // and the inner loop never `.await`s, starving the
+        // speech-watchdog task so `TtsPlaybackStarted` arrives
+        // AFTER all the amplitude events. The wall-clock pace
+        // below sleeps the loop to ~50 Hz so amplitude lines up
+        // with what the user is hearing AND yields the runtime
+        // every window so the watchdog can fire its boundary
+        // events on time.
+        let mut amp_pace_start: Option<Instant> = None;
+        let mut amp_windows_emitted: u32 = 0;
 
         while let Some(mut req) = playback_rx.recv().await {
             // Barge could have landed while this request was
@@ -440,6 +455,8 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                 amp_buf.clear();
                 amp_turn = Some(req.turn_id);
                 amp_log_count = 0;
+                amp_pace_start = None;
+                amp_windows_emitted = 0;
             }
             let playback_started_at = Instant::now();
             log::info!("tts/playback: starting turn_id={}", req.turn_id);
@@ -511,6 +528,27 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                             );
                         }
                         amp_log_count = amp_log_count.wrapping_add(1);
+                        // Pace to wall-clock playback. After the
+                        // Nth window we should be ~N×20 ms past the
+                        // start; if we're ahead (synth queue full
+                        // of buffered audio), sleep the remainder.
+                        // This both aligns the broadcast with what
+                        // the user is hearing AND yields the
+                        // runtime so the speech-watchdog task gets
+                        // scheduled — without the yield, the inner
+                        // loop drains the synth queue without ever
+                        // returning to the executor, and
+                        // `TtsPlaybackStarted` arrives strictly
+                        // after the entire amplitude burst.
+                        amp_windows_emitted += 1;
+                        let pace_start = *amp_pace_start.get_or_insert_with(Instant::now);
+                        let target = std::time::Duration::from_millis(
+                            20 * amp_windows_emitted as u64,
+                        );
+                        let elapsed = pace_start.elapsed();
+                        if elapsed < target {
+                            tokio::time::sleep(target - elapsed).await;
+                        }
                     }
                 }
             }
