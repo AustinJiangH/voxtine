@@ -135,48 +135,17 @@ pub fn voice_dir(voices_root: &Path, voice_id: &str) -> PathBuf {
 /// engine out of the box.
 ///
 /// The audio files live at `app/src-tauri/resources/default_voices/`
-/// and are committed to the repo (~6 MB total). The original CC0 /
-/// public-domain voices (LJ Speech, JFK) are tagged for Chatterbox
-/// Turbo because they ship with transcripts. The audio-only demos
-/// from the upstream Qwen3-TTS and Chatterbox-ONNX repos are tagged
-/// for the audio-only engines that ignore transcripts at synth time
-/// (`Qwen3Tts` / `ChatterboxMultilingual`); cross-engine reuse means
-/// they still surface under the third cloning engine in the Voices
-/// page list when activated via the compatibility predicate. See
-/// `NOTICE.md` for license attributions.
+/// and are committed to the repo (~5 MB total). All entries today
+/// are upstream demo references from the model author repos
+/// (`onnx-community/chatterbox-onnx`,
+/// `onnx-community/chatterbox-multilingual-onnx`,
+/// `pltobing/Qwen3-TTS-Streaming-ONNX`); the older CC0 LJ Speech /
+/// JFK references were dropped because their voice quality through
+/// the modern cloning engines was clearly worse than the upstream
+/// demos. Existing installs that seeded those three are cleaned up
+/// by [`purge_deprecated_bundled_voices`]. See `NOTICE.md` for
+/// license attributions.
 const BUNDLED_VOICES: &[BundledVoice] = &[
-    // ---- Chatterbox Turbo (CC0 / public domain, with transcripts) -----
-    BundledVoice {
-        id: "default-ljspeech-female-1",
-        name: "Default — Linda (LJ Speech)",
-        // First sentence of the LJ Speech sample LJ001-0001.
-        transcript:
-            "Printing, in the only sense with which we are at present concerned, \
-             differs from most if not from all the arts and crafts represented in the Exhibition.",
-        engine: VoiceEngineKind::Chatterbox,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/ljspeech_female_1.wav"),
-    },
-    BundledVoice {
-        id: "default-ljspeech-female-2",
-        name: "Default — Linda alt (LJ Speech)",
-        transcript:
-            "The invention of typography, as the chairman of the committee said,",
-        engine: VoiceEngineKind::Chatterbox,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/ljspeech_female_2.wav"),
-    },
-    BundledVoice {
-        id: "default-jfk-male",
-        name: "Default — JFK (public domain)",
-        transcript:
-            "And so my fellow Americans, ask not what your country can do for you. \
-             Ask what you can do for your country.",
-        engine: VoiceEngineKind::Chatterbox,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/jfk_male.wav"),
-    },
-
     // ---- Chatterbox default reference (from `onnx-community/chatterbox-onnx`)
     // and its multilingual sibling (`onnx-community/chatterbox-multilingual-onnx`).
     // Tagged for the multilingual engine because the upstream repos ship
@@ -314,6 +283,90 @@ pub fn seed_default_voices(voices_root: &Path) {
             );
         }
     }
+}
+
+/// Voice ids that previous versions of the app seeded into the
+/// bundled set but that we no longer ship. Sweep on every launch
+/// so existing installs catch up automatically — without this, a
+/// user who installed before the bundle change would carry the
+/// stale voices forever, since `seed_default_voices` only fires on
+/// an empty directory.
+///
+/// We restrict the sweep to manifests that still claim
+/// `source: Bundled`. The id is a string and could in theory be
+/// reused by an unrelated user-created voice; checking the source
+/// stops us from deleting anyone's customisation that happens to
+/// collide.
+const DEPRECATED_BUNDLED_IDS: &[&str] = &[
+    "default-ljspeech-female-1",
+    "default-ljspeech-female-2",
+    "default-jfk-male",
+];
+
+/// Outcome of [`purge_deprecated_bundled_voices`] — the voice ids
+/// that were actually removed. Empty in steady state. The caller
+/// uses it to clear `active_voice_id` if it pointed at one of the
+/// purged voices, so the next engine reinit doesn't try to load a
+/// reference whose audio file was just deleted.
+#[derive(Debug, Default, Clone)]
+pub struct PurgeResult {
+    pub removed: Vec<String>,
+}
+
+impl PurgeResult {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+    }
+}
+
+/// One-shot cleanup that removes any leftover bundled voices in
+/// `DEPRECATED_BUNDLED_IDS`. Idempotent: a directory that has
+/// already been swept stays swept (the function reads `read_dir`
+/// once and skips ids whose manifest path doesn't exist), so the
+/// hot path on every `list_voices` call costs three `Path::exists`
+/// checks plus one tiny manifest read per match.
+pub fn purge_deprecated_bundled_voices(voices_root: &Path) -> PurgeResult {
+    let mut result = PurgeResult::default();
+    for id in DEPRECATED_BUNDLED_IDS {
+        let dir = voice_dir(voices_root, id);
+        let manifest_path = dir.join(MANIFEST_FILENAME);
+        if !manifest_path.exists() {
+            continue;
+        }
+        // Only remove if the manifest still claims this is a
+        // Bundled voice. Skip if a user customised the entry by
+        // hand (extremely unlikely; the UI doesn't expose that).
+        let manifest = match read_manifest(&manifest_path) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!(
+                    "purge_deprecated_bundled_voices: skipping {id}, \
+                     manifest unreadable: {e:#}"
+                );
+                continue;
+            }
+        };
+        if !matches!(manifest.source, VoiceSource::Bundled) {
+            log::info!(
+                "purge_deprecated_bundled_voices: keeping {id} — \
+                 source is {:?}, not Bundled",
+                manifest.source
+            );
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                log::info!("purge_deprecated_bundled_voices: removed {id}");
+                result.removed.push(id.to_string());
+            }
+            Err(e) => {
+                log::warn!(
+                    "purge_deprecated_bundled_voices: failed to remove {id} at {dir:?}: {e}"
+                );
+            }
+        }
+    }
+    result
 }
 
 fn has_any_voice(voices_root: &Path) -> bool {
@@ -975,6 +1028,67 @@ mod tests {
     fn get_voice_returns_none_when_missing() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(get_voice(tmp.path(), "ghost").unwrap().is_none());
+    }
+
+    /// purge_deprecated_bundled_voices removes a Bundled manifest
+    /// matching DEPRECATED_BUNDLED_IDS, leaves user-imported voices
+    /// alone (even if their id collides with a deprecated one), and
+    /// is idempotent — running twice removes the same set as
+    /// running once.
+    #[test]
+    fn purge_deprecated_bundled_removes_only_bundled_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Plant one Bundled voice that LOOKS like an old default
+        // (id matches DEPRECATED_BUNDLED_IDS) and one user-uploaded
+        // voice with a colliding id (defensively — shouldn't happen
+        // in practice, but the source check should still protect it).
+        let bundled_id = "default-jfk-male";
+        let bundled_dir = root.join(bundled_id);
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(bundled_dir.join(AUDIO_FILENAME), &minimal_wav_bytes()).unwrap();
+        write_manifest(
+            &bundled_dir.join(MANIFEST_FILENAME),
+            &VoiceManifest {
+                id: bundled_id.into(),
+                name: "JFK".into(),
+                transcript: "x".into(),
+                engine: VoiceEngineKind::Chatterbox,
+                language: Some("en".into()),
+                source: VoiceSource::Bundled,
+                created_at: now_iso8601(),
+            },
+        )
+        .unwrap();
+
+        let kept_id = "default-ljspeech-female-1";
+        let kept_dir = root.join(kept_id);
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::write(kept_dir.join(AUDIO_FILENAME), &minimal_wav_bytes()).unwrap();
+        write_manifest(
+            &kept_dir.join(MANIFEST_FILENAME),
+            &VoiceManifest {
+                id: kept_id.into(),
+                name: "user collision".into(),
+                transcript: "x".into(),
+                engine: VoiceEngineKind::Chatterbox,
+                language: Some("en".into()),
+                source: VoiceSource::Uploaded, // <-- not Bundled, must survive
+                created_at: now_iso8601(),
+            },
+        )
+        .unwrap();
+
+        let result = purge_deprecated_bundled_voices(root);
+        assert_eq!(result.removed, vec![bundled_id.to_string()]);
+        assert!(!bundled_dir.exists(), "bundled jfk should be gone");
+        assert!(kept_dir.exists(), "user-source collision must survive the sweep");
+
+        // Idempotent: second sweep finds nothing left to do.
+        let again = purge_deprecated_bundled_voices(root);
+        assert!(again.is_empty());
+        assert!(kept_dir.exists());
     }
 
     /// Smoke test for the bundled-voices seeder. After seeding into

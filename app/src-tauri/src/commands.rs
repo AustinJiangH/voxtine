@@ -632,9 +632,36 @@ fn emit_progress<R: tauri::Runtime>(
 /// references without the user having to upload anything. The seed
 /// is a no-op once any voice exists on disk, so the cost is one
 /// `read_dir` per call after that.
+///
+/// Also runs `purge_deprecated_bundled_voices` first so installs
+/// that seeded an older bundled set (LJ Speech / JFK in the
+/// pre-2026-05 release) drop those automatically. The purge is
+/// scoped by id + `source: Bundled` so user-imported voices are
+/// untouched. If the active voice id pointed at a purged entry, we
+/// also clear it from settings — otherwise the engine driver would
+/// log a "voice id no longer exists" warning on every reinit and
+/// the UI's Active badge would never quiet down.
 #[tauri::command]
 pub fn list_voices() -> Result<Vec<VoiceManifest>, String> {
     let root = settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    let purged = voices::purge_deprecated_bundled_voices(&root);
+    if !purged.is_empty() {
+        if let Err(e) = settings::modify(|s| {
+            if let Some(active) = s.active_voice_id.as_deref() {
+                if purged.removed.iter().any(|id| id == active) {
+                    log::info!(
+                        "list_voices: clearing active_voice_id={:?} — \
+                         pointed at a deprecated bundled voice that was just purged",
+                        active
+                    );
+                    s.active_voice_id = None;
+                }
+            }
+            Ok(())
+        }) {
+            log::warn!("list_voices: failed to clear active_voice_id after purge: {e:#}");
+        }
+    }
     voices::seed_default_voices(&root);
     voices::list_voices(&root).map_err(|e| format!("{e:#}"))
 }
