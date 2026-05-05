@@ -174,6 +174,47 @@ path  = "kokoro/voices/af_heart.bin"
 url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_heart.bin"
 kind  = "tts_kokoro"
 
+# Additional Kokoro presets. Kokoro 82M ships ~50 voices upstream;
+# we pick a small spread (US female, US male, UK female, UK male)
+# so users can audition different accents + genders without hand-
+# editing settings.toml. Each .bin is ~700 KB — cheap to bundle
+# the subset, and the user can opt to download more by id later.
+
+[[asset]]
+id    = "kokoro_voice_af_bella"
+label = "Kokoro af_bella voice (US female)"
+path  = "kokoro/voices/af_bella.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_bella.bin"
+kind  = "tts_kokoro"
+
+[[asset]]
+id    = "kokoro_voice_af_nova"
+label = "Kokoro af_nova voice (US female)"
+path  = "kokoro/voices/af_nova.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/af_nova.bin"
+kind  = "tts_kokoro"
+
+[[asset]]
+id    = "kokoro_voice_am_adam"
+label = "Kokoro am_adam voice (US male)"
+path  = "kokoro/voices/am_adam.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/am_adam.bin"
+kind  = "tts_kokoro"
+
+[[asset]]
+id    = "kokoro_voice_bf_emma"
+label = "Kokoro bf_emma voice (UK female)"
+path  = "kokoro/voices/bf_emma.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/bf_emma.bin"
+kind  = "tts_kokoro"
+
+[[asset]]
+id    = "kokoro_voice_bm_george"
+label = "Kokoro bm_george voice (UK male)"
+path  = "kokoro/voices/bm_george.bin"
+url   = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/bm_george.bin"
+kind  = "tts_kokoro"
+
 # ---- TTS: Piper -------------------------------------------------
 
 [[asset]]

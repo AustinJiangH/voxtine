@@ -227,6 +227,14 @@ pub struct ModelSettings {
     pub tts_engine: TtsEngine,
     #[serde(default)]
     pub tts_kokoro: String,
+    /// Kokoro built-in voice name (e.g. `"af_heart"`, `"am_adam"`).
+    /// Empty = engine default (`af_heart` if present, else the
+    /// alphabetically-first `.bin` in the voices directory). The
+    /// engine driver passes this through as the `voice` field of
+    /// `TtsSettings::Kokoro`. Lets users A/B different presets
+    /// without touching the rest of the model layout.
+    #[serde(default)]
+    pub tts_kokoro_voice: String,
     #[serde(default)]
     pub tts_piper: String,
     #[serde(default)]
@@ -726,7 +734,22 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
         }
         TtsEngine::Auto | TtsEngine::Kokoro | TtsEngine::Sine => {
             req.insert("kokoro_model");
-            req.insert("kokoro_voice_af_heart");
+            // Required voice asset depends on the user's pick.
+            // Default (empty / "af_heart") keeps the bundle gate
+            // pointing at af_heart so a fresh install still
+            // boots; any explicit name maps to the matching
+            // catalog id. Unknown names degrade to af_heart so
+            // an old setting doesn't refuse to launch.
+            let voice_id = match settings.models.tts_kokoro_voice.trim() {
+                "" | "af_heart" => "kokoro_voice_af_heart",
+                "af_bella" => "kokoro_voice_af_bella",
+                "af_nova" => "kokoro_voice_af_nova",
+                "am_adam" => "kokoro_voice_am_adam",
+                "bf_emma" => "kokoro_voice_bf_emma",
+                "bm_george" => "kokoro_voice_bm_george",
+                _ => "kokoro_voice_af_heart",
+            };
+            req.insert(voice_id);
         }
     }
 

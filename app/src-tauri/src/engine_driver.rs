@@ -271,6 +271,20 @@ async fn run_driver<R: tauri::Runtime>(
                 };
                 let _ = reply.send(result);
             }
+            EngineCommand::SpeakText { text, reply } => {
+                let result = match engine.as_ref() {
+                    None => Err("engine not initialized — load a model first".to_string()),
+                    Some(e) => match e.speak_text(text).await {
+                        Ok(()) => Ok(()),
+                        Err(err) => Err(format!("{err:#}")),
+                    },
+                };
+                let _ = reply.send(result);
+            }
+            EngineCommand::SetVoiceHot { voice_id, reply } => {
+                let result = handle_set_voice_hot(engine.as_ref(), &voice_id).await;
+                let _ = reply.send(result);
+            }
             EngineCommand::Shutdown => {
                 if let Some(e) = engine.take() {
                     if let Err(err) = e.shutdown() {
@@ -282,6 +296,53 @@ async fn run_driver<R: tauri::Runtime>(
         }
     }
     log::info!("engine driver loop exited");
+}
+
+/// Resolve a voice id to a `VoiceReference` and hot-swap it onto the
+/// running engine. Persists `active_voice_id` so the next reinit
+/// picks up the same voice — without this, a hot-swap would be
+/// invisible after restart.
+///
+/// Returns a user-facing error string. Failure modes:
+/// * Engine not built yet.
+/// * Voice id has no manifest on disk (deleted out of band).
+/// * Audio file missing (corrupt voice directory).
+/// * Engine doesn't support hot-swap (Kokoro / Piper — the trait's
+///   default impl returns a specific error; we surface it).
+async fn handle_set_voice_hot(
+    engine: Option<&voxtine_core::RunningEngine>,
+    voice_id: &str,
+) -> Result<(), String> {
+    let engine = engine.ok_or_else(|| "engine not initialized — load a model first".to_string())?;
+    let voices_root = crate::settings::voices_dir().map_err(|e| format!("{e:#}"))?;
+    let manifest = crate::voices::get_voice(&voices_root, voice_id)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| format!("voice {voice_id:?} no longer exists"))?;
+    let audio_path = crate::voices::audio_path(&voices_root, &manifest.id);
+    let voice_ref = voxtine_core::inference::voice::VoiceReference::load_wav(
+        &audio_path,
+        manifest.transcript.clone(),
+    )
+    .map_err(|e| format!("loading voice {:?}: {e:#}", manifest.name))?;
+    engine
+        .set_active_voice(voice_ref)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    // Persist the active voice id only after the swap succeeded —
+    // otherwise a "you've switched to voice X" indicator would lie if
+    // the engine rejected the swap (e.g. Kokoro engine + Chatterbox
+    // voice).
+    crate::settings::modify(|s| {
+        s.active_voice_id = Some(voice_id.to_string());
+        Ok(())
+    })
+    .map_err(|e| format!("persisting active voice: {e:#}"))?;
+    log::info!(
+        "engine: hot-swapped voice to {:?} ({})",
+        manifest.name,
+        manifest.id
+    );
+    Ok(())
 }
 
 /// The expensive bit: resolve model paths, build the engine, install
@@ -904,7 +965,7 @@ fn build_engine_settings(
     // that pick — not silently fall back to the Voices-page choice.
     // That mismatch was why Chatterbox would "show Active" but the
     // engine would still load Kokoro until app restart.
-    let tts = build_tts_settings(paths, active_voice, models.tts_engine)?;
+    let tts = build_tts_settings(paths, active_voice, models.tts_engine, models)?;
 
     let models = ModelsSettings {
         cache_dir: paths.models_root.clone(),
@@ -941,6 +1002,7 @@ fn build_tts_settings(
     paths: &ResolvedPaths,
     active_voice: Option<ActiveVoice>,
     tts_engine: crate::settings::TtsEngine,
+    models: &crate::settings::ModelSettings,
 ) -> Result<TtsSettings, String> {
     use crate::settings::TtsEngine;
     use crate::voices::VoiceEngineKind;
@@ -955,7 +1017,7 @@ fn build_tts_settings(
         active_voice.as_ref().map(|v| v.reference.is_some()).unwrap_or(false),
     );
     match tts_engine {
-        TtsEngine::Kokoro => Ok(kokoro_tts(paths)),
+        TtsEngine::Kokoro => Ok(kokoro_tts(paths, &models.tts_kokoro_voice)),
         TtsEngine::Piper => Ok(piper_tts(paths)),
         TtsEngine::Chatterbox => match active_voice {
             Some(ActiveVoice {
@@ -1070,7 +1132,7 @@ fn build_tts_settings(
             }) => TtsSettings::Sine { sample_rate: 48_000 },
             _ => {
                 if paths.kokoro_model.exists() {
-                    kokoro_tts(paths)
+                    kokoro_tts(paths, &models.tts_kokoro_voice)
                 } else {
                     piper_tts(paths)
                 }
@@ -1092,13 +1154,25 @@ fn missing_voice_msg(engine_label: &str) -> String {
     )
 }
 
-fn kokoro_tts(paths: &ResolvedPaths) -> TtsSettings {
+fn kokoro_tts(paths: &ResolvedPaths, voice_name: &str) -> TtsSettings {
+    // Empty / whitespace = engine default (af_heart). British-English
+    // phonemiser flips for any voice id starting with `b` (bf_/bm_):
+    // those are the British presets and the Misaki phoneme layer
+    // handles them differently. Other voices use the default
+    // (American) phoneme inventory.
+    let voice = voice_name.trim();
+    let voice_opt = if voice.is_empty() {
+        None
+    } else {
+        Some(voice.to_string())
+    };
+    let british_english = voice.starts_with('b');
     TtsSettings::Kokoro {
         model: Some(paths.kokoro_model.clone()),
         voices_dir: None,
-        voice: None,
+        voice: voice_opt,
         speed: 1.0,
-        british_english: false,
+        british_english,
         max_phrase_chars:
             voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
         intra_op_threads: None,
@@ -1155,23 +1229,41 @@ mod tts_routing_tests {
         }
     }
 
+    /// Default `ModelSettings` for tests that don't care about
+    /// per-engine sub-knobs (kokoro voice, piper voice, etc.) — every
+    /// field defaults to empty string, which the engine driver treats
+    /// as "use the platform default".
+    fn fake_models() -> crate::settings::ModelSettings {
+        crate::settings::ModelSettings::default()
+    }
+
+    /// Test wrapper so existing call sites don't have to repeat
+    /// `, &fake_models()` everywhere.
+    fn build(
+        p: &ResolvedPaths,
+        v: Option<ActiveVoice>,
+        e: TtsEngine,
+    ) -> Result<TtsSettings, String> {
+        build_tts_settings(p, v, e, &fake_models())
+    }
+
     #[test]
     fn kokoro_engine_routes_to_kokoro_regardless_of_voice() {
         let p = fake_paths();
         // No voice
-        let r = build_tts_settings(&p, None, TtsEngine::Kokoro).expect("kokoro: None ok");
+        let r = build(&p, None, TtsEngine::Kokoro).expect("kokoro: None ok");
         assert!(matches!(r, TtsSettings::Kokoro { .. }));
         // Chatterbox voice present — still ignored, kokoro doesn't
         // take a reference.
         let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
-        let r = build_tts_settings(&p, v, TtsEngine::Kokoro).expect("kokoro: vref ignored");
+        let r = build(&p, v, TtsEngine::Kokoro).expect("kokoro: vref ignored");
         assert!(matches!(r, TtsSettings::Kokoro { .. }));
     }
 
     #[test]
     fn piper_engine_routes_to_piper_regardless_of_voice() {
         let p = fake_paths();
-        let r = build_tts_settings(&p, None, TtsEngine::Piper).expect("piper: None ok");
+        let r = build(&p, None, TtsEngine::Piper).expect("piper: None ok");
         assert!(matches!(r, TtsSettings::Piper { .. }));
     }
 
@@ -1179,14 +1271,14 @@ mod tts_routing_tests {
     fn chatterbox_with_matching_voice_and_reference_routes_to_chatterbox() {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
-        let r = build_tts_settings(&p, v, TtsEngine::Chatterbox).expect("chatterbox happy path");
+        let r = build(&p, v, TtsEngine::Chatterbox).expect("chatterbox happy path");
         assert!(matches!(r, TtsSettings::Chatterbox { .. }));
     }
 
     #[test]
     fn chatterbox_with_no_voice_errors_with_actionable_message() {
         let p = fake_paths();
-        let err = build_tts_settings(&p, None, TtsEngine::Chatterbox)
+        let err = build(&p, None, TtsEngine::Chatterbox)
             .expect_err("chatterbox without voice should error");
         // Don't pin the wording too tightly, but it should name
         // the engine and the Voices page so the UI can render
@@ -1202,14 +1294,14 @@ mod tts_routing_tests {
         // route to the wrong engine.
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::ChatterboxMultilingual, true));
-        assert!(build_tts_settings(&p, v, TtsEngine::Chatterbox).is_err());
+        assert!(build(&p, v, TtsEngine::Chatterbox).is_err());
     }
 
     #[test]
     fn chatterbox_with_voice_lacking_reference_errors() {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::Chatterbox, false));
-        assert!(build_tts_settings(&p, v, TtsEngine::Chatterbox).is_err());
+        assert!(build(&p, v, TtsEngine::Chatterbox).is_err());
     }
 
     #[test]
@@ -1217,10 +1309,10 @@ mod tts_routing_tests {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::ChatterboxMultilingual, true));
         assert!(matches!(
-            build_tts_settings(&p, v, TtsEngine::ChatterboxMultilingual).unwrap(),
+            build(&p, v, TtsEngine::ChatterboxMultilingual).unwrap(),
             TtsSettings::ChatterboxMultilingual { .. }
         ));
-        assert!(build_tts_settings(&p, None, TtsEngine::ChatterboxMultilingual).is_err());
+        assert!(build(&p, None, TtsEngine::ChatterboxMultilingual).is_err());
     }
 
     #[test]
@@ -1228,10 +1320,10 @@ mod tts_routing_tests {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::Qwen3Tts, true));
         assert!(matches!(
-            build_tts_settings(&p, v, TtsEngine::Qwen3Tts).unwrap(),
+            build(&p, v, TtsEngine::Qwen3Tts).unwrap(),
             TtsSettings::Qwen3Tts { .. }
         ));
-        assert!(build_tts_settings(&p, None, TtsEngine::Qwen3Tts).is_err());
+        assert!(build(&p, None, TtsEngine::Qwen3Tts).is_err());
     }
 
     #[test]
@@ -1241,7 +1333,7 @@ mod tts_routing_tests {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::Chatterbox, true));
         assert!(matches!(
-            build_tts_settings(&p, v, TtsEngine::Auto).unwrap(),
+            build(&p, v, TtsEngine::Auto).unwrap(),
             TtsSettings::Chatterbox { .. }
         ));
     }
@@ -1254,7 +1346,7 @@ mod tts_routing_tests {
         // we land at Piper.
         let p = fake_paths();
         assert!(matches!(
-            build_tts_settings(&p, None, TtsEngine::Auto).unwrap(),
+            build(&p, None, TtsEngine::Auto).unwrap(),
             TtsSettings::Piper { .. }
         ));
     }
@@ -1264,7 +1356,7 @@ mod tts_routing_tests {
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::Sine, false));
         assert!(matches!(
-            build_tts_settings(&p, v, TtsEngine::Auto).unwrap(),
+            build(&p, v, TtsEngine::Auto).unwrap(),
             TtsSettings::Sine { .. }
         ));
     }

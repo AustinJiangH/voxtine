@@ -14,23 +14,35 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AppSettings,
+  KOKORO_VOICES,
   activateVoice,
   deleteVoice as deleteVoiceCmd,
   getActiveVoice,
   getSettings,
   listVoices,
   reinitializeEngine,
+  setVoiceHot,
+  ttsSpeak,
+  updateSettings,
   type TtsEngine,
   type VoiceManifest,
 } from "../../lib/tauri";
 import {
   CheckIcon,
   ImportIcon,
+  PlayIcon,
   PlusIcon,
   TrashIcon,
 } from "../ui/icons";
 import { AddVoiceModal } from "./AddVoiceModal";
 import { VoiceboxImportModal } from "./VoiceboxImportModal";
+
+/** Fixed preview phrase. Short and pangrammatic-ish so the same
+ *  utterance exercises a wide range of phonemes across every cloning
+ *  engine. Surfaced as a const so a future "let users edit the
+ *  preview phrase" feature has one obvious place to start. */
+const PREVIEW_PHRASE =
+  "Hi, this is how I sound. The quick brown fox jumps over the lazy dog.";
 
 /// Engines surfaced in the picker. Order = display order.
 ///
@@ -195,26 +207,69 @@ export function VoicesPage({
 
   const reload = useCallback(() => setReloadKey((n) => n + 1), []);
 
-  // Voice row activation. Single atomic command writes BOTH
-  // `tts_engine` (matching the voice's engine kind) AND
-  // `active_voice_id` so engine_driver sees a consistent pair on
-  // reinit. No interleave window between the two writes.
+  // Voice row activation. Two paths:
+  //
+  //  1. **Hot-swap.** The voice's engine matches the engine that's
+  //     already loaded. We can re-encode the speaker embedding on
+  //     the running TTS provider in ~100-300 ms — no LLM/STT/VAD
+  //     touch, no model reload. The `setVoiceHot` Tauri command
+  //     also persists `active_voice_id` so the swap survives the
+  //     next reinit.
+  //
+  //  2. **Engine swap.** The voice targets a different engine than
+  //     the one currently loaded — we can't hot-swap. Fall back to
+  //     the original `activateVoice` + `reinitializeEngine` flow
+  //     (atomic settings write of `tts_engine` + `active_voice_id`,
+  //     then full engine rebuild). Slower (~10–20 s on Apple
+  //     Silicon) but unavoidable when the engine itself changes.
+  //
+  // The hot path is what makes "test TTS with different voices"
+  // actually fast inside one engine; the cold path keeps cross-
+  // engine switches working.
   const onActivateVoice = useCallback(
-    async (voice: VoiceManifest) => {
+    async (voice: VoiceManifest, currentEngine: TtsEngine) => {
       setBusy(voice.id);
       try {
-        const engine = ENGINES.find(
+        const targetEngine = ENGINES.find(
           (e) => e.voiceEngineKind === voice.engine,
         );
-        const ttsEngineValue = engine?.ttsEngineValue ?? voice.engine;
-        await activateVoice({
-          ttsEngine: ttsEngineValue,
-          voiceId: voice.id,
-        });
-        try {
-          await reinitializeEngine();
-        } catch (e) {
-          console.warn("activateVoice: reinit failed", e);
+        const targetEngineValue =
+          targetEngine?.ttsEngineValue ?? (voice.engine as TtsEngine);
+
+        if (targetEngineValue === currentEngine) {
+          // Same engine — hot-swap. No reinit.
+          try {
+            await setVoiceHot(voice.id);
+          } catch (e) {
+            console.warn(
+              "setVoiceHot rejected, falling back to engine reinit",
+              e,
+            );
+            // Fall back: maybe engine is in an error state, or the
+            // active provider doesn't actually support cloning even
+            // though the voice manifest claims it does. Going
+            // through activateVoice + reinit always works.
+            await activateVoice({
+              ttsEngine: targetEngineValue,
+              voiceId: voice.id,
+            });
+            try {
+              await reinitializeEngine();
+            } catch (reinitErr) {
+              console.warn("activateVoice: reinit failed", reinitErr);
+            }
+          }
+        } else {
+          // Different engine — settings update + full reinit.
+          await activateVoice({
+            ttsEngine: targetEngineValue,
+            voiceId: voice.id,
+          });
+          try {
+            await reinitializeEngine();
+          } catch (e) {
+            console.warn("activateVoice: reinit failed", e);
+          }
         }
         reload();
       } catch (e) {
@@ -226,6 +281,35 @@ export function VoicesPage({
     },
     [reload],
   );
+
+  // Preview handler. `ttsSpeak` errors when the engine isn't built
+  // yet — surface that as an alert so the user understands they need
+  // to load a model first. Mid-preview re-clicks barge in (the engine
+  // bumps generation on every speak_text) so spamming the button is
+  // safe.
+  const onPreview = useCallback(async (voice: VoiceManifest) => {
+    setBusy(`preview:${voice.id}`);
+    try {
+      await ttsSpeak(PREVIEW_PHRASE);
+    } catch (e) {
+      console.warn("ttsSpeak failed", e);
+      alert(`Couldn't preview voice: ${String(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  }, []);
+
+  // Voice-less preview — used by the Kokoro preset section, which
+  // doesn't have a per-row VoiceManifest. Same semantics as
+  // `onPreview` minus the row-busy marker.
+  const previewWithoutVoice = useCallback(async () => {
+    try {
+      await ttsSpeak(PREVIEW_PHRASE);
+    } catch (e) {
+      console.warn("ttsSpeak failed", e);
+      alert(`Couldn't preview voice: ${String(e)}`);
+    }
+  }, []);
 
   const onDelete = useCallback(
     async (v: VoiceManifest) => {
@@ -287,17 +371,29 @@ export function VoicesPage({
           </p>
         )}
         {state.kind === "loaded" && (
-          <CloningVoicesSection
-            voices={state.voices}
-            activeEngine={state.settings.models.tts_engine}
-            activeVoiceId={state.activeId}
-            busy={busy}
-            onActivateVoice={onActivateVoice}
-            onDelete={onDelete}
-            onAdd={() => setShowAdd(true)}
-            onImport={() => setShowImport(true)}
-            onGoToModels={onGoToModels}
-          />
+          <>
+            {state.settings.models.tts_engine === "kokoro" && (
+              <KokoroPresetSection
+                settings={state.settings}
+                onPreview={() => previewWithoutVoice()}
+                onChanged={reload}
+              />
+            )}
+            <CloningVoicesSection
+              voices={state.voices}
+              activeEngine={state.settings.models.tts_engine}
+              activeVoiceId={state.activeId}
+              busy={busy}
+              onActivateVoice={(v) =>
+                onActivateVoice(v, state.settings.models.tts_engine)
+              }
+              onPreview={onPreview}
+              onDelete={onDelete}
+              onAdd={() => setShowAdd(true)}
+              onImport={() => setShowImport(true)}
+              onGoToModels={onGoToModels}
+            />
+          </>
         )}
       </div>
 
@@ -325,12 +421,133 @@ export function VoicesPage({
   );
 }
 
+/// Built-in Kokoro voice picker. Surfaced when Kokoro is the active
+/// engine. The picker writes `models.tts_kokoro_voice` and triggers
+/// a full reinit — Kokoro doesn't support hot-swap (its
+/// `TtsProvider::set_voice` impl falls through to the trait default
+/// which errors), so a preset change costs ~2-3 s of reload. Fast
+/// enough that A/B testing voices is still pleasant compared to the
+/// Chatterbox/Qwen3 ~10-20 s reinit.
+function KokoroPresetSection({
+  settings,
+  onPreview,
+  onChanged,
+}: {
+  settings: AppSettings;
+  onPreview: () => void;
+  onChanged: () => void;
+}) {
+  const current = settings.models.tts_kokoro_voice || "af_heart";
+  const [busy, setBusy] = useState(false);
+
+  const onPick = useCallback(
+    async (voiceId: string) => {
+      if (voiceId === current) return;
+      setBusy(true);
+      try {
+        await updateSettings({
+          ...settings,
+          models: { ...settings.models, tts_kokoro_voice: voiceId },
+        });
+        try {
+          await reinitializeEngine();
+        } catch (e) {
+          console.warn("Kokoro voice change: reinit failed", e);
+        }
+        onChanged();
+      } catch (e) {
+        console.error("Kokoro voice change failed", e);
+        alert(`Couldn't change Kokoro voice: ${String(e)}`);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [current, settings, onChanged],
+  );
+
+  return (
+    <section className="mb-4">
+      <div className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--color-text-tertiary)]">
+        Kokoro voice presets
+      </div>
+      <div className="flex flex-col gap-2">
+        {KOKORO_VOICES.map((v) => {
+          const active = v.id === current;
+          return (
+            <div
+              key={v.id}
+              className={`p-3 rounded-[12px] border bg-[var(--color-surface-0)] flex items-center gap-3 ${
+                active
+                  ? "border-[var(--color-accent)] shadow-[0_0_0_1px_var(--color-accent)]"
+                  : "border-[var(--color-hairline)]"
+              }`}
+            >
+              <Avatar name={v.id} active={active} />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-[14px] font-semibold text-[var(--color-text-primary)] truncate">
+                    {v.label}
+                  </span>
+                  {active && (
+                    <span className="text-[10px] uppercase tracking-[0.06em] font-semibold text-[var(--color-accent)]">
+                      Active
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                {active && (
+                  <button
+                    onClick={onPreview}
+                    title="Preview this voice through the running engine"
+                    className="px-2 py-1.5 rounded-[8px] text-[12px] text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)] flex items-center"
+                  >
+                    <PlayIcon width={13} height={13} />
+                  </button>
+                )}
+                <button
+                  onClick={() => onPick(v.id)}
+                  disabled={busy || active}
+                  title={
+                    active
+                      ? "This voice is active"
+                      : "Switch to this Kokoro voice (engine reload, ~2-3 s)"
+                  }
+                  className={`px-3 py-1.5 rounded-[8px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-50 ${
+                    active
+                      ? "text-[var(--color-accent)] bg-[var(--color-accent-soft)] cursor-default"
+                      : "text-[var(--color-text-secondary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)]"
+                  }`}
+                >
+                  {active ? (
+                    <>
+                      <CheckIcon width={13} height={13} />
+                      Active
+                    </>
+                  ) : (
+                    "Use"
+                  )}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <p className="m-0 mt-2 text-[11px] text-[var(--color-text-tertiary)]">
+        Voices not yet downloaded? Open the Models page — each preset
+        has its own asset id (e.g. <code>kokoro_voice_am_adam</code>).
+      </p>
+    </section>
+  );
+}
+
 function CloningVoicesSection({
   voices,
   activeEngine,
   activeVoiceId,
   busy,
   onActivateVoice,
+  onPreview,
   onDelete,
   onAdd,
   onImport,
@@ -341,6 +558,7 @@ function CloningVoicesSection({
   activeVoiceId: string | null;
   busy: string | null;
   onActivateVoice: (v: VoiceManifest) => void;
+  onPreview: (v: VoiceManifest) => void;
   onDelete: (v: VoiceManifest) => void;
   onAdd: () => void;
   onImport: () => void;
@@ -422,8 +640,10 @@ function CloningVoicesSection({
               key={v.id}
               voice={v}
               active={activeVoiceId === v.id}
-              busy={busy === v.id}
+              busy={busy === v.id || busy === `preview:${v.id}`}
+              previewing={busy === `preview:${v.id}`}
               onUse={() => onActivateVoice(v)}
+              onPreview={() => onPreview(v)}
               onDelete={() => onDelete(v)}
             />
           ))}
@@ -437,13 +657,17 @@ function VoiceRow({
   voice,
   active,
   busy,
+  previewing,
   onUse,
+  onPreview,
   onDelete,
 }: {
   voice: VoiceManifest;
   active: boolean;
   busy: boolean;
+  previewing: boolean;
   onUse: () => void;
+  onPreview: () => void;
   onDelete: () => void;
 }) {
   const sourceLabel =
@@ -488,6 +712,18 @@ function VoiceRow({
         )}
       </div>
       <div className="flex items-center gap-1">
+        <button
+          onClick={onPreview}
+          disabled={busy}
+          title={
+            previewing
+              ? "Preview playing — click again to restart"
+              : "Preview this voice through the active engine"
+          }
+          className="px-2 py-1.5 rounded-[8px] text-[12px] text-[var(--color-text-tertiary)] hover:bg-[var(--color-accent-soft)] hover:text-[var(--color-accent)] disabled:opacity-50 flex items-center"
+        >
+          <PlayIcon width={13} height={13} />
+        </button>
         <button
           onClick={onUse}
           disabled={busy || active}

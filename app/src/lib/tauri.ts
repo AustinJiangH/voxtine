@@ -108,9 +108,27 @@ export type ModelSettings = {
   stt: string;
   tts_engine: TtsEngine;
   tts_kokoro: string;
+  /** Kokoro built-in voice id (e.g. `"af_heart"`, `"am_adam"`).
+   *  Empty = engine default. The Voices page exposes a picker for
+   *  the bundled subset; power users can set any string. */
+  tts_kokoro_voice: string;
   tts_piper: string;
   vad: string;
 };
+
+/** Kokoro built-in voice presets surfaced in the Voices page picker.
+ *  Order = display order. Adding more upstream voices is a matter of
+ *  adding their catalog entries in `core/model_catalog.toml` and
+ *  pinning the matching id here. */
+export const KOKORO_VOICES = [
+  { id: "af_heart", label: "af_heart — US female (default)" },
+  { id: "af_bella", label: "af_bella — US female" },
+  { id: "af_nova", label: "af_nova — US female" },
+  { id: "am_adam", label: "am_adam — US male" },
+  { id: "bf_emma", label: "bf_emma — UK female" },
+  { id: "bm_george", label: "bm_george — UK male" },
+] as const;
+export type KokoroVoiceId = (typeof KOKORO_VOICES)[number]["id"];
 
 export type McpServer = {
   name: string;
@@ -371,4 +389,20 @@ export async function getActiveVoice(): Promise<string | null> {
 /** Reinitialize the engine (re-builds with the latest persisted settings). */
 export async function reinitializeEngine(): Promise<void> {
   return invoke("engine_reinitialize", { config: {} });
+}
+
+/** Synthesise + play a phrase through the running TTS engine, no
+ *  LLM. Used by the Voices page Preview button. Errors with an
+ *  actionable message when the engine isn't built yet. */
+export async function ttsSpeak(text: string): Promise<void> {
+  return invoke("tts_speak", { text });
+}
+
+/** Hot-swap the active cloning voice on the running engine — no
+ *  reinit. Persists `active_voice_id` so the swap survives restart.
+ *  Errors when the active engine doesn't support cloning (use
+ *  `activateVoice` + `reinitializeEngine` for the engine-swap path
+ *  instead). */
+export async function setVoiceHot(voiceId: string): Promise<void> {
+  return invoke("set_voice_hot", { voiceId });
 }

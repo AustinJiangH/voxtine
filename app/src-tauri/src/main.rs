@@ -307,6 +307,9 @@ fn main() {
             commands::activate_voice,
             commands::activate_engine,
             commands::get_active_voice,
+            // TTS preview + hot-swap.
+            commands::tts_speak,
+            commands::set_voice_hot,
         ])
         .on_window_event(|window, event| {
             use tauri::Manager;

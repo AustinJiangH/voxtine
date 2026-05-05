@@ -60,6 +60,14 @@ export function StopIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+export function PlayIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <svg {...base} {...props}>
+      <polygon points="6 4 20 12 6 20" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 export function WrenchIcon(props: SVGProps<SVGSVGElement>) {
   return (
     <svg {...base} {...props}>
