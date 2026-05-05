@@ -44,6 +44,50 @@ import { VoiceboxImportModal } from "./VoiceboxImportModal";
 const PREVIEW_PHRASE =
   "Hi, this is how I sound. The quick brown fox jumps over the lazy dog.";
 
+/** Cross-engine voice compatibility — mirrors the `is_cloning_kind`
+ *  + transcript guard in `app/src-tauri/src/engine_driver.rs`. Two
+ *  layers of enforcement (UI + driver) need to agree, otherwise the
+ *  Voices page would either hide voices the engine accepts or list
+ *  voices the engine will reject at reinit time.
+ *
+ *  Rule (matches the docstring at `core/src/inference/voice/mod.rs`):
+ *    - Chatterbox Turbo: cross-attends on (audio, transcript) →
+ *      accepts any cloning voice with a non-empty transcript.
+ *    - Chatterbox MTL / Qwen3-TTS: condition on the audio-derived
+ *      embedding alone → accept any cloning voice regardless of
+ *      transcript.
+ *    - Sine voices are excluded — that engine kind is a synthetic
+ *      test backend with stub audio, not a real cloning reference.
+ */
+/** Short, human-friendly engine name for badges. Looks up the
+ *  primary `EngineCard.label` and trims the size suffix so we don't
+ *  show "Chatterbox Turbo (~3.1 GB)" inside a 6-character row tag.
+ *  Falls back to the raw kind string for engines we haven't enumerated
+ *  in `ENGINES`. */
+function engineDisplayName(kind: VoiceManifest["engine"]): string {
+  const card = ENGINES.find((e) => e.voiceEngineKind === kind);
+  if (!card) return kind;
+  return card.label.replace(/\s*\(.*\)\s*$/, "");
+}
+
+function isVoiceCompatibleWithEngine(
+  voice: VoiceManifest,
+  engineKey: EngineKey,
+): boolean {
+  const isCloningKind =
+    voice.engine === "chatterbox" ||
+    voice.engine === "chatterbox_multilingual" ||
+    voice.engine === "qwen3_tts";
+  if (!isCloningKind) return false;
+  if (engineKey === "chatterbox") {
+    return voice.transcript.trim().length > 0;
+  }
+  if (engineKey === "chatterbox_multilingual" || engineKey === "qwen3_tts") {
+    return true;
+  }
+  return false;
+}
+
 /// Engines surfaced in the picker. Order = display order.
 ///
 /// `bundleAssetIds` is the list of asset ids the engine needs to
@@ -598,8 +642,8 @@ function CloningVoicesSection({
       </section>
     );
   }
-  const filtered = voices.filter(
-    (v) => v.engine === currentEngine.voiceEngineKind,
+  const filtered = voices.filter((v) =>
+    isVoiceCompatibleWithEngine(v, currentEngine.key),
   );
 
   return (
@@ -642,6 +686,7 @@ function CloningVoicesSection({
               active={activeVoiceId === v.id}
               busy={busy === v.id || busy === `preview:${v.id}`}
               previewing={busy === `preview:${v.id}`}
+              borrowed={v.engine !== currentEngine.voiceEngineKind}
               onUse={() => onActivateVoice(v)}
               onPreview={() => onPreview(v)}
               onDelete={() => onDelete(v)}
@@ -658,6 +703,7 @@ function VoiceRow({
   active,
   busy,
   previewing,
+  borrowed,
   onUse,
   onPreview,
   onDelete,
@@ -666,6 +712,11 @@ function VoiceRow({
   active: boolean;
   busy: boolean;
   previewing: boolean;
+  /** True when this voice's manifest engine differs from the active
+   *  engine — the row is "borrowed" from another section. We show a
+   *  small tag so users understand why their Turbo voice is showing
+   *  up under MTL. */
+  borrowed: boolean;
   onUse: () => void;
   onPreview: () => void;
   onDelete: () => void;
@@ -676,6 +727,7 @@ function VoiceRow({
       : voice.source.kind === "imported_voicebox"
         ? "Voicebox"
         : "Bundled";
+  const fromEngineLabel = borrowed ? engineDisplayName(voice.engine) : null;
   return (
     <div
       className={`p-3 rounded-[12px] border bg-[var(--color-surface-0)] flex items-center gap-3 ${
@@ -702,6 +754,17 @@ function VoiceRow({
             <>
               <Dot />
               <span>{voice.language}</span>
+            </>
+          )}
+          {fromEngineLabel && (
+            <>
+              <Dot />
+              <span
+                className="text-[var(--color-text-tertiary)] italic"
+                title="Originally added for this engine; reusable here because all three cloning engines accept the same audio reference."
+              >
+                from {fromEngineLabel}
+              </span>
             </>
           )}
         </div>

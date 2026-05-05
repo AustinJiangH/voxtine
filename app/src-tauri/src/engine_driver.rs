@@ -1021,58 +1021,80 @@ fn build_tts_settings(
         TtsEngine::Piper => Ok(piper_tts(paths)),
         TtsEngine::Chatterbox => match active_voice {
             Some(ActiveVoice {
-                engine: VoiceEngineKind::Chatterbox,
+                engine,
                 reference: Some(vref),
                 ..
-            }) => Ok(TtsSettings::Chatterbox {
-                model_dir: None,
-                voice_reference: Some(vref),
-                repetition_penalty: 1.2,
-                max_new_tokens: 1000,
-                max_phrase_chars:
-                    voxtine_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
-                intra_op_threads: None,
-            }),
+            }) if is_cloning_kind(engine) && !vref.transcript.trim().is_empty() => {
+                // Turbo cross-attends on (audio, transcript). Any
+                // cloning voice with a non-empty transcript is
+                // usable — most often this is a manifest tagged
+                // `chatterbox`, but an MTL or Qwen3 voice the user
+                // happened to add a transcript for works too.
+                Ok(TtsSettings::Chatterbox {
+                    model_dir: None,
+                    voice_reference: Some(vref),
+                    repetition_penalty: 1.2,
+                    max_new_tokens: 1000,
+                    max_phrase_chars:
+                        voxtine_core::inference::architectures::chatterbox::DEFAULT_MAX_PHRASE_CHARS,
+                    intra_op_threads: None,
+                })
+            }
+            Some(ActiveVoice {
+                reference: Some(vref),
+                ..
+            }) if vref.transcript.trim().is_empty() => {
+                Err(missing_transcript_msg("Chatterbox"))
+            }
             _ => Err(missing_voice_msg("Chatterbox")),
         },
         TtsEngine::ChatterboxMultilingual => match active_voice {
             Some(ActiveVoice {
-                engine: VoiceEngineKind::ChatterboxMultilingual,
+                engine,
                 reference: Some(vref),
                 language,
                 ..
-            }) => Ok(TtsSettings::ChatterboxMultilingual {
-                model_dir: None,
-                voice_reference: Some(vref),
-                language: language.unwrap_or_else(|| "en".to_string()),
-                max_new_tokens:
-                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
-                repetition_penalty:
-                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
-                max_phrase_chars:
-                    voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
-                intra_op_threads: None,
-            }),
+            }) if is_cloning_kind(engine) => {
+                // MTL is audio-only. Any cloning voice in the library
+                // works regardless of which engine the user originally
+                // tagged it for.
+                Ok(TtsSettings::ChatterboxMultilingual {
+                    model_dir: None,
+                    voice_reference: Some(vref),
+                    language: language.unwrap_or_else(|| "en".to_string()),
+                    max_new_tokens:
+                        voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_NEW_TOKENS,
+                    repetition_penalty:
+                        voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_REPETITION_PENALTY,
+                    max_phrase_chars:
+                        voxtine_core::inference::architectures::chatterbox_mtl::DEFAULT_MAX_PHRASE_CHARS,
+                    intra_op_threads: None,
+                })
+            }
             _ => Err(missing_voice_msg("Chatterbox Multilingual")),
         },
         TtsEngine::Qwen3Tts => match active_voice {
             Some(ActiveVoice {
-                engine: VoiceEngineKind::Qwen3Tts,
+                engine,
                 reference: Some(vref),
                 language,
                 ..
-            }) => Ok(TtsSettings::Qwen3Tts {
-                model_dir: None,
-                voice_reference: Some(vref),
-                language: language.unwrap_or_else(|| "en".to_string()),
-                max_new_tokens:
-                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
-                repetition_penalty:
-                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
-                max_phrase_chars:
-                    voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
-                intra_op_threads: None,
-            }),
+            }) if is_cloning_kind(engine) => {
+                // Qwen3-TTS is audio-only — same compatibility rule
+                // as MTL.
+                Ok(TtsSettings::Qwen3Tts {
+                    model_dir: None,
+                    voice_reference: Some(vref),
+                    language: language.unwrap_or_else(|| "en".to_string()),
+                    max_new_tokens:
+                        voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_NEW_TOKENS,
+                    repetition_penalty:
+                        voxtine_core::inference::architectures::qwen3_tts::DEFAULT_REPETITION_PENALTY,
+                    max_phrase_chars:
+                        voxtine_core::inference::architectures::qwen3_tts::DEFAULT_MAX_PHRASE_CHARS,
+                    intra_op_threads: None,
+                })
+            }
             _ => Err(missing_voice_msg("Qwen3-TTS")),
         },
         // `Auto` (= legacy empty wire string) and `Sine` route
@@ -1154,6 +1176,40 @@ fn missing_voice_msg(engine_label: &str) -> String {
     )
 }
 
+/// Specifically: voice exists but has no transcript, and the
+/// requested engine needs one. Today only Chatterbox Turbo is in
+/// this bucket — its T3 LM cross-attends on the reference text. The
+/// MTL/Qwen3 voices the user has don't carry transcripts by default
+/// (those engines ignore them at synth time), so reusing one on
+/// Turbo requires the user to add a transcript first.
+fn missing_transcript_msg(engine_label: &str) -> String {
+    format!(
+        "{engine_label} needs a reference TRANSCRIPT in addition to \
+         the audio (its language model cross-attends on the spoken \
+         text). The active voice has audio but no transcript. \
+         Either pick a different voice that has one, or re-add this \
+         voice with the spoken text filled in."
+    )
+}
+
+/// Predicate: does this voice's manifest engine kind belong to one
+/// of the three cloning architectures? Audio-only engines (MTL,
+/// Qwen3) accept the whole set; Turbo additionally requires a
+/// transcript, which is checked separately at the call site.
+///
+/// Sine voices and any future non-cloning kinds are deliberately
+/// excluded — they don't carry a usable reference recording (Sine
+/// is a synthetic test backend; the WAV on disk is just a stub).
+fn is_cloning_kind(kind: crate::voices::VoiceEngineKind) -> bool {
+    use crate::voices::VoiceEngineKind;
+    matches!(
+        kind,
+        VoiceEngineKind::Chatterbox
+            | VoiceEngineKind::ChatterboxMultilingual
+            | VoiceEngineKind::Qwen3Tts,
+    )
+}
+
 fn kokoro_tts(paths: &ResolvedPaths, voice_name: &str) -> TtsSettings {
     // Empty / whitespace = engine default (af_heart). British-English
     // phonemiser flips for any voice id starting with `b` (bf_/bm_):
@@ -1217,14 +1273,31 @@ mod tts_routing_tests {
     }
 
     fn fake_voice(engine: VoiceEngineKind, with_ref: bool) -> ActiveVoice {
+        // Transcript defaults to a non-empty string so the Chatterbox
+        // Turbo arm (which requires one) is exercised by the existing
+        // happy-path tests. Tests that specifically want to assert the
+        // "no transcript" path use `fake_voice_no_transcript` below.
         ActiveVoice {
             engine,
             reference: if with_ref {
-                Some(VoiceReference::from_pcm(vec![0.0; 24_000], 24_000, ""))
+                Some(VoiceReference::from_pcm(
+                    vec![0.0; 24_000],
+                    24_000,
+                    "the quick brown fox jumps over the lazy dog",
+                ))
             } else {
                 None
             },
             name: "test".into(),
+            language: Some("en".into()),
+        }
+    }
+
+    fn fake_voice_no_transcript(engine: VoiceEngineKind) -> ActiveVoice {
+        ActiveVoice {
+            engine,
+            reference: Some(VoiceReference::from_pcm(vec![0.0; 24_000], 24_000, "")),
+            name: "test-no-transcript".into(),
             language: Some("en".into()),
         }
     }
@@ -1288,13 +1361,33 @@ mod tts_routing_tests {
     }
 
     #[test]
-    fn chatterbox_with_wrong_engine_voice_still_errors() {
-        // User has a Multilingual voice active but picked the
-        // Turbo engine in the dropdown — should error, not silently
-        // route to the wrong engine.
+    fn chatterbox_accepts_borrowed_mtl_voice_with_transcript() {
+        // A Multilingual-tagged voice that happens to have a
+        // transcript IS usable by Turbo — its T3 LM only needs
+        // (audio, transcript), not a specific manifest tag. Cross-
+        // engine reuse covers this case.
         let p = fake_paths();
         let v = Some(fake_voice(VoiceEngineKind::ChatterboxMultilingual, true));
-        assert!(build(&p, v, TtsEngine::Chatterbox).is_err());
+        assert!(matches!(
+            build(&p, v, TtsEngine::Chatterbox).unwrap(),
+            TtsSettings::Chatterbox { .. }
+        ));
+    }
+
+    #[test]
+    fn chatterbox_rejects_voice_without_transcript_with_specific_message() {
+        // An audio-only voice (typical of MTL/Qwen3 manifests where
+        // the user skipped the transcript field) cannot drive Turbo.
+        // The error should say "transcript" specifically so the user
+        // can fix it instead of generic "no voice."
+        let p = fake_paths();
+        let v = Some(fake_voice_no_transcript(VoiceEngineKind::Qwen3Tts));
+        let err = build(&p, v, TtsEngine::Chatterbox)
+            .expect_err("Turbo without transcript should error");
+        assert!(
+            err.to_lowercase().contains("transcript"),
+            "expected transcript-specific error, got: {err}"
+        );
     }
 
     #[test]
@@ -1315,6 +1408,35 @@ mod tts_routing_tests {
         assert!(build(&p, None, TtsEngine::ChatterboxMultilingual).is_err());
     }
 
+    /// MTL is audio-only; it accepts any cloning-kind voice
+    /// (Chatterbox-Turbo manifests, Qwen3-TTS manifests). Pin both
+    /// arms — without this the strict `engine: Multilingual { .. }`
+    /// pattern could regress and silently break cross-engine reuse.
+    #[test]
+    fn chatterbox_multilingual_accepts_borrowed_voices() {
+        let p = fake_paths();
+        for borrowed_kind in [
+            VoiceEngineKind::Chatterbox,
+            VoiceEngineKind::Qwen3Tts,
+        ] {
+            let v = Some(fake_voice(borrowed_kind, true));
+            assert!(
+                matches!(
+                    build(&p, v, TtsEngine::ChatterboxMultilingual).unwrap(),
+                    TtsSettings::ChatterboxMultilingual { .. }
+                ),
+                "MTL should accept a {borrowed_kind:?} voice"
+            );
+        }
+        // Audio-only voice (no transcript) is also fine — MTL ignores
+        // the transcript at synth time.
+        let v = Some(fake_voice_no_transcript(VoiceEngineKind::ChatterboxMultilingual));
+        assert!(matches!(
+            build(&p, v, TtsEngine::ChatterboxMultilingual).unwrap(),
+            TtsSettings::ChatterboxMultilingual { .. }
+        ));
+    }
+
     #[test]
     fn qwen3_tts_happy_and_error_paths() {
         let p = fake_paths();
@@ -1324,6 +1446,45 @@ mod tts_routing_tests {
             TtsSettings::Qwen3Tts { .. }
         ));
         assert!(build(&p, None, TtsEngine::Qwen3Tts).is_err());
+    }
+
+    #[test]
+    fn qwen3_tts_accepts_borrowed_voices() {
+        let p = fake_paths();
+        for borrowed_kind in [
+            VoiceEngineKind::Chatterbox,
+            VoiceEngineKind::ChatterboxMultilingual,
+        ] {
+            let v = Some(fake_voice(borrowed_kind, true));
+            assert!(
+                matches!(
+                    build(&p, v, TtsEngine::Qwen3Tts).unwrap(),
+                    TtsSettings::Qwen3Tts { .. }
+                ),
+                "Qwen3-TTS should accept a {borrowed_kind:?} voice"
+            );
+        }
+    }
+
+    /// Sine voices aren't a cloning reference — they're a synthetic
+    /// test backend. None of the cloning engines should accept one.
+    /// Pinning this guards against a future "loosen everything"
+    /// regression that would route a meaningless WAV through a real
+    /// model.
+    #[test]
+    fn cloning_engines_reject_sine_voice() {
+        let p = fake_paths();
+        for engine in [
+            TtsEngine::Chatterbox,
+            TtsEngine::ChatterboxMultilingual,
+            TtsEngine::Qwen3Tts,
+        ] {
+            let v = Some(fake_voice(VoiceEngineKind::Sine, true));
+            assert!(
+                build(&p, v, engine).is_err(),
+                "{engine:?} should reject a Sine voice"
+            );
+        }
     }
 
     #[test]

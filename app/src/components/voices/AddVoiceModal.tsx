@@ -199,21 +199,17 @@ export function AddVoiceModal({ onClose, onCreated, defaultEngine }: Props) {
         </Field>
 
         <Field
-          label={transcriptRequired ? "Transcript (required)" : "Transcript"}
+          label={transcriptRequired ? "Transcript (required)" : "Transcript (recommended)"}
           hint={
             transcriptRequired
               ? "Type exactly what's said in the reference clip. Cloning quality depends on transcript accuracy."
-              : "Optional. Used by some engines as a hint; ignored by Kokoro presets."
+              : "Ignored by Multilingual / Qwen3-TTS at synth time, but adding it lets the SAME voice be reused on Chatterbox Turbo without re-uploading."
           }
         >
           <textarea
             value={transcript}
             onChange={(e) => setTranscript(e.target.value)}
-            placeholder={
-              transcriptRequired
-                ? "The quick brown fox jumps over the lazy dog."
-                : ""
-            }
+            placeholder="The quick brown fox jumps over the lazy dog."
             rows={3}
             className="w-full px-3 py-2 rounded-[8px] bg-[var(--color-surface-0)] border border-[var(--color-hairline)] text-[13px] text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent-soft)] resize-y leading-snug font-[inherit]"
           />
