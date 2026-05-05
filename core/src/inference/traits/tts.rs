@@ -65,6 +65,35 @@ pub trait TtsProvider: Send {
         emit(frame);
         Ok(())
     }
+
+    /// Hot-swap the cloning reference voice without rebuilding the
+    /// engine. Default implementation returns an error — non-cloning
+    /// engines (Kokoro, Piper, SineToneTts) don't take a reference
+    /// recording at synth time and have nothing to swap.
+    ///
+    /// Cloning architectures (Chatterbox, Chatterbox-Multilingual,
+    /// Qwen3-TTS) override to recompute the speaker embedding /
+    /// reference-token cache. Cost is roughly the same as the
+    /// equivalent encoder pass at engine build (~100-300 ms on Apple
+    /// Silicon for the speech encoder), much cheaper than a full
+    /// engine reinit.
+    ///
+    /// Gated on the `voice-reference` feature because the parameter
+    /// type lives there. Embedders without that feature compiled
+    /// don't carry any cloning architectures, so they have no use
+    /// for the method either.
+    #[cfg(feature = "voice-reference")]
+    fn set_voice(
+        &mut self,
+        voice: &crate::inference::voice::VoiceReference,
+    ) -> Result<()> {
+        let _ = voice;
+        anyhow::bail!(
+            "this TTS engine does not support hot voice swap — \
+             use a cloning architecture (Chatterbox, Chatterbox-Multilingual, \
+             or Qwen3-TTS) to switch voices without engine reinit"
+        )
+    }
 }
 
 /// Development TTS that emits a short, enveloped sine tone. Duration

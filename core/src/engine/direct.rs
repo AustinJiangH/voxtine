@@ -992,6 +992,85 @@ impl RunningEngine {
         Ok(())
     }
 
+    /// Synthesise `text` through the active TTS engine and play it
+    /// through the audio sink — without involving VAD, STT, or the
+    /// LLM. Use this for voice-preview UIs ("hello, this is how I
+    /// sound") and quick A/B testing of voices and engines.
+    ///
+    /// Same barge-in semantics as a normal turn: speech in flight
+    /// when this is called gets cancelled. The new utterance is
+    /// itself cancellable (calling `barge_in().trigger()` or another
+    /// `speak_text` while this one is mid-playback drops it). The
+    /// engine emits the same `TtsSynthesisStarted` /
+    /// `TtsPlaybackStarted` / `TtsAmplitude` / `TtsPlaybackEnded`
+    /// events the LLM-driven path emits.
+    ///
+    /// Available on both Direct and Agent engines — the synth-worker
+    /// is wired up the same way in both. Returns `Err` only if the
+    /// synth task has terminated (you'd see that from a prior
+    /// `shutdown()` or a crash); a queue-full case is never
+    /// observable here because we use the bounded send.
+    pub async fn speak_text(&self, text: String) -> Result<()> {
+        let synth_tx = match self.core.synth_tx.as_ref() {
+            Some(tx) => tx,
+            None => return Ok(()),
+        };
+        // Bump generation so any in-flight TTS turn is dropped at the
+        // synth worker's per-frame check, mirroring what a real LLM
+        // turn does at `spawn_normal_llm_run`.
+        let turn_id = self.core.barge.reset_for_new_generation();
+        synth_tx
+            .send(SynthRequest::Synthesize { text, turn_id })
+            .await
+            .map_err(|_| anyhow!("synth worker is no longer running"))?;
+        Ok(())
+    }
+
+    /// Hot-swap the cloning reference voice on the running TTS
+    /// engine — no rebuild, no LLM/STT touch. Cuts the voice-switch
+    /// time from the engine-reinit path's ~10–20 s on Apple Silicon
+    /// (LLM cache prime, model reload) to ~100–300 ms (re-encoding
+    /// the speaker embedding for the new reference).
+    ///
+    /// Triggers barge-in first so any in-flight TTS playback is
+    /// cancelled — otherwise the queued `SetVoice` would sit behind
+    /// the current utterance and the swap would only take effect on
+    /// the *next* call. Callers that want to keep the current
+    /// utterance playing with the old voice and only switch on the
+    /// next turn should call `synth_tx`-equivalent path directly;
+    /// the public method makes the "I want to hear the new voice
+    /// now" path the easy one.
+    ///
+    /// Errors propagate from the synth task (e.g. the TTS engine
+    /// doesn't support cloning — that's a Kokoro/Piper/Sine + a
+    /// VoiceReference combo — falls into the trait's default impl
+    /// which always errors). Errors are logged on the synth side
+    /// regardless; this method's `Err` indicates the request didn't
+    /// reach the synth task.
+    ///
+    /// Gated on `voice-reference` because `VoiceReference` lives
+    /// under that feature.
+    #[cfg(feature = "voice-reference")]
+    pub async fn set_active_voice(
+        &self,
+        voice: crate::inference::voice::VoiceReference,
+    ) -> Result<()> {
+        let synth_tx = match self.core.synth_tx.as_ref() {
+            Some(tx) => tx,
+            None => return Ok(()),
+        };
+        // Cancel current playback so the swap is felt immediately —
+        // otherwise the queued SetVoice waits behind the in-flight
+        // Synthesize, and the user hears the old voice finish before
+        // anything changes.
+        self.core.barge.trigger();
+        synth_tx
+            .send(SynthRequest::SetVoice { reference: voice })
+            .await
+            .map_err(|_| anyhow!("synth worker is no longer running"))?;
+        Ok(())
+    }
+
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.core.pipeline_task.await;
@@ -1719,6 +1798,66 @@ mod tests {
             "no LLM/turn events should surface for an inject made while inactive"
         );
         assert!(sink.frames().is_empty(), "no TTS audio should reach the sink");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// `speak_text` synthesises through the TTS path without
+    /// involving the LLM. No SentenceBoundary surfaces (we bypassed
+    /// the LLM), but TTS audio reaches the sink and a
+    /// `TtsSynthesisStarted` event fires with the literal text we
+    /// asked for. Works regardless of whether `start_conversation`
+    /// has been called — TTS preview is meant to be usable from a
+    /// "test this voice" UI without committing to a conversation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn speak_text_synthesises_without_llm() {
+        let (source, _feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_manual_start()
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+        engine
+            .speak_text("hello, this is how I sound".to_string())
+            .await
+            .expect("speak_text accepted");
+
+        // Wait for the synth-started event with the matching text.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_synth_started = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::TtsSynthesisStarted { sentence, .. })) => {
+                    assert_eq!(sentence, "hello, this is how I sound");
+                    saw_synth_started = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_synth_started, "TtsSynthesisStarted should fire");
+
+        for _ in 0..40 {
+            if !sink.frames().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!sink.frames().is_empty(), "speak_text audio never reached the sink");
 
         engine.shutdown().expect("clean shutdown");
     }

@@ -120,10 +120,10 @@ pub(crate) fn spawn<H: AgentHandler>(cfg: EventRouterConfig<H>) -> JoinHandle<()
                     turn_id,
                 }) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(req)) => {
+                    Err(TrySendError::Full(_)) => {
                         log::warn!(
                             "synth_rx full; dropping LlmSentence for turn {} ({} chars)",
-                            req.turn_id(),
+                            turn_id,
                             text.len()
                         );
                     }

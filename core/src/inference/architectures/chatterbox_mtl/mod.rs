@@ -845,6 +845,10 @@ impl TtsProvider for ChatterboxMtlTts {
         }
         Ok(())
     }
+
+    fn set_voice(&mut self, voice: &VoiceReference) -> Result<()> {
+        ChatterboxMtlTts::set_voice(self, voice)
+    }
 }
 
 // ---------------------------------------------------------------------
