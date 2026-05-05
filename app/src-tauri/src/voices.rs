@@ -248,40 +248,51 @@ struct BundledVoice {
     audio: &'static [u8],
 }
 
-/// Seed the bundled default voices into `voices_root` if the
-/// directory is empty (or doesn't exist yet). Idempotent: a user
-/// who deletes a default voice and restarts won't see it come back,
-/// because the seeding only fires when the directory has zero
-/// voices in it. Wiping every voice and restarting re-seeds — which
-/// is what we want, since "no voices at all" means the user can't
-/// use any cloning engine.
+/// Ensure every entry in [`BUNDLED_VOICES`] is present in
+/// `voices_root`. Writes any missing manifest+audio pair; leaves
+/// existing entries untouched (so a user who renamed a bundled
+/// voice in place keeps that customisation).
+///
+/// Bundled voices are treated as a fixed read-only catalog that
+/// always coexists with the user's imported voices. The trash
+/// button on a Bundled row is hidden in the UI; if a user manages
+/// to delete a bundled voice via the filesystem, this function
+/// re-creates it on the next `list_voices` call. Users wanting to
+/// permanently remove a bundled voice should rebuild the app with
+/// the matching `BundledVoice` entry stripped from the const (the
+/// `NOTICE.md` deployment-strip path).
 ///
 /// Errors writing individual voices are logged but not propagated:
 /// a missing default is annoying but shouldn't refuse to launch the
 /// app. The caller (`commands::list_voices`) calls this lazily on
-/// every list — cheap because the empty-dir check short-circuits in
-/// the steady state.
+/// every list — cheap because the per-id existence check is a few
+/// `Path::exists` calls in the steady state.
 pub fn seed_default_voices(voices_root: &Path) {
-    // If voices_root contains any directory with a manifest, treat
-    // the user as having "set up voices" and skip — even a single
-    // imported voice means we shouldn't undo their choice to delete
-    // a default.
-    if has_any_voice(voices_root) {
-        return;
-    }
     if let Err(e) = std::fs::create_dir_all(voices_root) {
         log::warn!("seed_default_voices: mkdir {voices_root:?} failed: {e}");
         return;
     }
-    log::info!("seed_default_voices: writing {} bundled voices", BUNDLED_VOICES.len());
+    let mut written = 0usize;
     for bv in BUNDLED_VOICES {
-        if let Err(e) = write_bundled_voice(voices_root, bv) {
-            log::warn!(
+        let manifest_path = voice_dir(voices_root, bv.id).join(MANIFEST_FILENAME);
+        if manifest_path.exists() {
+            continue;
+        }
+        match write_bundled_voice(voices_root, bv) {
+            Ok(()) => written += 1,
+            Err(e) => log::warn!(
                 "seed_default_voices: failed to write {} ({}): {e:#}",
                 bv.id,
                 bv.name
-            );
+            ),
         }
+    }
+    if written > 0 {
+        log::info!(
+            "seed_default_voices: wrote {written} of {} bundled voice(s) ({} already on disk)",
+            BUNDLED_VOICES.len(),
+            BUNDLED_VOICES.len() - written,
+        );
     }
 }
 
@@ -369,19 +380,6 @@ pub fn purge_deprecated_bundled_voices(voices_root: &Path) -> PurgeResult {
     result
 }
 
-fn has_any_voice(voices_root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(voices_root) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path.join(MANIFEST_FILENAME).is_file() {
-            return true;
-        }
-    }
-    false
-}
-
 fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
     if !looks_like_wav(bv.audio) {
         return Err(anyhow!(
@@ -392,12 +390,11 @@ fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
     }
     let dir = voice_dir(voices_root, bv.id);
     // Half-write rollback: if any step after `mkdir` fails, remove
-    // the directory we just created so `has_any_voice` correctly
-    // reports the seeding spot as still-empty next launch — without
-    // this, a partial write would leave an orphan dir, the next
-    // `seed_default_voices` would short-circuit on
-    // `has_any_voice = true` (the orphan), and the user would never
-    // see the bundled voices again.
+    // the directory we just created. Without this, a partial write
+    // would leave an orphan dir without a valid manifest — the next
+    // `seed_default_voices` call's per-id `manifest.exists()` check
+    // would correctly retry the write, but `list_voices` would
+    // briefly surface the broken directory as a manifest-read error.
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("voices: mkdir {dir:?}"))?;
     let result = (|| {
@@ -1154,14 +1151,63 @@ mod tests {
             }
         }
 
-        // Calling seed again on a non-empty dir must not duplicate
-        // (idempotency / "respect deleted defaults" contract).
+        // Calling seed again on a populated dir must be a no-op
+        // (idempotency).
         seed_default_voices(root);
         let again = list_voices(root).unwrap();
         assert_eq!(
             again.len(),
             BUNDLED_VOICES.len(),
-            "second seed call should be a no-op when voices exist"
+            "second seed call should be a no-op when bundled voices exist"
         );
+    }
+
+    /// Defaults coexist with user voices: a user-imported voice
+    /// already in the dir does NOT block the bundled set from
+    /// appearing. This is the "always show defaults" contract —
+    /// the older "seed only on empty" gate would have skipped here.
+    #[test]
+    fn seed_default_voices_writes_alongside_user_voices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let _user = add_voice_from_bytes(
+            root,
+            "my voice",
+            &minimal_wav_bytes(),
+            "x",
+            VoiceEngineKind::Chatterbox,
+            None,
+        )
+        .unwrap();
+
+        seed_default_voices(root);
+        let listed = list_voices(root).unwrap();
+        assert_eq!(
+            listed.len(),
+            BUNDLED_VOICES.len() + 1,
+            "user voice must coexist with the full bundled set"
+        );
+    }
+
+    /// A bundled voice that the user removed (via filesystem or a
+    /// future force-delete path) is restored on the next seed
+    /// call — the "always show defaults" contract.
+    #[test]
+    fn seed_default_voices_restores_removed_bundled_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        seed_default_voices(root);
+        let bv = &BUNDLED_VOICES[0];
+        let dir = voice_dir(root, bv.id);
+        assert!(dir.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+
+        seed_default_voices(root);
+        assert!(dir.exists(), "removed bundled voice must come back on next seed");
+        let listed = list_voices(root).unwrap();
+        assert_eq!(listed.len(), BUNDLED_VOICES.len());
     }
 }

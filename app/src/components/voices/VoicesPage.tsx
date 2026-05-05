@@ -806,14 +806,21 @@ function VoiceRow({
             "Use"
           )}
         </button>
-        <button
-          onClick={onDelete}
-          disabled={busy}
-          title="Delete voice"
-          className="px-2 py-1.5 rounded-[8px] text-[12px] text-[var(--color-text-tertiary)] hover:text-[var(--color-danger)] hover:bg-[rgba(255,59,48,0.1)] disabled:opacity-50"
-        >
-          <TrashIcon width={14} height={14} />
-        </button>
+        {/* Bundled voices are part of a fixed read-only catalog —
+            hide the trash button so users don't try to delete an
+            entry the seed function would just recreate on the next
+            list call. User-imported and Voicebox voices keep the
+            trash button as before. */}
+        {voice.source.kind !== "bundled" && (
+          <button
+            onClick={onDelete}
+            disabled={busy}
+            title="Delete voice"
+            className="px-2 py-1.5 rounded-[8px] text-[12px] text-[var(--color-text-tertiary)] hover:text-[var(--color-danger)] hover:bg-[rgba(255,59,48,0.1)] disabled:opacity-50"
+          >
+            <TrashIcon width={14} height={14} />
+          </button>
+        )}
       </div>
     </div>
   );
