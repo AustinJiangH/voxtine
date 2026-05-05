@@ -129,16 +129,23 @@ pub fn voice_dir(voices_root: &Path, voice_id: &str) -> PathBuf {
 /// fatal — the rest of the library should still surface.
 /// Default voice references bundled with the app, embedded into the
 /// binary at compile time so first-launch doesn't depend on network
-/// or external file paths. Each tuple is `(stable_id, name,
-/// transcript, audio_bytes)`. The first time `voices_root` exists
-/// but is empty, [`seed_default_voices`] writes one directory per
-/// entry so the user has a working Chatterbox reference out of the
-/// box.
+/// or external file paths. The first time `voices_root` exists but
+/// is empty, [`seed_default_voices`] writes one directory per entry
+/// so the user has a working cloning reference for every cloning
+/// engine out of the box.
 ///
 /// The audio files live at `app/src-tauri/resources/default_voices/`
-/// and are committed to the repo (~1.2 MB total). All three are
-/// public-domain or CC0 — see `NOTICE.md` for attributions.
+/// and are committed to the repo (~6 MB total). The original CC0 /
+/// public-domain voices (LJ Speech, JFK) are tagged for Chatterbox
+/// Turbo because they ship with transcripts. The audio-only demos
+/// from the upstream Qwen3-TTS and Chatterbox-ONNX repos are tagged
+/// for the audio-only engines that ignore transcripts at synth time
+/// (`Qwen3Tts` / `ChatterboxMultilingual`); cross-engine reuse means
+/// they still surface under the third cloning engine in the Voices
+/// page list when activated via the compatibility predicate. See
+/// `NOTICE.md` for license attributions.
 const BUNDLED_VOICES: &[BundledVoice] = &[
+    // ---- Chatterbox Turbo (CC0 / public domain, with transcripts) -----
     BundledVoice {
         id: "default-ljspeech-female-1",
         name: "Default — Linda (LJ Speech)",
@@ -146,6 +153,8 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         transcript:
             "Printing, in the only sense with which we are at present concerned, \
              differs from most if not from all the arts and crafts represented in the Exhibition.",
+        engine: VoiceEngineKind::Chatterbox,
+        language: "en",
         audio: include_bytes!("../resources/default_voices/ljspeech_female_1.wav"),
     },
     BundledVoice {
@@ -153,6 +162,8 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         name: "Default — Linda alt (LJ Speech)",
         transcript:
             "The invention of typography, as the chairman of the committee said,",
+        engine: VoiceEngineKind::Chatterbox,
+        language: "en",
         audio: include_bytes!("../resources/default_voices/ljspeech_female_2.wav"),
     },
     BundledVoice {
@@ -161,14 +172,110 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         transcript:
             "And so my fellow Americans, ask not what your country can do for you. \
              Ask what you can do for your country.",
+        engine: VoiceEngineKind::Chatterbox,
+        language: "en",
         audio: include_bytes!("../resources/default_voices/jfk_male.wav"),
+    },
+
+    // ---- Chatterbox default reference (from `onnx-community/chatterbox-onnx`)
+    // and its multilingual sibling (`onnx-community/chatterbox-multilingual-onnx`).
+    // Tagged for the multilingual engine because the upstream repos ship
+    // them as audio-only references — no transcript documented. They're
+    // still cross-engine reusable on Qwen3-TTS via the compatibility
+    // predicate; users who want to use them on Turbo can add a
+    // transcript via Add Voice.
+    BundledVoice {
+        id: "default-chatterbox-onnx",
+        name: "Default — Chatterbox (onnx-community)",
+        transcript: "",
+        engine: VoiceEngineKind::ChatterboxMultilingual,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/chatterbox_default.wav"),
+    },
+    BundledVoice {
+        id: "default-chatterbox-mtl-onnx",
+        name: "Default — Chatterbox MTL (onnx-community)",
+        transcript: "",
+        engine: VoiceEngineKind::ChatterboxMultilingual,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/chatterbox_mtl_default.wav"),
+    },
+
+    // ---- Qwen3-TTS demo references (from `pltobing/Qwen3-TTS-Streaming-ONNX/audio_ref`).
+    // These are the cloning demos shipped with the upstream model.
+    // Audio-only — no transcripts upstream — so tagged Qwen3Tts and
+    // cross-engine reusable on Chatterbox MTL via the compatibility
+    // predicate. Names preserve the upstream filenames so anyone
+    // following the model card can match them up. Some are clearly
+    // character / public-figure clones — see `NOTICE.md` for the
+    // licensing posture.
+    BundledVoice {
+        id: "default-qwen3-david-attenborough",
+        name: "Default — David Attenborough (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/david-attenborough.wav"),
+    },
+    BundledVoice {
+        id: "default-qwen3-female-shadowheart",
+        name: "Default — Shadowheart (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/female_shadowheart.wav"),
+    },
+    BundledVoice {
+        id: "default-qwen3-male-old-movie",
+        name: "Default — Old Movie (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/male_old_movie.wav"),
+    },
+    BundledVoice {
+        id: "default-qwen3-male-petergriffin",
+        name: "Default — Peter Griffin (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/male_petergriffin.wav"),
+    },
+    BundledVoice {
+        id: "default-qwen3-male-stewie",
+        name: "Default — Stewie (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/male_stewie.wav"),
+    },
+    BundledVoice {
+        id: "default-qwen3-rick-sanchez",
+        name: "Default — Rick Sanchez (Qwen3-TTS demo)",
+        transcript: "",
+        engine: VoiceEngineKind::Qwen3Tts,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/rick-sanchez.wav"),
     },
 ];
 
 struct BundledVoice {
     id: &'static str,
     name: &'static str,
+    /// Empty string for audio-only voices (cloning engines that
+    /// ignore the transcript at synth time). Non-empty for voices
+    /// usable on Chatterbox Turbo, which cross-attends on it.
     transcript: &'static str,
+    /// Manifest engine kind. Cross-engine compatibility means a
+    /// voice tagged for one cloning engine still surfaces under the
+    /// other compatible ones (modulo Turbo's transcript guard); the
+    /// tag is the "primary" home + what the Voices page filter
+    /// uses as a default sort.
+    engine: VoiceEngineKind,
+    /// BCP-47 language tag for the speaker's language. Used by the
+    /// multilingual engines (MTL / Qwen3) to pick the synthesis
+    /// language at engine build.
+    language: &'static str,
     audio: &'static [u8],
 }
 
@@ -247,8 +354,8 @@ fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
             id: bv.id.to_string(),
             name: bv.name.to_string(),
             transcript: bv.transcript.to_string(),
-            engine: VoiceEngineKind::Chatterbox,
-            language: Some("en".to_string()),
+            engine: bv.engine,
+            language: Some(bv.language.to_string()),
             source: VoiceSource::Bundled,
             created_at: now_iso8601(),
         };
@@ -868,5 +975,79 @@ mod tests {
     fn get_voice_returns_none_when_missing() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(get_voice(tmp.path(), "ghost").unwrap().is_none());
+    }
+
+    /// Smoke test for the bundled-voices seeder. After seeding into
+    /// an empty directory, every entry in `BUNDLED_VOICES` should
+    /// produce a readable manifest + audio file pair, with the
+    /// engine kind and transcript fields routed correctly. This
+    /// catches `include_bytes!` build mismatches (file renamed but
+    /// const not updated) and the cross-engine reuse invariant
+    /// (Chatterbox-tagged voices ship with non-empty transcripts;
+    /// MTL/Qwen3-tagged voices may have empty transcripts).
+    #[test]
+    fn seed_default_voices_produces_readable_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        seed_default_voices(root);
+
+        let listed = list_voices(root).unwrap();
+        assert_eq!(
+            listed.len(),
+            BUNDLED_VOICES.len(),
+            "seed should produce one voice per BUNDLED_VOICES entry; \
+             a mismatch means a const drift or write_bundled_voice \
+             rolled back silently"
+        );
+
+        for bv in BUNDLED_VOICES {
+            let m = listed
+                .iter()
+                .find(|v| v.id == bv.id)
+                .unwrap_or_else(|| panic!("missing seeded manifest for {}", bv.id));
+            assert_eq!(m.name, bv.name);
+            assert_eq!(m.engine, bv.engine, "engine mismatch on {}", bv.id);
+            assert_eq!(m.transcript, bv.transcript, "transcript drift on {}", bv.id);
+            assert_eq!(
+                m.language.as_deref(),
+                Some(bv.language),
+                "language drift on {}",
+                bv.id
+            );
+            assert!(matches!(m.source, VoiceSource::Bundled));
+
+            // Audio file must exist + be a real WAV. include_bytes!
+            // is checked at compile time, but the post-seed file
+            // round-trip is what catches the case where the const
+            // points at a different filename than what's on disk.
+            let audio = audio_path(root, &m.id);
+            assert!(audio.exists(), "missing audio for {}", bv.id);
+            let bytes = std::fs::read(&audio).unwrap();
+            assert!(looks_like_wav(&bytes), "non-WAV audio at {audio:?}");
+
+            // Cross-engine reuse invariant: voices tagged Chatterbox
+            // MUST have a non-empty transcript (Turbo's T3 LM
+            // requires one); voices tagged MTL/Qwen3 may have
+            // either, but if they have one it's used by Turbo too
+            // via the compatibility predicate.
+            if matches!(bv.engine, VoiceEngineKind::Chatterbox) {
+                assert!(
+                    !bv.transcript.trim().is_empty(),
+                    "Chatterbox-tagged bundled voice {} must have a transcript",
+                    bv.id
+                );
+            }
+        }
+
+        // Calling seed again on a non-empty dir must not duplicate
+        // (idempotency / "respect deleted defaults" contract).
+        seed_default_voices(root);
+        let again = list_voices(root).unwrap();
+        assert_eq!(
+            again.len(),
+            BUNDLED_VOICES.len(),
+            "second seed call should be a no-op when voices exist"
+        );
     }
 }
