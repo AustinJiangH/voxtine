@@ -973,7 +973,16 @@ impl RunningEngine {
     /// your hat" from a click handler), scripted demos, deterministic
     /// tests. Silently dropped if `start_conversation()` hasn't been
     /// called yet (matches what would happen to a real STT result
-    /// during the inactive state).
+    /// during the inactive state); the pipeline logs an info line.
+    ///
+    /// Direct-mode only. Engines built via [`BrainEngineBuilder`]
+    /// silently no-op — agent mode wires `conv_cmd_tx = None` because
+    /// the brain manages its own history and command channel; sending
+    /// a synthetic user turn through the pipeline isn't meaningful
+    /// there. Same convention as `start_conversation` /
+    /// `end_conversation`.
+    ///
+    /// [`BrainEngineBuilder`]: crate::engine::agent::BrainEngineBuilder
     pub async fn inject_user_text(&self, text: String) -> Result<()> {
         if let Some(tx) = self.core.conv_cmd_tx.as_ref() {
             tx.send(ConversationCommand::InjectUserText(text))
@@ -1655,6 +1664,117 @@ mod tests {
             1,
             "end_conversation must call reset_conversation on the backend"
         );
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// `inject_user_text` while the conversation is inactive (engine
+    /// built with `with_manual_start` and `start_conversation` never
+    /// called) is a silent no-op — same convention as a real STT final
+    /// arriving during the inactive window.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inject_user_text_drops_silently_when_conversation_inactive() {
+        let (source, _feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_manual_start()
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+
+        // Inactive — start_conversation never called.
+        engine
+            .inject_user_text("hello there".to_string())
+            .await
+            .expect("inject command accepted");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let mut saw_voice = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::LlmToken { .. }))
+                | Ok(Ok(EngineEvent::LlmSentence { .. }))
+                | Ok(Ok(EngineEvent::TurnMetrics(_))) => {
+                    saw_voice = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            !saw_voice,
+            "no LLM/turn events should surface for an inject made while inactive"
+        );
+        assert!(sink.frames().is_empty(), "no TTS audio should reach the sink");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// `inject_user_text` after `start_conversation` runs the same
+    /// LLM → TTS path a real STT-final would: a sentence event surfaces
+    /// and TTS audio reaches the sink.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inject_user_text_runs_llm_and_emits_tts_when_active() {
+        let (source, _feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let observed = CountingHandler::shared();
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_manual_start()
+        .run(SharedHandler(observed.clone()))
+        .expect("engine starts");
+
+        engine.start_conversation().await.expect("start");
+        engine
+            .inject_user_text("the user pats your head".to_string())
+            .await
+            .expect("inject command accepted");
+
+        // Wait for the sentence-level handler callback (mirrors the
+        // pattern in engine_runs_headlessly_with_custom_source_and_sink:
+        // the CannedLlm always emits a single SentenceBoundary).
+        for _ in 0..80 {
+            if !observed.sentences.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            observed.sentences.lock().unwrap().as_slice(),
+            &["Hello.".to_string()],
+            "inject should produce the same sentence a real STT-final would"
+        );
+        // No SpeechStarted/Ended — the inject path bypasses VAD.
+        assert_eq!(observed.speech_started.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(observed.speech_ended.load(AtomicOrdering::Relaxed), 0);
+
+        // And TTS audio should have reached the sink.
+        for _ in 0..40 {
+            if !sink.frames().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!sink.frames().is_empty(), "TTS audio never reached the sink after inject");
 
         engine.shutdown().expect("clean shutdown");
     }

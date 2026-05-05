@@ -444,13 +444,27 @@ where
                             // Drop on the floor if the conversation isn't
                             // active — matches what would happen to a
                             // real STT result during inactive state, no
-                            // need to special-case.
+                            // need to special-case. Info-level (not
+                            // debug) so embedders without a trace filter
+                            // still see why their one-shot inject went
+                            // nowhere.
                             if !self.conversation_active {
-                                tracing::debug!(
-                                    "pipeline: ignoring InjectUserText while conversation inactive"
+                                tracing::info!(
+                                    "pipeline: dropping InjectUserText — conversation inactive (call start_conversation first)"
                                 );
                                 continue;
                             }
+                            // Same per-turn cleanup every other path that
+                            // launches a fresh LLM run does (SpeechStarted,
+                            // STT-final-mismatch, End): abort any pending
+                            // speculation so its forwarder doesn't sit on
+                            // a dangling llm_rx waiting for a decision
+                            // that never arrives, and clear partial-
+                            // stability state so a partial arriving right
+                            // after the inject doesn't reuse stale timing.
+                            self.last_partial_text = None;
+                            self.last_partial_changed_at = None;
+                            self.abort_speculation();
                             // Synthetic timing — there's no speech to
                             // measure against. STT-final-latency = zero
                             // since we skipped STT. speculation_hit =
