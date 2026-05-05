@@ -2,18 +2,25 @@
 
 The WAV files in this directory ship with the app and seed cloning
 references on first launch (see `voices::seed_default_voices` in
-`app/src-tauri/src/voices.rs`). Every entry today is an upstream
-demo reference from a model author repo, re-encoded to a uniform
-16-bit signed PCM (mono, 24 kHz) so it slots into the voice library
-without format adapters.
+`app/src-tauri/src/voices.rs`). Every entry is an upstream demo
+reference from a model author repo, preserved at the native sample
+rate, channel count, and bit depth the upstream publishes — no
+resampling, no stereo→mono downmix, no float→int conversion.
+
+MP3 and FLAC sources are decoded losslessly to WAV (the voice
+library's magic-bytes guard requires WAV at rest, but decoding a
+lossy MP3 to WAV adds no further loss — it just unpacks what the
+decoder produces). The cloning architectures all operate
+internally at 24 kHz mono and the voice-library load path handles
+the runtime stereo→mono downmix and resample, so shipping the
+native upstream format gives the model exactly the same input it
+would receive from a fresh download.
 
 The earlier CC0 / public-domain references (LJ Speech ×2, JFK) were
 removed because the cloning quality through the modern Chatterbox /
 Multilingual / Qwen3-TTS engines was clearly worse than the
-upstream demo bundles — they shipped with transcripts so they could
-drive Chatterbox Turbo, but the voices themselves didn't survive
-the re-clone well. Existing installs that seeded those three are
-cleaned up by `purge_deprecated_bundled_voices` on next launch.
+upstream demo bundles. Existing installs that seeded those three
+are cleaned up by `purge_deprecated_bundled_voices` on next launch.
 
 ## chatterbox_default.wav, chatterbox_mtl_default.wav
 
@@ -26,8 +33,8 @@ cleaned up by `purge_deprecated_bundled_voices` on next launch.
   redistributed with the converted model weights.
 * **License:** Inherits from the Chatterbox model release (MIT).
   `default_voice.wav` ships as the canonical cloning demo.
-* **Format:** Re-encoded from the upstream IEEE-float WAV to 16-bit
-  signed PCM (mono, 24 kHz) to match the rest of the bundle.
+* **Format:** Preserved upstream — 24 kHz mono IEEE Float32. Voxtine's
+  voice loader accepts float WAVs natively.
 * **Transcript:** Not documented upstream — bundled with empty
   transcript, usable on Chatterbox Multilingual / Qwen3-TTS only.
   Users wanting to drive Chatterbox Turbo with this voice can add
@@ -51,8 +58,13 @@ cleaned up by `purge_deprecated_bundled_voices` on next launch.
   redistribution, delete the corresponding files from
   `app/src-tauri/resources/default_voices/` and remove the matching
   `BundledVoice` entries before building.
-* **Format:** Original files were a mix of MP3, FLAC, and WAV.
-  Re-encoded to 16-bit signed PCM (mono, 24 kHz) via `afconvert`.
+* **Format:** Originals are a mix of MP3, FLAC, and WAV at 24 / 44.1 /
+  48 kHz, mono and stereo. Decoded losslessly to WAV at the native
+  rate / channel count / bit depth via `afconvert` — no resampling,
+  no downmix, no precision change. The voice library handles the
+  runtime stereo→mono downmix and resample-to-24 kHz before the
+  speaker encoder, so what the model sees is identical to a fresh
+  upstream download.
 * **Transcripts:** None documented upstream. Bundled with empty
   transcripts; usable on Chatterbox Multilingual / Qwen3-TTS only.
 
