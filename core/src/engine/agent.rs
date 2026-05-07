@@ -58,10 +58,12 @@ where
     /// the engine unification refactor wires both engines through the
     /// shared `engine::voice_ux::thinking_sound::setup` helper.
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
-    /// Strip parenthesised `(...)` emotion cues from each LLM
-    /// sentence before TTS / handler / broadcast see it. Symmetric
-    /// with `EngineBuilder::parse_emotion_cues` in Direct mode.
-    parse_emotion_cues: bool,
+    /// Embedder hook that runs on each `LlmSentence` text before it
+    /// reaches TTS, the handler, or the broadcast. `None` =
+    /// pass-through. Symmetric with
+    /// `EngineBuilder::synth_text_processor` in Direct mode. Set via
+    /// [`Self::with_synth_text_processor`].
+    synth_text_processor: Option<std::sync::Arc<dyn crate::engine::SynthTextProcessor>>,
     /// Emit `EngineEvent::TtsAmplitude` at ~50 Hz during bot
     /// playback. Symmetric with `EngineBuilder::stream_amplitude`
     /// in Direct mode.
@@ -87,7 +89,7 @@ where
             greeting: crate::audio::GreetingConfig::default(),
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
-            parse_emotion_cues: false,
+            synth_text_processor: None,
             stream_amplitude: false,
         }
     }
@@ -151,13 +153,15 @@ where
         self
     }
 
-    /// Strip parenthesised `(...)` emotion cues from each LLM
-    /// sentence before it reaches TTS, the `AgentHandler`, and the
-    /// broadcast `LlmSentence`. Each parsed tag is re-broadcast as
-    /// [`crate::event::EngineEvent::EmotionCue`]. Symmetric with
-    /// `EngineBuilder::with_emotion_cues` in Direct mode.
-    pub fn with_emotion_cues(mut self, enable: bool) -> Self {
-        self.parse_emotion_cues = enable;
+    /// Install an embedder-supplied post-process hook. Same shape as
+    /// [`crate::engine::direct::EngineBuilder::with_synth_text_processor`]
+    /// in Direct mode — see that doc for the full contract. Replaces
+    /// any previously-installed processor.
+    pub fn with_synth_text_processor<F>(mut self, processor: F) -> Self
+    where
+        F: crate::engine::SynthTextProcessor + 'static,
+    {
+        self.synth_text_processor = Some(std::sync::Arc::new(processor));
         self
     }
 
@@ -322,7 +326,7 @@ where
             broadcast_tx: broadcast_tx.clone(),
             synth_tx,
             handler,
-            parse_emotion_cues: self.parse_emotion_cues,
+            synth_text_processor: self.synth_text_processor,
         });
 
         // --- Thinking-sound orchestrator ---------------------------

@@ -32,11 +32,12 @@
 //! no handler hook fires, broadcast still goes out via the tail
 //! `broadcast_tx.send`. No engine-specific hook is needed here.
 
-use crate::engine::cue_parser;
 use crate::engine::handler::AgentHandler;
 use crate::engine::pipeline::direct::PipelineEvent;
 use crate::engine::synth_worker::SynthRequest;
+use crate::engine::text_processor::{ProcessorCtx, SynthTextProcessor};
 use crate::event::EngineEvent;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -47,13 +48,11 @@ pub(crate) struct EventRouterConfig<H: AgentHandler> {
     pub(crate) broadcast_tx: broadcast::Sender<EngineEvent>,
     pub(crate) synth_tx: mpsc::Sender<SynthRequest>,
     pub(crate) handler: H,
-    /// When `true`, parenthesised `(...)` emotion / action tags are
-    /// stripped from each `LlmSentence` before it reaches TTS / the
-    /// handler / the broadcast `LlmSentence`, and re-broadcast as
-    /// `EngineEvent::EmotionCue` events. Default `false` preserves
-    /// the historical pass-through behaviour. See
-    /// `EngineBuilder::with_emotion_cues`.
-    pub(crate) parse_emotion_cues: bool,
+    /// Optional embedder hook that runs on each `LlmSentence` text
+    /// before it reaches the synth worker / handler / broadcast.
+    /// `None` = pass-through. See `EngineBuilder::with_synth_text_processor`
+    /// and the `text_processor` module doc for the full contract.
+    pub(crate) synth_text_processor: Option<Arc<dyn SynthTextProcessor>>,
 }
 
 /// Spawn the event router task. Returns the join handle so the engine
@@ -64,29 +63,32 @@ pub(crate) fn spawn<H: AgentHandler>(cfg: EventRouterConfig<H>) -> JoinHandle<()
         broadcast_tx,
         synth_tx,
         mut handler,
-        parse_emotion_cues,
+        synth_text_processor,
     } = cfg;
 
     tokio::spawn(async move {
         while let Some(mut ev) = event_rx.recv().await {
-            // Pre-pass: strip emotion cues out of an LlmSentence
-            // before any downstream consumer sees the text. Done
-            // here (in the shared router) rather than at synth_tx
-            // alone so the broadcast `LlmSentence` and the handler
-            // hook see the cleaned text too — otherwise UI chat
-            // bubbles would render `(sigh)` markers while the bot
-            // speaks the cleaned version, a visible mismatch.
-            if parse_emotion_cues {
-                if let PipelineEvent::LlmSentence { text, turn_id, at } = &mut ev {
-                    let (cues, cleaned) = cue_parser::split_cues(text);
-                    for tag in cues {
-                        let _ = broadcast_tx.send(EngineEvent::EmotionCue {
-                            tag,
-                            turn_id: *turn_id,
-                            at: (*at).into(),
-                        });
-                    }
-                    *text = cleaned;
+            // Embedder hook: run the user-supplied text processor
+            // (if any) on each LlmSentence before it reaches TTS,
+            // the broadcast, or the handler. Mutating `ev` in place
+            // means the broadcast `LlmSentence` and the handler
+            // callback see the SAME text the synth worker sees —
+            // otherwise UI chat bubbles would render the raw LLM
+            // output while the bot speaks a transformed version,
+            // a visible mismatch.
+            //
+            // The hook can also fire arbitrary `EngineEvent`s on
+            // the broadcast (typical use: parse `(...)` cues, send
+            // `EngineEvent::EmotionCue` for an avatar layer). That's
+            // why the ProcessorCtx hands over `&broadcast_tx`.
+            if let Some(processor) = synth_text_processor.as_ref() {
+                if let PipelineEvent::LlmSentence { text, turn_id, .. } = &mut ev {
+                    let ctx = ProcessorCtx {
+                        broadcast: &broadcast_tx,
+                        turn_id: *turn_id,
+                    };
+                    let processed = processor.process(std::mem::take(text), ctx);
+                    *text = processed;
                 }
             }
 

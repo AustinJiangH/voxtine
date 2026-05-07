@@ -37,12 +37,13 @@
 //! separately — that's the divergence pattern Phases A–D unwound.
 
 pub mod agent;
-pub(crate) mod cue_parser;
+pub mod cue_parser;
 pub mod direct;
 pub(crate) mod event_router;
 pub(crate) mod handler;
 pub mod pipeline;
 pub(crate) mod synth_worker;
+pub mod text_processor;
 pub(crate) mod voice_ux;
 
 // Re-export the shared engine surface at the module root so
@@ -50,3 +51,4 @@ pub(crate) mod voice_ux;
 // continue to resolve for external callers without churn.
 pub use direct::{EngineBuilder, RunningEngine, RunningEngineCore};
 pub use handler::{AgentHandler, NoOpHandler};
+pub use text_processor::{ProcessorCtx, SynthTextProcessor};

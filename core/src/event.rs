@@ -184,13 +184,17 @@ pub enum EngineEvent {
         turn_id: u64,
         reason: FinishReason,
     },
-    /// Non-verbal emotion / action cue extracted from an LLM
-    /// sentence by the engine's cue parser, when
-    /// `with_emotion_cues(true)` is set on the builder. Each
-    /// `(...)` tag in the sentence becomes one event; the cleaned
-    /// sentence (cues removed) is what reaches TTS and surfaces in
-    /// `LlmSentence`. Frontends drive avatar / orb expressions off
-    /// these.
+    /// Non-verbal emotion / action cue. Frontends drive avatar / orb
+    /// expressions off these.
+    ///
+    /// `voxtine-core` no longer fires this variant from any built-in
+    /// pipeline stage — emit it from a
+    /// [`crate::engine::SynthTextProcessor`] hook installed via
+    /// [`crate::engine::EngineBuilder::with_synth_text_processor`].
+    /// The `cue_parser::split_cues` helper is exposed `pub` so a hook
+    /// that wants the previous bundled "strip `(…)` from text and
+    /// fire one event per cue" behaviour is a few lines of glue. See
+    /// the `text_processor` module doc for an example.
     EmotionCue {
         tag: String,
         turn_id: u64,

@@ -139,12 +139,11 @@ where
     /// reasoning out of the stream so it surfaces to the UI but
     /// stays out of TTS. Toggle via [`Self::with_thinking`].
     enable_thinking: bool,
-    /// Strip parenthesised `(...)` emotion cues from each LLM
-    /// sentence before TTS / handler / broadcast see it. Each tag
-    /// re-emits as `EngineEvent::EmotionCue`. Default `false`
-    /// preserves the historical pass-through behaviour. Toggle via
-    /// [`Self::with_emotion_cues`].
-    parse_emotion_cues: bool,
+    /// Embedder hook that runs on each `LlmSentence` text before it
+    /// reaches TTS, the handler, or the broadcast. `None` =
+    /// pass-through. Set via [`Self::with_synth_text_processor`].
+    /// See `crate::engine::text_processor` for the full contract.
+    synth_text_processor: Option<std::sync::Arc<dyn crate::engine::SynthTextProcessor>>,
     /// Emit `EngineEvent::TtsAmplitude` at ~50 Hz during bot
     /// playback. Default `false` — the boundary events
     /// (`TtsPlaybackStarted` / `TtsPlaybackEnded`) always fire
@@ -178,7 +177,7 @@ where
             filler: crate::audio::FillerConfig::default(),
             thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig::default(),
             enable_thinking: false,
-            parse_emotion_cues: false,
+            synth_text_processor: None,
             stream_amplitude: false,
         }
     }
@@ -192,15 +191,26 @@ where
         self
     }
 
-    /// Strip parenthesised `(...)` emotion cues from each LLM
-    /// sentence before it reaches TTS, the `AgentHandler`, and the
-    /// broadcast `LlmSentence`. Each parsed tag is re-broadcast as
-    /// [`crate::event::EngineEvent::EmotionCue`] so an avatar
-    /// frontend (`voxpett`-style) can drive expressions off cues
-    /// without the TTS reading "open paren sigh close paren" aloud.
-    /// Default `false` (cues pass through unchanged).
-    pub fn with_emotion_cues(mut self, enable: bool) -> Self {
-        self.parse_emotion_cues = enable;
+    /// Install an embedder-supplied post-process hook. The hook runs
+    /// on each `LlmSentence` text immediately before it reaches the
+    /// TTS worker, the `AgentHandler`, and the broadcast — so all
+    /// three see the same processed string. The hook can also fire
+    /// arbitrary [`crate::event::EngineEvent`]s on the broadcast as
+    /// a side effect (typical use: parse `(…)` cues out of the text
+    /// and emit `EngineEvent::EmotionCue` for an avatar layer).
+    ///
+    /// Replaces any previously-installed processor. Default `None`
+    /// = pass-through. See [`crate::engine::text_processor`] for
+    /// the full contract; [`crate::engine::cue_parser::split_cues`]
+    /// is exposed as a `pub` helper for hooks that want the
+    /// previous bundled cue-parsing behaviour.
+    ///
+    /// Symmetric with [`crate::engine::agent::BrainEngineBuilder::with_synth_text_processor`].
+    pub fn with_synth_text_processor<F>(mut self, processor: F) -> Self
+    where
+        F: crate::engine::SynthTextProcessor + 'static,
+    {
+        self.synth_text_processor = Some(std::sync::Arc::new(processor));
         self
     }
 
@@ -665,7 +675,7 @@ where
             broadcast_tx: broadcast_tx.clone(),
             synth_tx,
             handler,
-            parse_emotion_cues: self.parse_emotion_cues,
+            synth_text_processor: self.synth_text_processor,
         });
 
         // --- Thinking-sound orchestrator ---------------------------
@@ -1133,6 +1143,7 @@ mod tests {
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
     use crate::engine::pipeline::direct::TurnMetrics;
+    use crate::engine::ProcessorCtx;
     use crate::inference::traits::{LlmEvent, LlmProvider};
     use crate::inference::traits::{SttProvider, Transcript};
     use crate::inference::traits::{ChunkedSineTts, SineToneTts};
@@ -1914,6 +1925,181 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!sink.frames().is_empty(), "TTS audio never reached the sink after inject");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    // ---- SynthTextProcessor hook -----------------------------------
+
+    /// With no processor installed the LlmSentence text reaches the
+    /// handler unchanged — the engine's pipeline is pass-through by
+    /// default.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_processor_passes_text_through_unchanged() {
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let observed = CountingHandler::shared();
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .run(SharedHandler(observed.clone()))
+        .expect("engine starts");
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+        for _ in 0..80 {
+            if !observed.sentences.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            observed.sentences.lock().unwrap().as_slice(),
+            &["Hello.".to_string()],
+            "default pipeline should pass LlmSentence text through unchanged",
+        );
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// A rewrite processor (e.g. `<x>` → `[x]`) sees and transforms
+    /// the LlmSentence text. Both the handler hook and the broadcast
+    /// surface the SAME post-processed string — that's the whole
+    /// point of running the hook in the router rather than only on
+    /// the synth path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rewrite_processor_transforms_text_for_handler_and_broadcast() {
+        // CannedLlm emits `Hello.` — rewrite the period to a `!` so
+        // the difference is observable end-to-end without faking new
+        // events. Equivalent in shape to a `<…>` → `[…]` rewrite or
+        // a markdown-stripping pass.
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let observed = CountingHandler::shared();
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_synth_text_processor(|t: String, _ctx: ProcessorCtx<'_>| t.replace('.', "!"))
+        .run(SharedHandler(observed.clone()))
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        for _ in 0..80 {
+            if !observed.sentences.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            observed.sentences.lock().unwrap().as_slice(),
+            &["Hello!".to_string()],
+            "handler must see the post-processed text",
+        );
+
+        // Broadcast LlmSentence sees the same transformed text.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut saw_broadcast = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::LlmSentence { text, .. })) => {
+                    assert_eq!(
+                        text, "Hello!",
+                        "broadcast LlmSentence must carry the processed text",
+                    );
+                    saw_broadcast = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_broadcast, "expected broadcast LlmSentence not seen");
+
+        engine.shutdown().expect("clean shutdown");
+    }
+
+    /// A processor that wants to fire avatar events does so via
+    /// `ctx.broadcast` — recreates the deleted "auto-fire EmotionCue"
+    /// behaviour entirely from the embedder side, no core changes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn processor_can_emit_emotion_cue_events() {
+        use crate::engine::cue_parser::split_cues;
+
+        // Force CannedLlm to emit a cue-bearing sentence by wrapping
+        // it. We can't change the canned text without invasive
+        // surgery; instead, the processor injects `(sigh)` into the
+        // text BEFORE its own parse-and-strip pass — verifies the
+        // (parse → emit → return-cleaned) flow voxmochi will use.
+        let (source, feed) = ChannelSource::new(16_000);
+        let sink = Arc::new(CapturingSink::new(16_000, 1));
+        let engine = EngineBuilder::new(
+            ToggleVad { flip: false },
+            CannedStt,
+            CannedLlm,
+            SineToneTts::new(16_000),
+        )
+        .with_source(source)
+        .with_sink(sink.clone() as Arc<dyn AudioSink>)
+        .with_synth_text_processor(|text: String, ctx: ProcessorCtx<'_>| {
+            let injected = format!("(sigh) {text}");
+            let (cues, cleaned) = split_cues(&injected);
+            for tag in cues {
+                let _ = ctx.broadcast.send(EngineEvent::EmotionCue {
+                    tag,
+                    turn_id: ctx.turn_id,
+                    at: Instant::now().into(),
+                });
+            }
+            cleaned
+        })
+        .run(NoOpHandler)
+        .expect("engine starts");
+
+        let mut events = engine.subscribe();
+        let f = AudioFrame::new_mono(vec![0.0; 512], 16_000);
+        feed.push(f.clone()).await.unwrap();
+        feed.push(f).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_cue = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(EngineEvent::EmotionCue { tag, .. })) => {
+                    assert_eq!(tag, "sigh");
+                    saw_cue = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            saw_cue,
+            "processor should have emitted an EmotionCue via ctx.broadcast",
+        );
 
         engine.shutdown().expect("clean shutdown");
     }
