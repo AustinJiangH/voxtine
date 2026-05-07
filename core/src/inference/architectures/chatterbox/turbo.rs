@@ -70,6 +70,127 @@ pub const DEFAULT_REPETITION_PENALTY: f32 = 1.2;
 /// Default cap on autoregressive steps. Matches the upstream demo.
 pub const DEFAULT_MAX_NEW_TOKENS: u32 = 1024;
 
+/// Paralinguistic tags supported by Chatterbox-Turbo's learned
+/// vocabulary. Each is registered as a `special: true` added token
+/// in the upstream `tokenizer.json` with its own id, so the BPE
+/// tokenizer treats it as one unit and the model produces the
+/// matching non-verbal vocalisation. Multilingual does **not**
+/// support these — this list is Turbo-specific.
+///
+/// Synced against the canonical 19 entries in
+/// `tokenizer.json::added_tokens` minus `<|endoftext|>` (which is
+/// the EOS, not a paralinguistic tag). If upstream adds more in a
+/// future model release, extend this list and add a normalisation
+/// rule below if the convenient name differs from the on-disk one.
+pub(crate) const CANONICAL_PARALINGUISTIC_TAGS: &[&str] = &[
+    "[angry]",
+    "[fear]",
+    "[surprised]",
+    "[whispering]",
+    "[advertisement]",
+    "[dramatic]",
+    "[narration]",
+    "[crying]",
+    "[happy]",
+    "[sarcastic]",
+    "[clear throat]",
+    "[sigh]",
+    "[shush]",
+    "[cough]",
+    "[groan]",
+    "[sniff]",
+    "[gasp]",
+    "[chuckle]",
+    "[laugh]",
+];
+
+/// Common LLM-output synonyms for canonical tags. Each `(synonym,
+/// canonical)` pair lets us catch the most-likely names a system
+/// prompt or a system-prompt-following LLM would invent —
+/// `[whisper]` (singular) for `[whispering]`, `[clear_throat]`
+/// (underscore) for `[clear throat]`, etc. Without this remap, the
+/// non-canonical name BPE-fragments back into letters and the model
+/// pronounces it literally ("whisper hi" instead of a whispered
+/// "hi"). Inner string is lowercased + underscore→space normalised
+/// before lookup so `[Whisper]` and `[whisper]` both match.
+const PARALINGUISTIC_SYNONYMS: &[(&str, &str)] = &[
+    ("whisper", "whispering"),
+    ("whispers", "whispering"),
+    ("clear throat", "clear throat"), // identity — appears as "clear_throat" before normalisation
+    ("shhh", "shush"),
+    ("cry", "crying"),
+    ("laughs", "laugh"),
+    ("chuckles", "chuckle"),
+    ("coughs", "cough"),
+    ("sighs", "sigh"),
+    ("sniffs", "sniff"),
+    ("groans", "groan"),
+    ("gasps", "gasp"),
+];
+
+/// Rewrite bracketed paralinguistic-tag synonyms to the canonical
+/// form the upstream tokenizer recognises. Brackets that don't
+/// match any synonym OR canonical tag are left alone — the model
+/// will BPE-fragment them as text, which is the right behaviour
+/// (silently dropping unknown bracketed user content would be
+/// surprising). Case-insensitive; `_` in the inner is treated as
+/// a space so `[clear_throat]` maps to `[clear throat]`.
+pub(crate) fn normalize_paralinguistic_tags(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            // UTF-8 safe: copy the next char from the &str view.
+            // `text[i..].chars().next()` is well-defined because i is
+            // either 0 or one past the previous char's last byte.
+            let ch = text[i..].chars().next().expect("not at end");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Find the matching `]` on the same line. We deliberately
+        // stop at `\n` so a stray unmatched `[` in multi-line text
+        // doesn't swallow the rest of the input.
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b']' {
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        let inner = &text[i + 1..j];
+        let inner_norm = inner.to_lowercase().replace('_', " ");
+        let inner_trim = inner_norm.trim();
+        // Canonical match wins over synonym match — avoids a
+        // silly identity remap loop if both lists name the same
+        // string. `&t[1..t.len()-1]` strips the surrounding `[]`
+        // from the canonical entry to compare against the inner.
+        let canonical_inner: Option<&str> = CANONICAL_PARALINGUISTIC_TAGS
+            .iter()
+            .find(|t| &t[1..t.len() - 1] == inner_trim)
+            .map(|t| &t[1..t.len() - 1])
+            .or_else(|| {
+                PARALINGUISTIC_SYNONYMS
+                    .iter()
+                    .find(|(syn, _)| *syn == inner_trim)
+                    .map(|(_, canon)| *canon)
+            });
+        if let Some(canon) = canonical_inner {
+            out.push('[');
+            out.push_str(canon);
+            out.push(']');
+            i = j + 1;
+        } else {
+            out.push('[');
+            i += 1;
+        }
+    }
+    out
+}
+
 /// User-facing configuration for the Chatterbox backend.
 #[derive(Debug, Clone)]
 pub struct ChatterboxConfig {
@@ -283,7 +404,14 @@ impl ChatterboxTts {
 
     /// One synthesis pass — text → mono f32 PCM @ 24 kHz.
     fn run_once(&mut self, text: &str) -> Result<AudioFrame> {
-        let normalised = punc_norm(text);
+        // Paralinguistic-tag normalisation must happen before
+        // `punc_norm` runs its capitalize-and-collapse pass — both
+        // helpers preserve bracketed content, but doing the synonym
+        // remap upstream guarantees the post-norm text contains only
+        // canonical tags the BPE tokenizer's added-tokens table will
+        // match as single units. Without this, `[whisper]` survives
+        // unchanged into encode_text and gets fragmented into letters.
+        let normalised = punc_norm(&normalize_paralinguistic_tags(text));
         if normalised.is_empty() {
             return Ok(AudioFrame::new_mono(Vec::new(), CHATTERBOX_SAMPLE_RATE));
         }
@@ -1027,5 +1155,183 @@ mod tests {
             .iter()
             .fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(peak > 0.05, "expected peak > 0.05; got {peak:.4}");
+    }
+
+    // ---- Paralinguistic-tag normaliser (synonym → canonical) -------
+
+    #[test]
+    fn normalize_remaps_known_synonyms() {
+        for (input, expected) in [
+            ("[whisper] hi", "[whispering] hi"),
+            ("[clear_throat] hi", "[clear throat] hi"),
+            ("[shhh] hi", "[shush] hi"),
+            ("[cry] hi", "[crying] hi"),
+            ("[laughs] yeah", "[laugh] yeah"),
+            ("[chuckles] mhm", "[chuckle] mhm"),
+        ] {
+            assert_eq!(
+                normalize_paralinguistic_tags(input),
+                expected,
+                "{input:?} should normalise to {expected:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_preserves_canonical_tags_unchanged() {
+        for canon in CANONICAL_PARALINGUISTIC_TAGS {
+            let input = format!("{canon} hello");
+            assert_eq!(
+                normalize_paralinguistic_tags(&input),
+                input,
+                "canonical {canon} must round-trip unchanged",
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_is_case_insensitive() {
+        assert_eq!(
+            normalize_paralinguistic_tags("[WHISPER] hi"),
+            "[whispering] hi",
+        );
+        assert_eq!(
+            normalize_paralinguistic_tags("[Laugh] yeah"),
+            "[laugh] yeah",
+        );
+        // Already-canonical mixed case still routes through the
+        // canonical-list branch (lowercase comparison) → returns
+        // the lowercase canonical form.
+        assert_eq!(
+            normalize_paralinguistic_tags("[Whispering] hi"),
+            "[whispering] hi",
+        );
+    }
+
+    #[test]
+    fn normalize_leaves_unknown_brackets_alone() {
+        // The model will BPE-fragment these (= pronounce them
+        // literally) — that's the correct behaviour for content
+        // we don't recognise. Silently dropping the bracket would
+        // be surprising and lose information.
+        for input in [
+            "[hello world] hi",
+            "[giggle] hi", // not a real Turbo tag
+            "[mumble] hi", // not a real Turbo tag
+            "[]",
+            "[ ]",
+        ] {
+            assert_eq!(
+                normalize_paralinguistic_tags(input),
+                input,
+                "unknown bracket {input:?} must round-trip unchanged",
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_handles_unmatched_brackets_safely() {
+        // A stray `[` with no matching `]` on the line just
+        // emits the bracket and continues — it shouldn't cause
+        // us to swallow the rest of the input.
+        assert_eq!(
+            normalize_paralinguistic_tags("hello [ world"),
+            "hello [ world",
+        );
+        // `]` on a different line stops the inner-search so
+        // multi-line input stays intact.
+        assert_eq!(
+            normalize_paralinguistic_tags("[whisper\n]"),
+            "[whisper\n]",
+        );
+    }
+
+    #[test]
+    fn normalize_handles_multiple_tags_in_one_string() {
+        assert_eq!(
+            normalize_paralinguistic_tags("[whisper] hi [laugh] yeah"),
+            "[whispering] hi [laugh] yeah",
+        );
+    }
+
+    // ---- Tokenizer integration: canonical tags are 1-token units ----
+
+    /// Verify the upstream tokenizer treats every canonical tag (and
+    /// every synonym after our normalisation) as a single id. Skipped
+    /// when the model bundle isn't downloaded so CI doesn't gate on
+    /// it; runs locally whenever the cache exists.
+    #[test]
+    fn paralinguistic_tags_tokenize_as_units() {
+        let tok_path = std::env::var_os("VOXTINE_CHATTERBOX_TOKENIZER")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let home = std::env::var_os("HOME")?;
+                let p = PathBuf::from(home)
+                    .join("Library/Caches/voxtine/models/chatterbox-turbo-ONNX/tokenizer.json");
+                p.is_file().then_some(p)
+            });
+        let Some(tok_path) = tok_path else {
+            eprintln!(
+                "skipping paralinguistic_tags_tokenize_as_units: \
+                 tokenizer.json not on disk (set VOXTINE_CHATTERBOX_TOKENIZER \
+                 or run after `Models > Download` in the app)"
+            );
+            return;
+        };
+        let tok = Tokenizer::from_file(&tok_path).expect("load tokenizer");
+        // Use the SAME pre-normalisation `run_once` does. Otherwise
+        // the test would just be re-checking what we already proved
+        // in normalize_*  — the point here is that the post-norm
+        // text actually tokenises as 1 unit per tag.
+        let baseline = tok.encode("hi", false).expect("encode baseline");
+        let baseline_len = baseline.get_ids().len();
+
+        // 1. Every canonical tag is a single id.
+        for canon in CANONICAL_PARALINGUISTIC_TAGS {
+            let normalised = normalize_paralinguistic_tags(&format!("{canon} hi"));
+            let enc = tok
+                .encode(normalised.as_str(), false)
+                .expect("encode canonical");
+            let extra = enc.get_ids().len() - baseline_len;
+            assert_eq!(
+                extra, 1,
+                "canonical {canon} should tokenise as a single unit (got {extra} extra ids; \
+                 raw ids = {:?})",
+                enc.get_ids(),
+            );
+        }
+
+        // 2. Synonyms collapse to 1 id AFTER our normalisation.
+        for syn in [
+            "[whisper] hi",
+            "[clear_throat] hi",
+            "[shhh] hi",
+            "[cry] hi",
+            "[Laughs] hi",
+            "[CHUCKLES] hi",
+        ] {
+            let normalised = normalize_paralinguistic_tags(syn);
+            let enc = tok.encode(normalised.as_str(), false).expect("encode syn");
+            let extra = enc.get_ids().len() - baseline_len;
+            assert_eq!(
+                extra, 1,
+                "{syn} normalises to {normalised:?}; should be 1 unit, got {extra} extra ids",
+            );
+        }
+
+        // 3. Unknown bracketed content (pre and post normalisation)
+        //    fragments to multiple ids — this is the model
+        //    pronouncing it literally, which is the right behaviour
+        //    for content we can't match against the learned vocab.
+        let unknown = normalize_paralinguistic_tags("[giggle] hi");
+        assert_eq!(unknown, "[giggle] hi");
+        let enc = tok.encode(unknown.as_str(), false).expect("encode unknown");
+        let extra = enc.get_ids().len() - baseline_len;
+        assert!(
+            extra >= 3,
+            "unknown bracket {unknown:?} should fragment into multiple ids; \
+             got {extra} extra (raw = {:?})",
+            enc.get_ids(),
+        );
     }
 }
