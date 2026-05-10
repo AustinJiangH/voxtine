@@ -195,6 +195,23 @@ async fn run_driver<R: tauri::Runtime>(
                 settings,
                 reply,
             } => {
+                // Snapshot whether a conversation was active BEFORE we
+                // tear the engine down. The new engine starts with
+                // `conversation_active = false` (its pipeline initialises
+                // that way), so even though the UI may have been in the
+                // Active state moments ago, the new pipeline silently
+                // drops every audio frame until something sends
+                // `ConversationCommand::Start`. Without this auto-resume
+                // the user lands in a mute "looks active but isn't"
+                // state where the mic indicator stays green but no
+                // speech reaches STT — visible to the user as "the
+                // conversation became unresponsive after I switched the
+                // voice model." See pipeline/direct.rs handle_audio_frame
+                // for the silent-drop site.
+                let was_active = matches!(
+                    controller.snapshot().await,
+                    EngineStatus::Active
+                );
                 // Tear down the existing engine first. If it fails
                 // we still try to build the new one — the worst
                 // case is the old engine leaks a few JoinHandles
@@ -203,7 +220,9 @@ async fn run_driver<R: tauri::Runtime>(
                 // the device. Better than refusing to reinitialize
                 // because shutdown was flaky.
                 if let Some(prev) = engine.take() {
-                    log::info!("engine: reinitialize — tearing down running engine");
+                    log::info!(
+                        "engine: reinitialize — tearing down running engine (was_active={was_active})"
+                    );
                     if let Err(err) = prev.shutdown() {
                         log::warn!("engine: prior shutdown failed during reinitialize: {err:#}");
                     }
@@ -218,16 +237,45 @@ async fn run_driver<R: tauri::Runtime>(
                     &mut engine,
                 )
                 .await;
-                if let Err(ref msg) = result {
-                    log::error!("engine reinit failed: {msg}");
-                    controller
-                        .set_status(
-                            &app,
-                            EngineStatus::Error {
-                                message: msg.clone(),
-                            },
-                        )
-                        .await;
+                match result.as_ref() {
+                    Err(msg) => {
+                        log::error!("engine reinit failed: {msg}");
+                        controller
+                            .set_status(
+                                &app,
+                                EngineStatus::Error {
+                                    message: msg.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    Ok(()) if was_active => {
+                        // Auto-resume: re-issue Start on the new engine
+                        // so the new pipeline's `conversation_active`
+                        // flips to true and audio frames stop being
+                        // silently dropped. Match the explicit Start
+                        // path's behaviour (push Active status on
+                        // success) so the UI reflects the new state
+                        // without a Ready→Active flicker.
+                        if let Some(e) = engine.as_ref() {
+                            match e.start_conversation().await {
+                                Ok(()) => {
+                                    log::info!(
+                                        "engine: reinitialize — auto-resumed conversation on new engine"
+                                    );
+                                    controller
+                                        .set_status(&app, EngineStatus::Active)
+                                        .await;
+                                }
+                                Err(err) => {
+                                    log::warn!(
+                                        "engine: reinitialize — auto-resume failed, leaving Ready: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(()) => {}
                 }
                 let _ = reply.send(result);
             }
