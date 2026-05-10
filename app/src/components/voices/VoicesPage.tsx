@@ -74,15 +74,22 @@ function isVoiceCompatibleWithEngine(
   voice: VoiceManifest,
   engineKey: EngineKey,
 ): boolean {
+  // Voice manifests on disk may still carry "chatterbox_multilingual"
+  // from older installs even though MTL is not currently exposed in
+  // the engine picker — those entries are valid cross-engine cloning
+  // references and should still surface for Qwen3-TTS reuse.
   const isCloningKind =
     voice.engine === "chatterbox" ||
     voice.engine === "chatterbox_multilingual" ||
     voice.engine === "qwen3_tts";
   if (!isCloningKind) return false;
   if (engineKey === "chatterbox") {
+    // Turbo's T3 LM cross-attends on the reference transcript — only
+    // voices that carry one are usable here.
     return voice.transcript.trim().length > 0;
   }
-  if (engineKey === "chatterbox_multilingual" || engineKey === "qwen3_tts") {
+  if (engineKey === "qwen3_tts") {
+    // Audio-only — any cloning-kind voice is compatible.
     return true;
   }
   return false;
@@ -100,9 +107,7 @@ function isVoiceCompatibleWithEngine(
 /// the user can actually pick + activate from this UI today.
 type EngineKey =
   | "kokoro"
-  | "piper"
   | "chatterbox"
-  | "chatterbox_multilingual"
   | "qwen3_tts";
 
 type EngineCard = {
@@ -125,34 +130,20 @@ type EngineCard = {
   bundleAssetIds: string[];
 };
 
+// Engines surfaced in the picker for the v0.1 OSS release. Order =
+// display order; first entry is the default.
+//
+// Chatterbox-Multilingual and Piper are supported by voxtine-core but
+// not exposed here pending verification — re-add their EngineCard
+// entries once the corresponding UX is signed off.
 const ENGINES: EngineCard[] = [
-  {
-    key: "kokoro",
-    ttsEngineValue: "kokoro",
-    voiceEngineKind: null,
-    label: "Kokoro 82M",
-    description:
-      "High-quality English TTS at moderate CPU cost. Default voice ships in the bundle.",
-    cloning: false,
-    bundleAssetIds: ["kokoro_model", "kokoro_voice_af_heart"],
-  },
-  {
-    key: "piper",
-    ttsEngineValue: "piper",
-    voiceEngineKind: null,
-    label: "Piper Ukrainian medium",
-    description:
-      "Fast legacy voice path. Lower quality than Kokoro, lighter on weak CPUs.",
-    cloning: false,
-    bundleAssetIds: ["piper_voice", "piper_voice_config"],
-  },
   {
     key: "chatterbox",
     ttsEngineValue: "chatterbox",
     voiceEngineKind: "chatterbox",
     label: "Chatterbox Turbo (~3.1 GB)",
     description:
-      "MIT-licensed English voice cloning. Pick or upload a reference recording below to activate.",
+      "MIT-licensed English voice cloning. Default engine — the bundled Mochi voice activates it out of the box. Pick another voice or upload a reference recording below to clone a different speaker.",
     cloning: true,
     bundleAssetIds: [
       "chatterbox_embed_tokens",
@@ -164,26 +155,6 @@ const ENGINES: EngineCard[] = [
       "chatterbox_conditional_decoder",
       "chatterbox_conditional_decoder_data",
       "chatterbox_tokenizer",
-    ],
-  },
-  {
-    key: "chatterbox_multilingual",
-    ttsEngineValue: "chatterbox_multilingual",
-    voiceEngineKind: "chatterbox_multilingual",
-    label: "Chatterbox Multilingual (~3.1 GB)",
-    description:
-      "MIT-licensed voice cloning across 23 languages. Larger language_model than Turbo (~2 GB) — runs at ~2-3× real-time on Apple Silicon CPU. Pick when multilingual range matters; Chatterbox-Turbo is the faster English default.",
-    cloning: true,
-    bundleAssetIds: [
-      "chatterbox_mtl_tokenizer",
-      "chatterbox_mtl_embed_tokens",
-      "chatterbox_mtl_embed_tokens_data",
-      "chatterbox_mtl_speech_encoder",
-      "chatterbox_mtl_speech_encoder_data",
-      "chatterbox_mtl_language_model",
-      "chatterbox_mtl_language_model_data",
-      "chatterbox_mtl_conditional_decoder",
-      "chatterbox_mtl_conditional_decoder_data",
     ],
   },
   {
@@ -208,6 +179,16 @@ const ENGINES: EngineCard[] = [
       "qwen3_tts_vocab",
       "qwen3_tts_merges",
     ],
+  },
+  {
+    key: "kokoro",
+    ttsEngineValue: "kokoro",
+    voiceEngineKind: null,
+    label: "Kokoro 82M",
+    description:
+      "High-quality English TTS at moderate CPU cost. Fixed voice (no cloning) — pick this when you want a natural English voice without the latency of cloning.",
+    cloning: false,
+    bundleAssetIds: ["kokoro_model", "kokoro_voice_af_heart"],
   },
 ];
 

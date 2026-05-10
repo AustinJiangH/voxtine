@@ -25,11 +25,22 @@ export type ModelChoice = {
 
 export const STT_CHOICES: ModelChoice[] = [
   {
+    id: "whisper-large-v3-turbo-ggml",
+    label: "Whisper large-v3-turbo (GGML, Metal + ANE)",
+    selectLabel:
+      "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal + ANE",
+    description:
+      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Encoder on the Apple Neural Engine (~3× faster than Metal), decoder on Apple Silicon GPU. Default pick on Apple Silicon.",
+    traits: ["Accurate", "Multilingual", "ANE encoder", "Metal decoder"],
+    assetIds: ["whisper_ltv_ggml", "whisper_ltv_ggml_coreml", "silero_vad"],
+    settings: { stt: "whisper-ggml/ggml-large-v3-turbo.bin", vad: "" },
+  },
+  {
     id: "whisper-base-en-ggml",
     label: "Whisper base.en (GGML, Metal + ANE)",
     selectLabel: "Whisper base.en — fastest, GGML + Metal + ANE",
     description:
-      "Smallest English-only Whisper. Encoder runs on the Apple Neural Engine via the .mlmodelc companion (~3× faster than Metal); decoder runs on Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Best default on Apple Silicon.",
+      "Smallest English-only Whisper. Encoder runs on the Apple Neural Engine via the .mlmodelc companion (~3× faster than Metal); decoder runs on Apple Silicon GPU via whisper.cpp + Metal with flash-attention. Pick when latency matters more than accuracy.",
     traits: ["Fastest", "English", "ANE encoder", "Metal decoder"],
     // Includes the .mlmodelc.zip ANE encoder companion: the backend
     // marks it `required: true` whenever this GGML is selected, so
@@ -38,17 +49,6 @@ export const STT_CHOICES: ModelChoice[] = [
     // "Active" while the engine refuses to boot.
     assetIds: ["whisper_ggml", "whisper_ggml_coreml", "silero_vad"],
     settings: { stt: "whisper-ggml/ggml-base.en.bin", vad: "" },
-  },
-  {
-    id: "whisper-large-v3-turbo-ggml",
-    label: "Whisper large-v3-turbo (GGML, Metal + ANE)",
-    selectLabel:
-      "Whisper large-v3-turbo — accurate, multilingual, GGML + Metal + ANE",
-    description:
-      "Distilled large-v3 (1.6 GB GGML). Near-large accuracy, multilingual + accented English. Encoder on the Apple Neural Engine (~3× faster than Metal), decoder on Apple Silicon GPU. Pick this on a powerful machine.",
-    traits: ["Accurate", "Multilingual", "ANE encoder", "Metal decoder"],
-    assetIds: ["whisper_ltv_ggml", "whisper_ltv_ggml_coreml", "silero_vad"],
-    settings: { stt: "whisper-ggml/ggml-large-v3-turbo.bin", vad: "" },
   },
   {
     id: "whisper-base-en",
@@ -90,24 +90,24 @@ export const STT_CHOICES: ModelChoice[] = [
 
 export const LLM_CHOICES: ModelChoice[] = [
   {
+    id: "qwen3-8b",
+    label: "Qwen3 8B",
+    selectLabel: "Qwen3 8B — recommended default",
+    description:
+      "Strong reasoning and instruction-following at a comfortable footprint. Runs on 16 GB RAM. Default pick — best balance of voice-response quality and CPU latency for an 8 B / 16 GB-class machine.",
+    traits: ["Recommended", "Better reasoning", "16 GB RAM"],
+    assetIds: ["qwen3_8b_gguf"],
+    settings: { llm: "llm/Qwen3-8B-Q4_K_M.gguf" },
+  },
+  {
     id: "qwen3-4b",
     label: "Qwen3 4B",
     selectLabel: "Qwen3 4B — small, tool-capable",
     description:
-      "Good balance of speed and tool-use quality on CPU. Best pick for real-time voice response on mid-range hardware.",
+      "Faster + lighter than 8 B at some cost to reasoning. Pick when latency matters more than answer quality, or on weaker hardware.",
     traits: ["Small", "Tool-capable", "CPU"],
     assetIds: ["qwen3_4b_gguf"],
     settings: { llm: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" },
-  },
-  {
-    id: "qwen3-8b",
-    label: "Qwen3 8B",
-    selectLabel: "Qwen3 8B — better reasoning",
-    description:
-      "Stronger reasoning and instruction following than 4B. Comfortable on 16 GB RAM. Noticeably slower on CPU.",
-    traits: ["Better reasoning", "16 GB RAM", "Slower"],
-    assetIds: ["qwen3_8b_gguf"],
-    settings: { llm: "llm/Qwen3-8B-Q4_K_M.gguf" },
   },
   {
     id: "qwen3-30b-a3b",
@@ -131,27 +131,19 @@ export const LLM_CHOICES: ModelChoice[] = [
   },
 ];
 
+// TTS catalog — three verified engines for the v0.1 OSS release.
+// Chatterbox-Multilingual and Piper are supported by voxtine-core but
+// not surfaced in the picker pending verification work; they remain
+// build-time features (`arch-chatterbox-mtl`, `arch-piper`) and can be
+// re-added here once the corresponding UX is signed off.
 export const TTS_CHOICES: ModelChoice[] = [
-  {
-    id: "kokoro",
-    label: "Kokoro 82M",
-    selectLabel: "Kokoro 82M — natural English voice",
-    description:
-      "High-quality English TTS at a moderate CPU cost. Downloads the model and the af_heart voice. Best default choice.",
-    traits: ["Natural", "English", "Moderate CPU"],
-    assetIds: ["kokoro_model", "kokoro_voice_af_heart"],
-    settings: {
-      tts_engine: "kokoro",
-      tts_kokoro: "kokoro/model_quantized.onnx",
-    },
-  },
   {
     id: "chatterbox",
     label: "Chatterbox Turbo (~3.1 GB)",
     selectLabel: "Chatterbox Turbo — voice cloning, English",
     description:
-      "MIT-licensed English voice cloning. ~3.1 GB total — each ONNX graph ships with a separate `.onnx_data` weight file that ORT auto-loads when present. After downloading, go to Voices to add a reference recording and activate Chatterbox.",
-    traits: ["Voice cloning", "English", "MIT", "3.1 GB"],
+      "MIT-licensed English voice cloning. Default pick. ~3.1 GB total — each ONNX graph ships with a separate `.onnx_data` weight file that ORT auto-loads when present. The bundled Mochi voice activates Chatterbox out of the box; head to Voices to add your own reference recording.",
+    traits: ["Recommended", "Voice cloning", "English", "MIT", "3.1 GB"],
     // The four ONNX graphs each ship as a `.onnx` (graph metadata,
     // ~1-2 MB) plus an `.onnx_data` sidecar (the actual tensor
     // weights, hundreds of MB to >1 GB). Without the sidecar files,
@@ -171,28 +163,6 @@ export const TTS_CHOICES: ModelChoice[] = [
       "chatterbox_tokenizer",
     ],
     settings: { tts_engine: "chatterbox" },
-  },
-  {
-    id: "chatterbox_multilingual",
-    label: "Chatterbox Multilingual (~3.1 GB)",
-    selectLabel: "Chatterbox Multilingual — multilingual cloning, slower",
-    description:
-      "MIT-licensed multilingual voice cloning across 23 languages (English, Spanish, French, German, Japanese, Chinese, Arabic, Hindi, and more). " +
-      "Same four-ONNX shape as Turbo but the language_model is ~2× larger to cover the language range, so CPU-only inference runs at ~2-3× real-time on Apple Silicon — expect a few seconds of latency before each response. " +
-      "Pick this when multilingual range matters; for English-only, Chatterbox-Turbo is the faster default.",
-    traits: ["Voice cloning", "23 languages", "MIT", "3.1 GB", "Slower on CPU"],
-    assetIds: [
-      "chatterbox_mtl_tokenizer",
-      "chatterbox_mtl_embed_tokens",
-      "chatterbox_mtl_embed_tokens_data",
-      "chatterbox_mtl_speech_encoder",
-      "chatterbox_mtl_speech_encoder_data",
-      "chatterbox_mtl_language_model",
-      "chatterbox_mtl_language_model_data",
-      "chatterbox_mtl_conditional_decoder",
-      "chatterbox_mtl_conditional_decoder_data",
-    ],
-    settings: { tts_engine: "chatterbox_multilingual" },
   },
   {
     id: "qwen3_tts",
@@ -220,16 +190,16 @@ export const TTS_CHOICES: ModelChoice[] = [
     settings: { tts_engine: "qwen3_tts" },
   },
   {
-    id: "piper",
-    label: "Piper Ukrainian medium",
-    selectLabel: "Piper medium — fast, lightweight",
+    id: "kokoro",
+    label: "Kokoro 82M",
+    selectLabel: "Kokoro 82M — natural English voice, no cloning",
     description:
-      "Fast legacy voice path. Lower quality than Kokoro, but quick to load and useful on weaker CPUs.",
-    traits: ["Fast", "Lightweight", "Legacy"],
-    assetIds: ["piper_voice", "piper_voice_config"],
+      "High-quality English TTS at a moderate CPU cost. Downloads the model and the af_heart voice. Pick this when you want a fixed natural voice without the latency or RAM cost of cloning.",
+    traits: ["Natural", "English", "Moderate CPU"],
+    assetIds: ["kokoro_model", "kokoro_voice_af_heart"],
     settings: {
-      tts_engine: "piper",
-      tts_piper: "piper/uk_UA-ukrainian_tts-medium/voice.onnx",
+      tts_engine: "kokoro",
+      tts_kokoro: "kokoro/model_quantized.onnx",
     },
   },
 ];
