@@ -146,6 +146,28 @@ pub fn voice_dir(voices_root: &Path, voice_id: &str) -> PathBuf {
 /// by [`purge_deprecated_bundled_voices`]. See `NOTICE.md` for
 /// license attributions.
 const BUNDLED_VOICES: &[BundledVoice] = &[
+    // ---- Mochi (project default) — Chatterbox-Turbo with transcript.
+    // First entry so a fresh install with `tts_engine = chatterbox`
+    // and no `active_voice_id` set has something obvious to pick at
+    // the top of the Voices page list. Carries a real transcript so
+    // it works on Turbo without any extra setup.
+    BundledVoice {
+        id: "default-mochi",
+        name: "Mochi",
+        transcript:
+            "Hi! My name is Mochi, and I'm a friendly, kind-hearted girl who \
+             loves making people smile. I'm super passionate about the things \
+             I care about, and I always give my whole heart, whether it's \
+             helping a friend or chasing a dream. Some people say I'm really \
+             kawaii, but I think it's just because I enjoy the little happy \
+             moments in life and try to share that warmth with everyone \
+             around me. I can be a bit shy at first, but once we're friends, \
+             I'll always be there for you!",
+        engine: VoiceEngineKind::Chatterbox,
+        language: "en",
+        audio: include_bytes!("../resources/default_voices/mochi.wav"),
+    },
+
     // ---- Chatterbox default reference (from `onnx-community/chatterbox-onnx`)
     // and its multilingual sibling (`onnx-community/chatterbox-multilingual-onnx`).
     // Tagged for the multilingual engine because the upstream repos ship

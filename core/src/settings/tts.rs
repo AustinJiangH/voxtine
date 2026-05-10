@@ -349,7 +349,19 @@ impl TtsSettings {
             } => {
                 use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
-                *intra_op_threads = Some(ids.len().max(1));
+                // Qwen3-TTS is autoregressive — the model runs many
+                // small per-token forward passes (one talker_step per
+                // text token, 14 local_steps per audio frame). For
+                // this many small ops, ORT's intra-op parallelism
+                // saturates around 4–8 threads on Apple Silicon; past
+                // that, the synchronisation cost between threads
+                // dominates the ~25 ms-per-step compute and total
+                // time goes UP. Upstream's reference uses 4 threads
+                // by default. Cap at 8 — gives some headroom on
+                // larger sessions (talker_prefill processes 9
+                // tokens at once) without thrashing the autoregressive
+                // hot loop.
+                *intra_op_threads = Some(ids.len().clamp(1, 8));
                 Ok(())
             }
         }
@@ -509,6 +521,13 @@ impl TtsSettings {
                     language: language.clone(),
                     max_new_tokens: *max_new_tokens,
                     repetition_penalty: *repetition_penalty,
+                    repetition_window:
+                        crate::inference::architectures::qwen3_tts::DEFAULT_REPETITION_WINDOW,
+                    temperature:
+                        crate::inference::architectures::qwen3_tts::DEFAULT_TEMPERATURE,
+                    top_p: crate::inference::architectures::qwen3_tts::DEFAULT_TOP_P,
+                    top_k: crate::inference::architectures::qwen3_tts::DEFAULT_TOP_K,
+                    seed: None,
                     max_phrase_chars: *max_phrase_chars,
                     intra_op_threads: *intra_op_threads,
                 };

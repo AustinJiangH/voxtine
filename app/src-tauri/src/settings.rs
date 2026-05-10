@@ -725,6 +725,12 @@ fn required_asset_ids(settings: &AppSettings) -> std::collections::HashSet<&'sta
             req.insert("qwen3_tts_local_step");
             req.insert("qwen3_tts_local_lm_head");
             req.insert("qwen3_tts_codec_decoder");
+            // Dynamic-axis sibling of codec_decoder. Required for
+            // partial trailing chunks; without it, the engine
+            // zero-pads the final chunk and the codec stream
+            // produces audible static noise. See the catalog
+            // comment on this asset.
+            req.insert("qwen3_tts_codec_decoder_dynamic");
             req.insert("qwen3_tts_vocab");
             req.insert("qwen3_tts_merges");
         }

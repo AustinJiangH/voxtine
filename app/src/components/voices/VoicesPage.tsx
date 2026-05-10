@@ -190,9 +190,9 @@ const ENGINES: EngineCard[] = [
     key: "qwen3_tts",
     ttsEngineValue: "qwen3_tts",
     voiceEngineKind: "qwen3_tts",
-    label: "Qwen3-TTS Base (~5.8 GB)",
+    label: "Qwen3-TTS Base (~6.3 GB)",
     description:
-      "Apache-2.0 streaming voice cloning across 10 languages. Larger and slower than Chatterbox; uses greedy sampling in v1.",
+      "Apache-2.0 multilingual voice cloning (10 languages). GPU-targeted upstream — runs at ~4× real-time on Apple Silicon CPU. Pick when multilingual range matters; Chatterbox-Turbo is the faster English default.",
     cloning: true,
     bundleAssetIds: [
       "qwen3_tts_speaker_encoder",
@@ -204,6 +204,7 @@ const ENGINES: EngineCard[] = [
       "qwen3_tts_local_step",
       "qwen3_tts_local_lm_head",
       "qwen3_tts_codec_decoder",
+      "qwen3_tts_codec_decoder_dynamic",
       "qwen3_tts_vocab",
       "qwen3_tts_merges",
     ],

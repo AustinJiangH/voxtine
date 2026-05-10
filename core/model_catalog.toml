@@ -448,6 +448,23 @@ path  = "qwen3-tts-streaming-onnx/codec_decoder_model.onnx"
 url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/codec_decoder_model.onnx"
 kind  = "other"
 
+# Dynamic-axis sibling of the codec decoder above. Same weights,
+# but the input axes for `codes` / `attention_mask` / `cos_rope` /
+# `sin_rope` accept variable `seq_len` instead of a fixed `4`. Used
+# for the FINAL chunk of a synth — the static decoder requires
+# exactly 4 frames, so the trailing partial chunk would otherwise
+# be zero-padded; the zero codes are NOT silence (they're valid
+# codec ids) and produce phantom audio through the conv pre-layers,
+# audible as "bad-radio" static noise. Upstream landed this file
+# 9 days ago specifically to fix that issue ("feat: improve the
+# last chunk with dynamic codec"). 457 MB on disk.
+[[asset]]
+id    = "qwen3_tts_codec_decoder_dynamic"
+label = "Qwen3-TTS codec decoder — dynamic chunks (~457 MB)"
+path  = "qwen3-tts-streaming-onnx/codec_decoder_model_dynamic_chunks.onnx"
+url   = "https://huggingface.co/pltobing/Qwen3-TTS-Streaming-ONNX/resolve/main/qwen3-tts_onnx/codec_decoder_model_dynamic_chunks.onnx"
+kind  = "other"
+
 [[asset]]
 id    = "qwen3_tts_vocab"
 label = "Qwen3-TTS BPE vocab"

@@ -86,18 +86,23 @@
 //!
 //! # Sampling
 //!
-//! v1 ships **greedy argmax + valid-logit suppression** (mask the
-//! ids in `[LOCAL_VOCAB, TALKER_VOCAB)` except `CODEC_EOS`). The
-//! upstream model was trained for stochastic decoding (top-k=50,
-//! top-p=0.8, temperature=0.85), so quality may be noticeably worse
-//! than the reference. If v1 sounds bad on real models, the
-//! follow-up is to port the full multinomial sampling path (~150
-//! LOC). Repetition penalty defaults to 1.0 (no-op) and is wired
-//! through anyway so we can light it up without further plumbing.
+//! Direct port of upstream `_sample_token` —
+//! `temperature(0.75) → top_k(50) → top_p(0.85) → multinomial`
+//! plus a windowed `repetition_penalty(9.5, window=75)` applied
+//! before the temp/top-k/top-p stages. All five knobs and a PRNG
+//! seed are exposed via [`Qwen3TtsConfig`]. `valid_logit_suppression`
+//! still runs first on the talker first-codec pick (mask
+//! `[LOCAL_VOCAB, TALKER_VOCAB)` except `CODEC_EOS`); the local
+//! depth pass doesn't need it because the local lm_head's vocab is
+//! exactly the codebook range.
 //!
-//! # Deferred (intentionally out of scope for v1)
+//! Greedy argmax was the v1 default and was the cause of audible
+//! buzz / hiss — the codec stream collapsed into repeating tokens
+//! the codec decoder rendered as gravelly artefacts. Stochastic
+//! sampling matches what the model was trained for.
 //!
-//! * Stochastic sampling (top-k / top-p / temperature / multinomial).
+//! # Deferred (intentionally out of scope)
+//!
 //! * Watermarking (`watermark_model.onnx` isn't even in the bundle).
 //! * Paralinguistic tags (laughter, breathing).
 //! * Continuous-text-delta streaming (v1 is sentence-chunked).
@@ -212,7 +217,8 @@
 //!   inputs_embeds = text_emb + codec_emb
 //!   logits, hidden = talker_step(inputs_embeds, cache_pos, mask, rope, past_kv*)
 //!   suppress_invalid_codec_logits(&mut logits)
-//!   first_codec = argmax(logits)
+//!   apply_repetition_penalty(&mut logits, history[0], penalty, window)
+//!   first_codec = sample_token(logits, temperature, top_p, top_k, rng)
 //!   if first_codec == CODEC_EOS: break
 //!
 //!   # depth pass — fills codebooks 1..15
@@ -220,12 +226,14 @@
 //!   local_inputs = concat(hidden, first_codec_emb)  # [1, 2, 1024]
 //!   hidden_local = local_prefill(local_inputs, ...)  # [1, 1024]
 //!   group_logits = local_lm_head(hidden_local)       # [15, 2048]
-//!   tok1 = argmax(group_logits[0])
+//!   apply_repetition_penalty(group_logits[0], history[1], penalty, window)
+//!   tok1 = sample_token(group_logits[0], temperature, top_p, top_k, rng)
 //!   tokens_embed_acc = talker_codec_embed(tok1 + 1*VOCAB_SIZE)
 //!   for g in 1..15:
 //!     hidden_local = local_step(prev_embed, [g + 1], ..., past_kv*)
 //!     group_logits = local_lm_head(hidden_local)
-//!     tok_g = argmax(group_logits[g])
+//!     apply_repetition_penalty(group_logits[g], history[g+1], penalty, window)
+//!     tok_g = sample_token(group_logits[g], temperature, top_p, top_k, rng)
 //!     prev_embed = talker_codec_embed(tok_g + (g+1)*VOCAB_SIZE + g*LOCAL_VOCAB)
 //!     tokens_embed_acc += prev_embed
 //!   audio_frame = [first_codec, tok1, ..., tok14]   # [16]
@@ -326,14 +334,31 @@ pub const CODEC_ROPE_THETA: f32 = 10_000.0;
 /// long inputs locking up the CPU.
 const REFERENCE_MAX_SAMPLES: usize = 24_000 * 30;
 
-/// HuggingFace-style repetition penalty default. We're greedy in v1
-/// (the upstream stochastic sampler — top-k=50, top-p=0.8, temp=0.85
-/// — isn't ported yet); without a penalty the greedy loop tends to
-/// collapse into monotone / repetitive audio. Upstream's default is
-/// ~1.9 with sliding window 50; we ship a midpoint **1.5** as the
-/// default so first-run audio sounds reasonable. Set to `1.0`
-/// explicitly via settings to disable penalty entirely.
-pub const DEFAULT_REPETITION_PENALTY: f32 = 1.5;
+/// HuggingFace-style repetition penalty default. Mirrors the
+/// upstream Python reference's `_REPETITION_PENALTY = 9.5`. The
+/// model was trained for stochastic decoding with this aggressive
+/// penalty applied over a 75-token sliding window — both bigger
+/// than typical HF defaults (which are 1.0 and "no window"). Lower
+/// values cause the codec stream to lock into repeating tokens,
+/// which the codec decoder renders as buzz / hiss.
+pub const DEFAULT_REPETITION_PENALTY: f32 = 9.5;
+
+/// Sliding-window length for the repetition penalty. Matches the
+/// upstream Python `_REPETITION_WINDOW = 75`.
+pub const DEFAULT_REPETITION_WINDOW: usize = 75;
+
+/// Sampling temperature default. Matches upstream `_TEMPERATURE = 0.75`.
+/// `0.0` is invalid (would divide by zero); pass any small positive
+/// value (e.g. `1e-3`) for near-deterministic decoding.
+pub const DEFAULT_TEMPERATURE: f32 = 0.75;
+
+/// Top-p (nucleus) sampling threshold. Matches upstream
+/// `_TOP_P = 0.85`. Tokens whose cumulative probability falls
+/// outside the top-p mass get masked.
+pub const DEFAULT_TOP_P: f32 = 0.85;
+
+/// Top-k cutoff. Matches upstream `_TOP_K = 50`.
+pub const DEFAULT_TOP_K: usize = 50;
 
 /// Cap on the Talker autoregressive loop. Same safety-net role as
 /// Chatterbox's `max_new_tokens`.
@@ -375,8 +400,32 @@ pub struct Qwen3TtsConfig {
     /// `pt`, `ja`, `ko`, `ru` (or BCP-47 tags whose primary subtag
     /// matches). Anything else falls back to `en`.
     pub language: String,
-    /// HF-style repetition penalty. `1.0` disables.
+    /// HF-style repetition penalty. `1.0` disables. The upstream
+    /// model was trained for an aggressive `9.5` over a 75-token
+    /// window; lower values cause codec-token loops that the decoder
+    /// renders as audible buzz.
     pub repetition_penalty: f32,
+    /// Sliding-window length for the repetition penalty. Penalty is
+    /// only applied to ids that appear in the last `n` generated
+    /// tokens of the same codebook stream. Default `75` (upstream).
+    pub repetition_window: usize,
+    /// Sampling temperature applied to logits before top-k/top-p.
+    /// Lower = more deterministic; upstream default `0.75`. Pass a
+    /// small positive value (e.g. `1e-3`) for near-greedy decoding;
+    /// `0.0` is invalid.
+    pub temperature: f32,
+    /// Nucleus-sampling cumulative-probability threshold. Defaults
+    /// to upstream `0.85`. `1.0` disables top-p (no tail mask).
+    pub top_p: f32,
+    /// Top-k cutoff. Defaults to upstream `50`. `0` or
+    /// `>= vocab_size` effectively disables.
+    pub top_k: usize,
+    /// PRNG seed for stochastic decoding. `None` = derive from system
+    /// entropy at construction. Set explicitly for deterministic test
+    /// or recording runs. The model is trained for stochastic
+    /// decoding, so the same text + same seed produces the same
+    /// audio — useful for regression tests.
+    pub seed: Option<u64>,
     /// Cap on the Talker autoregressive loop. Safety net for runaway
     /// generations.
     pub max_new_tokens: u32,
@@ -402,6 +451,11 @@ impl Qwen3TtsConfig {
             voice_reference,
             language: language.into(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
+            repetition_window: DEFAULT_REPETITION_WINDOW,
+            temperature: DEFAULT_TEMPERATURE,
+            top_p: DEFAULT_TOP_P,
+            top_k: DEFAULT_TOP_K,
+            seed: None,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
             max_phrase_chars: DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
@@ -427,6 +481,18 @@ pub struct Qwen3TtsEngine {
     local_step: Session,
     local_lm_head: Session,
     codec_decoder: Session,
+    /// Dynamic-axis sibling of `codec_decoder`. Used for the FINAL
+    /// chunk of a synth when the trailing frame count `< 4`. The
+    /// static `codec_decoder` requires exactly 4 frames per call,
+    /// so without this we'd zero-pad the trailing chunk and the
+    /// zero codes would leak phantom audio through the codec's
+    /// conv pre-layers — audible as static noise. `Optional`
+    /// because old installs that pre-date the
+    /// `qwen3_tts_codec_decoder_dynamic` catalog entry won't have
+    /// the file on disk; missing → fall back to zero-pad with a
+    /// warn (existing degraded-but-functional behaviour) instead of
+    /// refusing to boot.
+    codec_decoder_dynamic: Option<Session>,
     /// Held for `set_voice` — re-cloning the voice runs the speaker
     /// encoder a second time without rebuilding the other sessions.
     speaker_encoder: Session,
@@ -436,6 +502,14 @@ pub struct Qwen3TtsEngine {
     language_id: u32,
     voice_cache: VoiceCache,
     repetition_penalty: f32,
+    repetition_window: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    /// Per-engine PRNG. Drives the multinomial sample at every codec
+    /// step. Held mutably on the engine so call-time sampling doesn't
+    /// have to allocate a fresh RNG; reseed via `Qwen3TtsConfig::seed`.
+    rng: XorShiftRng,
     max_new_tokens: u32,
     max_phrase_chars: usize,
 }
@@ -462,6 +536,16 @@ impl Qwen3TtsEngine {
         let local_step_path = resolve_onnx(dir, "talker_local_model_step")?;
         let local_lm_head_path = resolve_onnx(dir, "talker_local_lm_head")?;
         let codec_decoder_path = resolve_onnx(dir, "codec_decoder_model")?;
+        // Dynamic-chunks sibling — optional. Existing installs that
+        // pre-date the catalog entry won't have it; we fall back to
+        // zero-padding the trailing chunk with a warn at synth
+        // time. resolve_onnx is intentionally bypassed here — it
+        // emits an Err for any missing file, but absence is fine
+        // for this one.
+        let codec_decoder_dynamic_path = {
+            let candidate = dir.join("codec_decoder_model_dynamic_chunks.onnx");
+            candidate.is_file().then_some(candidate)
+        };
         let speaker_encoder_path = resolve_onnx(dir, "speaker_encoder_model")?;
         let talker_codec_embed_path = resolve_onnx(dir, "talker_codec_embed_model")?;
         let text_embed_proj_path = resolve_onnx(dir, "text_embed_proj_model")?;
@@ -503,6 +587,27 @@ impl Qwen3TtsEngine {
         let local_step = mk(&local_step_path)?;
         let local_lm_head = mk(&local_lm_head_path)?;
         let codec_decoder = mk(&codec_decoder_path)?;
+        let codec_decoder_dynamic = match codec_decoder_dynamic_path.as_ref() {
+            Some(path) => {
+                log::info!(
+                    "Qwen3TtsEngine: loading dynamic-chunks codec decoder from {:?} \
+                     — partial trailing chunks will route through it for clean audio",
+                    path
+                );
+                Some(mk(path)?)
+            }
+            None => {
+                log::warn!(
+                    "Qwen3TtsEngine: codec_decoder_model_dynamic_chunks.onnx not on disk \
+                     under {:?} — partial trailing chunks will be zero-padded through \
+                     the static decoder, which produces audible static noise on the \
+                     last ~80 ms of synthesised audio. Re-download the Qwen3-TTS \
+                     bundle (Models page) to pick up the file and silence the artefact.",
+                    dir,
+                );
+                None
+            }
+        };
         let speaker_encoder = mk(&speaker_encoder_path)?;
         let talker_codec_embed = mk(&talker_codec_embed_path)?;
         let text_embed_proj = mk(&text_embed_proj_path)?;
@@ -559,6 +664,37 @@ impl Qwen3TtsEngine {
         let mut speaker_encoder = speaker_encoder;
         let voice_cache = encode_voice(&mut speaker_encoder, &config.voice_reference)?;
 
+        // Sampling-config sanity. The model is trained for stochastic
+        // decoding so a `0.0` temperature would divide-by-zero in the
+        // softmax; clamp early with a clear log so the fallback is
+        // observable rather than mysterious. Other knobs have benign
+        // edge values (top_k = 0 → no top-k mask, etc.) so we let
+        // those through as-is.
+        let temperature = if config.temperature > 0.0 {
+            config.temperature
+        } else {
+            log::warn!(
+                "Qwen3TtsEngine: temperature={} is non-positive; clamping to {} \
+                 (the model can't be decoded greedily — use a small positive \
+                 value like 1e-3 for near-deterministic behaviour)",
+                config.temperature,
+                DEFAULT_TEMPERATURE,
+            );
+            DEFAULT_TEMPERATURE
+        };
+
+        let seed = config.seed.unwrap_or_else(default_seed_from_clock);
+        log::info!(
+            "Qwen3TtsEngine: sampling config — temp={:.2} top_p={:.2} top_k={} \
+             rep_penalty={:.2} rep_window={} seed={:#018x}",
+            temperature,
+            config.top_p,
+            config.top_k,
+            config.repetition_penalty,
+            config.repetition_window,
+            seed,
+        );
+
         let engine = Self {
             talker_prefill,
             talker_step,
@@ -566,6 +702,7 @@ impl Qwen3TtsEngine {
             local_step,
             local_lm_head,
             codec_decoder,
+            codec_decoder_dynamic,
             speaker_encoder,
             talker_codec_embed,
             text_embed_proj,
@@ -573,6 +710,11 @@ impl Qwen3TtsEngine {
             language_id,
             voice_cache,
             repetition_penalty: config.repetition_penalty,
+            repetition_window: config.repetition_window,
+            temperature,
+            top_p: config.top_p,
+            top_k: config.top_k,
+            rng: XorShiftRng::seed(seed),
             max_new_tokens: config.max_new_tokens,
             max_phrase_chars: config.max_phrase_chars,
         };
@@ -832,15 +974,27 @@ impl Qwen3TtsEngine {
                 &mut talker_kv,
             )?;
 
-            // Sample first codebook token.
+            // Sample first codebook token. Pipeline mirrors the
+            // upstream Python `_sample`: suppress invalid ids first
+            // (so they don't affect the repetition penalty's logit
+            // copies, and so they're already at -inf when the temp /
+            // top-k / top-p stages mask the tail), then apply
+            // windowed repetition penalty over codebook 0's history,
+            // then stochastic sample.
+            suppress_invalid_codec_logits(&mut logits);
             apply_repetition_penalty(
                 &mut logits,
                 &generated_history[0],
                 self.repetition_penalty,
-                50,
+                self.repetition_window,
             );
-            suppress_invalid_codec_logits(&mut logits);
-            let first_codec = argmax(&logits) as u32;
+            let first_codec = sample_token(
+                &mut logits,
+                self.temperature,
+                self.top_p,
+                self.top_k,
+                &mut self.rng,
+            ) as u32;
             log::debug!(
                 "Qwen3TtsEngine: step {steps} talker_seq_len={talker_seq_len} \
                  first_codec={first_codec}",
@@ -866,6 +1020,14 @@ impl Qwen3TtsEngine {
             // 1..15 (14 step calls; lm_head returns all 15 group
             // logits per call so we pick the row matching the active
             // group).
+            let mut sampling = SamplingState {
+                temperature: self.temperature,
+                top_p: self.top_p,
+                top_k: self.top_k,
+                repetition_penalty: self.repetition_penalty,
+                repetition_window: self.repetition_window,
+                rng: &mut self.rng,
+            };
             let depth_result = local_depth_pass(
                 &mut self.local_prefill,
                 &mut self.local_step,
@@ -874,7 +1036,7 @@ impl Qwen3TtsEngine {
                 &hidden,
                 &first_codec_emb,
                 &mut generated_history,
-                self.repetition_penalty,
+                &mut sampling,
             )?;
 
             // Sum of the 15 local-token embeds (talker codec_embed of
@@ -895,7 +1057,11 @@ impl Qwen3TtsEngine {
         // codec decoder in CODEC_CHUNK_FRAMES-sized chunks. The final
         // chunk is right-padded with zero codes if the buffer doesn't
         // divide cleanly.
-        let waveform = run_codec_decoder_drain(&mut self.codec_decoder, &audio_frames)?;
+        let waveform = run_codec_decoder_drain(
+            &mut self.codec_decoder,
+            self.codec_decoder_dynamic.as_mut(),
+            &audio_frames,
+        )?;
         log::info!(
             "Qwen3TtsEngine: synthesise produced {} audio frames -> {} f32 samples",
             audio_frames.len(),
@@ -1066,8 +1232,9 @@ fn collapse_whitespace(s: &str) -> String {
 
 /// HuggingFace-convention repetition penalty over a sliding window
 /// of the last `window` generated tokens. The upstream reference
-/// uses `window = 50`. Matches Chatterbox's apply_repetition_penalty
-/// semantics otherwise.
+/// uses `window = 75` (default exposed via
+/// [`DEFAULT_REPETITION_WINDOW`]). Matches Chatterbox's
+/// apply_repetition_penalty semantics otherwise.
 pub(crate) fn apply_repetition_penalty(
     logits: &mut [f32],
     generated: &[i64],
@@ -1119,7 +1286,10 @@ pub(crate) fn suppress_invalid_codec_logits(logits: &mut [f32]) {
 }
 
 /// Greedy argmax. Returns the index of the largest entry; ties pick
-/// the first.
+/// the first. Retained for tests and any future
+/// near-deterministic-decoding fallback path; the production decode
+/// loop uses [`sample_token`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn argmax(logits: &[f32]) -> usize {
     let mut best = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -1130,6 +1300,284 @@ fn argmax(logits: &[f32]) -> usize {
         }
     }
     best
+}
+
+// ---------------------------------------------------------------------
+// Stochastic sampler — direct port of upstream
+// `src/inference/qwen3_tts_inferencer_onnx.py::_sample_token`.
+//
+// Pipeline (matches upstream order, which matters because top-k and
+// top-p can produce different masks if reordered):
+//
+//   1. logits /= max(temperature, 1e-8)
+//   2. top-k:  drop everything below the kth-largest logit
+//   3. top-p:  drop the tail of the cumulative-probability mass
+//   4. softmax → multinomial sample one index
+//
+// Repetition penalty + suppression run BEFORE this function; the
+// callers do that themselves so they can use codebook-specific
+// history slices.
+// ---------------------------------------------------------------------
+
+/// Per-call sampling parameters bundled together — keeps
+/// [`local_depth_pass`]'s signature from sprouting six more args
+/// every time we tune a knob. Holds a `&mut Rng` so the caller's
+/// engine RNG state advances naturally across the 14 inner samples.
+struct SamplingState<'a> {
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    repetition_penalty: f32,
+    repetition_window: usize,
+    rng: &'a mut XorShiftRng,
+}
+
+/// Stochastic sample one token from `logits`. Mutates `logits` in
+/// place (the upstream `_apply_top_k` / `_apply_top_p` do the same;
+/// the caller already owns the buffer and we save a copy). Returns
+/// the chosen index.
+///
+/// Edge cases that match upstream:
+/// * `top_k == 0` or `>= logits.len()` → no top-k mask.
+/// * `top_p >= 1.0` → no top-p mask.
+/// * All logits `-inf` (e.g. after suppression masks the entire
+///   range) → falls back to the lowest-index slot. Shouldn't happen
+///   in practice; defensive against caller bugs.
+fn sample_token(
+    logits: &mut [f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    rng: &mut XorShiftRng,
+) -> usize {
+    let scale = temperature.max(1e-8);
+    for v in logits.iter_mut() {
+        *v /= scale;
+    }
+    if top_k > 0 && top_k < logits.len() {
+        apply_top_k(logits, top_k);
+    }
+    if top_p > 0.0 && top_p < 1.0 {
+        apply_top_p(logits, top_p);
+    }
+    let probs = softmax_in_place(logits);
+    multinomial_one(&probs, rng)
+}
+
+/// Drop every logit below the `top_k`-th largest. Mirrors upstream
+/// `_apply_top_k(min_tokens_to_keep=1)`. Implementation uses a
+/// partial selection rather than a full sort — `O(n)` on average —
+/// since `n` is the codec vocab (~3072 / 2048) and we run this
+/// every step.
+fn apply_top_k(logits: &mut [f32], top_k: usize) {
+    if top_k == 0 || top_k >= logits.len() {
+        return;
+    }
+    // Threshold = top-k-th largest logit. We pull out the `top_k`
+    // candidates by walking once and tracking a min-of-max set;
+    // an `O(n log k)` heap would be cleaner but k=50 across n=3072
+    // makes the constant factor matter more than the asymptote, so
+    // a flat copy + nth_element-style partition is fine.
+    let mut buf: Vec<f32> = logits.to_vec();
+    // partial sort: float NaN won't appear (logits are real), so
+    // total_cmp is safe and faster than partial_cmp + unwrap_or.
+    let kth = top_k - 1;
+    buf.select_nth_unstable_by(kth, |a, b| b.total_cmp(a));
+    let threshold = buf[kth];
+    for v in logits.iter_mut() {
+        if *v < threshold {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Drop the tail of the cumulative-probability mass — anything whose
+/// cumulative falls outside the top-`top_p` fraction gets `-inf`.
+/// Mirrors upstream `_apply_top_p(min_tokens_to_keep=1)`. The
+/// cumulative is computed against the **softmax** of the
+/// already-temperature-scaled logits, which is what upstream does
+/// inside `_apply_top_p` via its own softmax helper.
+fn apply_top_p(logits: &mut [f32], top_p: f32) {
+    let n = logits.len();
+    if n == 0 || top_p >= 1.0 {
+        return;
+    }
+    // Sort ascending by logit, like upstream `np.argsort(logits)`.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+
+    // Softmax over the sorted view.
+    let mut max_lo = f32::NEG_INFINITY;
+    for &i in &order {
+        if logits[i] > max_lo {
+            max_lo = logits[i];
+        }
+    }
+    let mut probs_sorted: Vec<f32> = order
+        .iter()
+        .map(|&i| {
+            if logits[i].is_finite() {
+                (logits[i] - max_lo).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let sum: f32 = probs_sorted.iter().sum();
+    if sum > 0.0 {
+        for p in probs_sorted.iter_mut() {
+            *p /= sum;
+        }
+    }
+
+    // `remove = cumprobs <= (1.0 - top_p)` — the head of the sorted
+    // order (low-probability tokens) gets cut. `min_tokens_to_keep=1`
+    // means the LAST entry (= highest-probability token) is always
+    // kept.
+    let cutoff = 1.0 - top_p;
+    let mut cum = 0.0f32;
+    let mut remove = vec![false; n];
+    for (rank, &i) in order.iter().enumerate() {
+        cum += probs_sorted[rank];
+        // The very last sorted slot is the highest-prob token; never drop it.
+        if rank + 1 == n {
+            break;
+        }
+        if cum <= cutoff {
+            remove[i] = true;
+        }
+    }
+    for (i, &r) in remove.iter().enumerate() {
+        if r {
+            logits[i] = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Softmax in place from logits (after temp / top-k / top-p) and
+/// return the buffer as `Vec<f32>`. `-inf` slots collapse to `0.0`.
+/// The "all -inf" pathological case returns a uniform-zero vector;
+/// the caller's [`multinomial_one`] handles that as "lowest index."
+fn softmax_in_place(logits: &mut [f32]) -> Vec<f32> {
+    let mut max_lo = f32::NEG_INFINITY;
+    for &v in logits.iter() {
+        if v > max_lo {
+            max_lo = v;
+        }
+    }
+    if !max_lo.is_finite() {
+        return vec![0.0; logits.len()];
+    }
+    let mut probs = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f64;
+    for &v in logits.iter() {
+        let p = if v.is_finite() {
+            ((v - max_lo) as f64).exp()
+        } else {
+            0.0
+        };
+        probs.push(p);
+        sum += p;
+    }
+    if sum > 0.0 {
+        for p in probs.iter_mut() {
+            *p /= sum;
+        }
+    }
+    probs.into_iter().map(|p| p as f32).collect()
+}
+
+/// Sample one index from a probability vector via inverse-CDF.
+/// Walks the array once accumulating into a running sum and
+/// stops when it crosses the target uniform sample. The "all
+/// zeros" pathological case (no valid token) falls back to index
+/// 0; doesn't matter because the caller would have already
+/// crashed on a real model bug long before this point.
+fn multinomial_one(probs: &[f32], rng: &mut XorShiftRng) -> usize {
+    let target = rng.next_unit_f32();
+    let mut acc = 0.0f32;
+    for (i, &p) in probs.iter().enumerate() {
+        acc += p;
+        if target < acc {
+            return i;
+        }
+    }
+    // Numerical drift — `acc` ~ 1.0 but `target` rounded marginally
+    // higher. Return the last finite-probability slot instead of
+    // index 0 so we don't always bias toward the bottom of the vocab.
+    probs
+        .iter()
+        .enumerate()
+        .rfind(|(_, &p)| p > 0.0)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------
+// PRNG.
+//
+// Tiny xorshift64* — ~10 LOC, deterministic given a seed, fast enough
+// to stay invisible inside the codec sample loop. Not meant to be
+// cryptographically strong; the only consumer is the multinomial
+// sampler above which doesn't need that property.
+//
+// We deliberately avoid pulling in `rand` — it'd add ~6 transitive
+// crates for the literal three operations we need (seed + next_u64 +
+// uniform_f32). The xorshift constants are from Marsaglia's 2003
+// paper; period is 2^64 - 1.
+// ---------------------------------------------------------------------
+
+/// Xorshift64* PRNG. Held by the engine; `next_unit_f32` is called
+/// once per sampled codec token (15-16 times per audio frame).
+pub(crate) struct XorShiftRng {
+    state: u64,
+}
+
+impl XorShiftRng {
+    pub(crate) fn seed(s: u64) -> Self {
+        // Xorshift requires a non-zero state — seed=0 produces a
+        // stream of zeros. Substitute a fixed nonzero constant.
+        let state = if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s };
+        Self { state }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        // Multiplier from Marsaglia's xorshift* construction.
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform `f32` in `[0, 1)`. Uses the top 24 bits of a u64
+    /// draw — that's the precision a single-precision float can
+    /// represent without rounding artefacts.
+    fn next_unit_f32(&mut self) -> f32 {
+        let bits = (self.next_u64() >> 40) as u32; // 24 bits
+        const SCALE: f32 = 1.0 / (1u32 << 24) as f32;
+        bits as f32 * SCALE
+    }
+}
+
+/// Derive a default seed from the system clock. Fallback for when
+/// the caller didn't pin one. Not deterministic across runs — the
+/// point is that voxtine speaks subtly differently across launches,
+/// matching how the upstream demo behaves with `np.random` left
+/// to its default seeding.
+fn default_seed_from_clock() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| {
+            // Mix sec + nanos so launches a few ms apart still get
+            // distinct seeds.
+            let s = d.as_secs();
+            let n = d.subsec_nanos() as u64;
+            (s.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ n.wrapping_mul(0x6996_6996_6996_6996)
+        })
+        .unwrap_or(0xDEAD_BEEF_CAFE_F00D)
 }
 
 fn preview(text: &str) -> String {
@@ -1554,7 +2002,7 @@ fn local_depth_pass(
     talker_hidden: &[f32],
     first_codec_emb: &[f32],
     generated_history: &mut [Vec<i64>],
-    repetition_penalty: f32,
+    sampling: &mut SamplingState<'_>,
 ) -> Result<LocalDepthOutput> {
     let mut local_kv = KvCache::zeros(
         LOCAL_LAYERS,
@@ -1586,12 +2034,26 @@ fn local_depth_pass(
     let mut local_tokens: Vec<u32> = Vec::with_capacity(NUM_CODE_GROUPS - 1);
     let mut sum_embeds = vec![0.0f32; TALKER_HIDDEN];
 
-    // Group 1: row 0 of [15, 2048] logits.
+    // Group 1: row 0 of [15, 2048] logits. Same sample pipeline as
+    // the talker first-codec pick, minus the suppress step (the
+    // local lm_head's vocab is exactly the codebook range — no
+    // text-side ids to mask).
     let logits_g1_start = 0;
     let logits_g1_end = LOCAL_VOCAB;
     let g1_slice = &mut group_logits[logits_g1_start..logits_g1_end];
-    apply_repetition_penalty(g1_slice, &generated_history[1], repetition_penalty, 50);
-    let tok1 = argmax(g1_slice) as u32;
+    apply_repetition_penalty(
+        g1_slice,
+        &generated_history[1],
+        sampling.repetition_penalty,
+        sampling.repetition_window,
+    );
+    let tok1 = sample_token(
+        g1_slice,
+        sampling.temperature,
+        sampling.top_p,
+        sampling.top_k,
+        sampling.rng,
+    ) as u32;
     local_tokens.push(tok1);
     generated_history[1].push(tok1 as i64);
 
@@ -1632,8 +2094,19 @@ fn local_depth_pass(
         let row_start = head_idx * LOCAL_VOCAB;
         let row_end = row_start + LOCAL_VOCAB;
         let row = &mut all_logits[row_start..row_end];
-        apply_repetition_penalty(row, history_g, repetition_penalty, 50);
-        let tok = argmax(row) as u32;
+        apply_repetition_penalty(
+            row,
+            history_g,
+            sampling.repetition_penalty,
+            sampling.repetition_window,
+        );
+        let tok = sample_token(
+            row,
+            sampling.temperature,
+            sampling.top_p,
+            sampling.top_k,
+            sampling.rng,
+        ) as u32;
         local_tokens.push(tok);
         history_g.push(tok as i64);
 
@@ -1831,12 +2304,23 @@ fn run_codec_embed_one(session: &mut Session, id: u32) -> Result<Vec<f32>> {
     )
 }
 
-/// Drain the audio-token buffer through the codec decoder. Each call
-/// consumes exactly `CODEC_CHUNK_FRAMES` (4) frames; the trailing
-/// chunk is right-padded with zero codes if the buffer doesn't divide
-/// cleanly. Returns the concatenated waveform.
+/// Drain the audio-token buffer through the codec decoder. Full
+/// 4-frame chunks route through the static-shape `static_session`;
+/// the trailing partial chunk (if any) routes through
+/// `dynamic_session` when it's available, with `seq_len` set to
+/// the actual remaining frame count.
+///
+/// When `dynamic_session` is `None` (old install pre-dating the
+/// dynamic-chunks asset), we fall back to the legacy zero-pad-and-
+/// crop path on the static session. That produces audible static
+/// noise on the trailing ~80 ms of synthesised audio because zero
+/// codes leak phantom audio through the codec's conv pre-layers,
+/// but it's "still functional" rather than "engine refuses to
+/// boot." Users see a clear warn at construction pointing them at
+/// the model-download flow.
 fn run_codec_decoder_drain(
-    session: &mut Session,
+    static_session: &mut Session,
+    mut dynamic_session: Option<&mut Session>,
     audio_frames: &[[u32; NUM_CODE_GROUPS]],
 ) -> Result<Vec<f32>> {
     if audio_frames.is_empty() {
@@ -1862,61 +2346,135 @@ fn run_codec_decoder_drain(
     while cursor < total_frames {
         let avail = total_frames - cursor;
         let take = avail.min(CODEC_CHUNK_FRAMES);
-        let pad_right = CODEC_CHUNK_FRAMES - take;
 
-        // Build codes [1, 16, 4] in row-major order
-        // (codebook_g, frame_t).
-        let mut codes = vec![0_i64; NUM_CODE_GROUPS * CODEC_CHUNK_FRAMES];
-        for t in 0..take {
-            for g in 0..NUM_CODE_GROUPS {
-                codes[g * CODEC_CHUNK_FRAMES + t] = audio_frames[cursor + t][g] as i64;
+        // ── Full 4-frame chunk: static session, codes shape [1, 16, 4] ─
+        if take == CODEC_CHUNK_FRAMES {
+            let mut codes = vec![0_i64; NUM_CODE_GROUPS * CODEC_CHUNK_FRAMES];
+            for t in 0..take {
+                for g in 0..NUM_CODE_GROUPS {
+                    codes[g * CODEC_CHUNK_FRAMES + t] = audio_frames[cursor + t][g] as i64;
+                }
             }
+            let positions: Vec<i64> = (codec_step_idx..codec_step_idx + CODEC_CHUNK_FRAMES)
+                .map(|p| p as i64)
+                .collect();
+            let (cos, sin) = rope::standard_rope(&positions, CODEC_HEAD_DIM, CODEC_ROPE_THETA);
+            let attn = build_codec_attention_mask(codec_step_idx, CODEC_CHUNK_FRAMES);
+
+            let (wav, new_hidden, new_pre_conv) = run_codec_decoder_step(
+                static_session,
+                &codes,
+                CODEC_CHUNK_FRAMES,
+                &hidden_state_cache,
+                &pre_conv_cache,
+                &attn,
+                &cos,
+                &sin,
+                &mut codec_kv,
+            )?;
+            hidden_state_cache = new_hidden;
+            pre_conv_cache = new_pre_conv;
+            waveform.extend_from_slice(&wav);
+            codec_step_idx += CODEC_CHUNK_FRAMES;
+            cursor += CODEC_CHUNK_FRAMES;
+            continue;
         }
-        // Trailing pad slots stay 0 (matches upstream's zero pad).
 
-        let positions: Vec<i64> = (codec_step_idx..codec_step_idx + CODEC_CHUNK_FRAMES)
-            .map(|p| p as i64)
-            .collect();
-        let (cos, sin) = rope::standard_rope(&positions, CODEC_HEAD_DIM, CODEC_ROPE_THETA);
-        let attn = build_codec_attention_mask(codec_step_idx);
+        // ── Partial trailing chunk: dynamic session if available,
+        //    legacy zero-pad fallback otherwise. ──
+        if let Some(session) = dynamic_session.as_deref_mut() {
+            // Dynamic-axis path. codes shape [1, 16, take];
+            // attention_mask [1, 1, take, 72]; cos/sin [1, take, 64].
+            // No zero-padding — the model handles `seq_len = take`
+            // natively, so there's no phantom audio from pad codes.
+            let mut codes = vec![0_i64; NUM_CODE_GROUPS * take];
+            for t in 0..take {
+                for g in 0..NUM_CODE_GROUPS {
+                    codes[g * take + t] = audio_frames[cursor + t][g] as i64;
+                }
+            }
+            let positions: Vec<i64> = (codec_step_idx..codec_step_idx + take)
+                .map(|p| p as i64)
+                .collect();
+            let (cos, sin) = rope::standard_rope(&positions, CODEC_HEAD_DIM, CODEC_ROPE_THETA);
+            let attn = build_codec_attention_mask(codec_step_idx, take);
 
-        let (wav, new_hidden, new_pre_conv) = run_codec_decoder_step(
-            session,
-            &codes,
-            &hidden_state_cache,
-            &pre_conv_cache,
-            &attn,
-            &cos,
-            &sin,
-            &mut codec_kv,
-        )?;
+            let (wav, new_hidden, new_pre_conv) = run_codec_decoder_step(
+                session,
+                &codes,
+                take,
+                &hidden_state_cache,
+                &pre_conv_cache,
+                &attn,
+                &cos,
+                &sin,
+                &mut codec_kv,
+            )?;
+            hidden_state_cache = new_hidden;
+            pre_conv_cache = new_pre_conv;
+            waveform.extend_from_slice(&wav);
+            codec_step_idx += take;
+            cursor += take;
+        } else {
+            // Legacy fallback: zero-pad to 4 and crop. This is the
+            // pre-fix behaviour and produces the static noise the
+            // dynamic-chunks asset was added to fix. The warn at
+            // engine construction time points the user at the
+            // re-download path; we degrade-but-function here so a
+            // half-installed bundle doesn't refuse to synthesise at
+            // all.
+            let pad_right = CODEC_CHUNK_FRAMES - take;
+            let mut codes = vec![0_i64; NUM_CODE_GROUPS * CODEC_CHUNK_FRAMES];
+            for t in 0..take {
+                for g in 0..NUM_CODE_GROUPS {
+                    codes[g * CODEC_CHUNK_FRAMES + t] = audio_frames[cursor + t][g] as i64;
+                }
+            }
+            let positions: Vec<i64> = (codec_step_idx..codec_step_idx + CODEC_CHUNK_FRAMES)
+                .map(|p| p as i64)
+                .collect();
+            let (cos, sin) = rope::standard_rope(&positions, CODEC_HEAD_DIM, CODEC_ROPE_THETA);
+            let attn = build_codec_attention_mask(codec_step_idx, CODEC_CHUNK_FRAMES);
 
-        hidden_state_cache = new_hidden;
-        pre_conv_cache = new_pre_conv;
+            let (wav, new_hidden, new_pre_conv) = run_codec_decoder_step(
+                static_session,
+                &codes,
+                CODEC_CHUNK_FRAMES,
+                &hidden_state_cache,
+                &pre_conv_cache,
+                &attn,
+                &cos,
+                &sin,
+                &mut codec_kv,
+            )?;
+            hidden_state_cache = new_hidden;
+            pre_conv_cache = new_pre_conv;
 
-        // Crop right-pad samples from the waveform if the chunk was
-        // partial. Total upsample = 1920 samples per frame.
-        let crop = pad_right * CODEC_TOTAL_UPSAMPLE;
-        let usable = wav.len().saturating_sub(crop);
-        waveform.extend_from_slice(&wav[..usable]);
+            let crop = pad_right * CODEC_TOTAL_UPSAMPLE;
+            let usable = wav.len().saturating_sub(crop);
+            waveform.extend_from_slice(&wav[..usable]);
 
-        codec_step_idx += CODEC_CHUNK_FRAMES;
-        cursor += take;
+            codec_step_idx += CODEC_CHUNK_FRAMES;
+            cursor += take;
+        }
     }
     Ok(waveform)
 }
 
-/// Build the codec attention mask `[1, 1, 4, 72]`. Implements the
-/// upstream sliding-window rule (see `_process_frames_to_audio`):
-/// when `codec_step_idx + chunk_frames < sliding_window`, only the
+/// Build the codec attention mask `[1, 1, q_len, 72]`. Implements
+/// the upstream sliding-window rule (see `_process_frames_to_audio`):
+/// when `codec_step_idx + q_len < sliding_window`, only the
 /// *last* `sliding_window - pad_len` columns of the causal block are
 /// real; the leading `pad_len` columns are masked off.
-fn build_codec_attention_mask(codec_step_idx: usize) -> Vec<f32> {
-    let q_len = CODEC_CHUNK_FRAMES;
+///
+/// `q_len` is normally [`CODEC_CHUNK_FRAMES`] (= 4) but takes the
+/// trailing partial-chunk count when this mask feeds the
+/// dynamic-axis decoder.
+fn build_codec_attention_mask(codec_step_idx: usize, q_len: usize) -> Vec<f32> {
     let total = CODEC_SLIDING_WINDOW;
     let mut mask = vec![f32::NEG_INFINITY; q_len * total];
-    if codec_step_idx + CODEC_CHUNK_FRAMES < CODEC_SLIDING_WINDOW {
-        let accum = codec_step_idx + CODEC_CHUNK_FRAMES;
+    if codec_step_idx + q_len < CODEC_SLIDING_WINDOW {
+        let accum = codec_step_idx + q_len;
         let pad_len = CODEC_SLIDING_WINDOW - accum;
         // For frame t in 0..q_len, position-in-window = pad_len + (accum - q_len + t).
         // The causal column index (within the 72-wide context) the t-th
@@ -1944,10 +2502,16 @@ fn build_codec_attention_mask(codec_step_idx: usize) -> Vec<f32> {
     mask
 }
 
+/// Run one codec decoder pass. `seq_len` is the number of frames
+/// in this chunk — `CODEC_CHUNK_FRAMES` (= 4) for the static
+/// session, an arbitrary 1..=4 for the dynamic-axis session. The
+/// caller picks the session; this fn just feeds whatever shape
+/// `seq_len` declares.
 #[allow(clippy::too_many_arguments)]
 fn run_codec_decoder_step(
     session: &mut Session,
     codes: &[i64],
+    seq_len: usize,
     hidden_state_cache: &[f32],
     pre_conv_cache: &[f32],
     attention_mask: &[f32],
@@ -1955,8 +2519,12 @@ fn run_codec_decoder_step(
     sin_rope: &[f32],
     kv: &mut KvCache,
 ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    debug_assert_eq!(codes.len(), NUM_CODE_GROUPS * seq_len);
+    debug_assert_eq!(attention_mask.len(), seq_len * CODEC_SLIDING_WINDOW);
+    debug_assert_eq!(cos_rope.len(), seq_len * CODEC_HEAD_DIM);
+    debug_assert_eq!(sin_rope.len(), seq_len * CODEC_HEAD_DIM);
     let codes_t = Tensor::from_array((
-        [1_i64, NUM_CODE_GROUPS as i64, CODEC_CHUNK_FRAMES as i64],
+        [1_i64, NUM_CODE_GROUPS as i64, seq_len as i64],
         codes.to_vec(),
     ))
     .context("Qwen3TtsEngine: build codec_decoder codes")?;
@@ -1971,17 +2539,17 @@ fn run_codec_decoder_step(
     ))
     .context("Qwen3TtsEngine: build codec_decoder pre_conv_cache")?;
     let attn_t = Tensor::from_array((
-        [1_i64, 1_i64, CODEC_CHUNK_FRAMES as i64, CODEC_SLIDING_WINDOW as i64],
+        [1_i64, 1_i64, seq_len as i64, CODEC_SLIDING_WINDOW as i64],
         attention_mask.to_vec(),
     ))
     .context("Qwen3TtsEngine: build codec_decoder attention_mask")?;
     let cos_t = Tensor::from_array((
-        [1_i64, CODEC_CHUNK_FRAMES as i64, CODEC_HEAD_DIM as i64],
+        [1_i64, seq_len as i64, CODEC_HEAD_DIM as i64],
         cos_rope.to_vec(),
     ))
     .context("Qwen3TtsEngine: build codec_decoder cos_rope")?;
     let sin_t = Tensor::from_array((
-        [1_i64, CODEC_CHUNK_FRAMES as i64, CODEC_HEAD_DIM as i64],
+        [1_i64, seq_len as i64, CODEC_HEAD_DIM as i64],
         sin_rope.to_vec(),
     ))
     .context("Qwen3TtsEngine: build codec_decoder sin_rope")?;
@@ -2013,7 +2581,7 @@ fn run_codec_decoder_step(
     let wav = extract_named_f32(
         &outputs,
         "wav",
-        &[1, 1, (CODEC_CHUNK_FRAMES * CODEC_TOTAL_UPSAMPLE) as i64],
+        &[1, 1, (seq_len * CODEC_TOTAL_UPSAMPLE) as i64],
     )?;
     let (new_hidden, _) = extract_named_f32_any(&outputs, "current_hidden_state_cache")?;
     let (new_pre_conv, _) = extract_named_f32_any(&outputs, "current_pre_conv_hidden_state_cache")?;
@@ -2257,6 +2825,156 @@ mod tests {
         assert_eq!(cfg.max_new_tokens, 1024);
         assert_eq!(cfg.max_phrase_chars, DEFAULT_MAX_PHRASE_CHARS);
         assert!(cfg.intra_op_threads.is_none());
+        // Sampling defaults match the upstream Python `_TEMPERATURE`
+        // / `_TOP_P` / `_TOP_K` / `_REPETITION_PENALTY` /
+        // `_REPETITION_WINDOW` constants exactly. Pinning these here
+        // catches accidental drift if someone tunes the defaults to
+        // something that doesn't match what the model was trained for.
+        assert!((cfg.temperature - 0.75).abs() < 1e-6);
+        assert!((cfg.top_p - 0.85).abs() < 1e-6);
+        assert_eq!(cfg.top_k, 50);
+        assert!((cfg.repetition_penalty - 9.5).abs() < 1e-6);
+        assert_eq!(cfg.repetition_window, 75);
+        assert!(cfg.seed.is_none());
+    }
+
+    // ---- sampling helpers ---------------------------------------------
+
+    /// Top-k masks everything below the k-th largest logit; the
+    /// remaining `k` entries keep their original values, the rest
+    /// become `-inf`.
+    #[test]
+    fn apply_top_k_keeps_exactly_k_entries() {
+        let mut logits = vec![1.0, 5.0, 2.0, 7.0, 3.0, 4.0, 6.0];
+        apply_top_k(&mut logits, 3);
+        let kept: Vec<_> = logits.iter().filter(|v| v.is_finite()).copied().collect();
+        assert_eq!(kept.len(), 3);
+        // The three largest were 7, 6, 5 — confirm they're the survivors.
+        let mut sorted = kept.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(sorted, vec![7.0, 6.0, 5.0]);
+    }
+
+    /// Top-k with `k == 0` or `k >= len` is a no-op.
+    #[test]
+    fn apply_top_k_edge_cases() {
+        let original = vec![1.0, 2.0, 3.0];
+        let mut a = original.clone();
+        apply_top_k(&mut a, 0);
+        assert_eq!(a, original);
+        let mut b = original.clone();
+        apply_top_k(&mut b, 5);
+        assert_eq!(b, original);
+    }
+
+    /// Top-p drops the cumulative-probability tail; the
+    /// highest-probability token is always kept (the
+    /// `min_tokens_to_keep=1` guarantee from upstream).
+    #[test]
+    fn apply_top_p_keeps_highest_probability_at_minimum() {
+        // Three logits, very different magnitudes — softmax mass
+        // concentrates on the largest. With aggressive top_p (0.1)
+        // only the highest survives.
+        let mut logits = vec![0.1, 0.2, 5.0];
+        apply_top_p(&mut logits, 0.1);
+        // index 2 (the 5.0) must survive; the other two should be
+        // -inf.
+        assert!(logits[2].is_finite());
+        assert!(!logits[0].is_finite());
+        assert!(!logits[1].is_finite());
+    }
+
+    /// Repetition penalty divides positive logits by `penalty`
+    /// for tokens that appear in the recent window. Tokens outside
+    /// the window are untouched.
+    #[test]
+    fn repetition_penalty_only_hits_window() {
+        // history is [0, 1, 2, 3, 4, 5]; window = 3 covers [3, 4, 5].
+        let mut logits = vec![10.0, 10.0, 10.0, 10.0, 10.0, 10.0];
+        let history: Vec<i64> = vec![0, 1, 2, 3, 4, 5];
+        apply_repetition_penalty(&mut logits, &history, 2.0, 3);
+        // Tokens 3, 4, 5 should be halved.
+        assert_eq!(logits[0], 10.0);
+        assert_eq!(logits[1], 10.0);
+        assert_eq!(logits[2], 10.0);
+        assert!((logits[3] - 5.0).abs() < 1e-6);
+        assert!((logits[4] - 5.0).abs() < 1e-6);
+        assert!((logits[5] - 5.0).abs() < 1e-6);
+    }
+
+    /// Same seed → same sample sequence. The model is trained for
+    /// stochastic decoding, but we want regression tests to be
+    /// deterministic.
+    #[test]
+    fn xorshift_rng_is_deterministic_under_fixed_seed() {
+        let mut a = XorShiftRng::seed(42);
+        let mut b = XorShiftRng::seed(42);
+        for _ in 0..100 {
+            assert_eq!(a.next_unit_f32(), b.next_unit_f32());
+        }
+    }
+
+    /// Different seeds → diverging streams (with overwhelming
+    /// probability). A trivially weak check, just guarding against
+    /// the seed being effectively ignored.
+    #[test]
+    fn xorshift_rng_diverges_under_different_seeds() {
+        let mut a = XorShiftRng::seed(1);
+        let mut b = XorShiftRng::seed(2);
+        let mut diverged = false;
+        for _ in 0..16 {
+            if a.next_unit_f32() != b.next_unit_f32() {
+                diverged = true;
+                break;
+            }
+        }
+        assert!(diverged, "two different seeds produced identical streams");
+    }
+
+    /// Seed = 0 must not produce all-zeros (xorshift's degenerate
+    /// state). The constructor substitutes a non-zero constant.
+    #[test]
+    fn xorshift_rng_seed_zero_substituted() {
+        let mut r = XorShiftRng::seed(0);
+        let mut nonzero_seen = false;
+        for _ in 0..8 {
+            if r.next_unit_f32() != 0.0 {
+                nonzero_seen = true;
+                break;
+            }
+        }
+        assert!(nonzero_seen, "seed=0 produced all zeros — degenerate xorshift state");
+    }
+
+    /// `sample_token` picks the highest-probability index when
+    /// temperature is small + top-k=1 (effectively greedy). This is
+    /// the regression test that says "you can still get
+    /// argmax-like behaviour by tuning the knobs," matching
+    /// upstream's `top_k=1` recipe.
+    #[test]
+    fn sample_token_with_top_k_1_returns_argmax_index() {
+        let mut rng = XorShiftRng::seed(42);
+        // Logits with a clear winner.
+        let mut logits = vec![0.1, 0.2, 9.0, 0.5];
+        let chosen = sample_token(&mut logits, 1.0, 1.0, 1, &mut rng);
+        assert_eq!(chosen, 2);
+    }
+
+    /// Determinism end-to-end: same seed → same chosen index even
+    /// with full stochastic settings. Useful when a future
+    /// regression test wants to fix a sample sequence.
+    #[test]
+    fn sample_token_is_deterministic_under_fixed_seed() {
+        let logits_template = vec![0.1, 1.0, 2.0, 5.0, 0.3, 4.0, 3.0];
+        let mut a_rng = XorShiftRng::seed(123);
+        let mut b_rng = XorShiftRng::seed(123);
+        for _ in 0..20 {
+            let mut a = logits_template.clone();
+            let mut b = logits_template.clone();
+            let ia = sample_token(&mut a, 0.75, 0.85, 50, &mut a_rng);
+            let ib = sample_token(&mut b, 0.75, 0.85, 50, &mut b_rng);
+            assert_eq!(ia, ib);
+        }
     }
 
     // ---- construction errors ----------------------------------------
@@ -2419,7 +3137,7 @@ mod tests {
         // codec_step_idx = 0 → accum = 4, sliding = 72, pad_len = 68.
         // Row 0 attends to col [pad_len, pad_len+1) = col 68. Row 3
         // attends to col [pad_len, pad_len+4) = cols 68..72.
-        let mask = build_codec_attention_mask(0);
+        let mask = build_codec_attention_mask(0, CODEC_CHUNK_FRAMES);
         assert_eq!(mask.len(), CODEC_CHUNK_FRAMES * CODEC_SLIDING_WINDOW);
         let pad_len = CODEC_SLIDING_WINDOW - CODEC_CHUNK_FRAMES; // 68
 
@@ -2457,7 +3175,7 @@ mod tests {
     fn codec_attention_mask_full_window_keeps_lower_triangle() {
         // codec_step_idx = 100 → 100 + 4 >= 72 → full sliding window.
         // Last 4 rows of the 72×72 lower triangle.
-        let mask = build_codec_attention_mask(100);
+        let mask = build_codec_attention_mask(100, CODEC_CHUNK_FRAMES);
         // Row 0: cols 0..69 unmasked (total - q_len + 0 + 1 = 69).
         let row0_unmasked = CODEC_SLIDING_WINDOW - CODEC_CHUNK_FRAMES + 1;
         for (c, m) in mask.iter().enumerate().take(row0_unmasked) {
@@ -2486,7 +3204,7 @@ mod tests {
         // pad_len should be 0; the mask should be a clean q_len × window
         // lower triangle starting at column (window - q_len) = 68.
         let step_idx = CODEC_SLIDING_WINDOW - CODEC_CHUNK_FRAMES; // 68
-        let mask = build_codec_attention_mask(step_idx);
+        let mask = build_codec_attention_mask(step_idx, CODEC_CHUNK_FRAMES);
         assert_eq!(mask.len(), CODEC_CHUNK_FRAMES * CODEC_SLIDING_WINDOW);
 
         // Row 0: cols 0..=68 unmasked (69 columns), 69..72 masked.
@@ -2510,5 +3228,39 @@ mod tests {
         {
             assert_eq!(*m, 0.0, "row 3 col {c} should be unmasked at boundary");
         }
+    }
+
+    /// Variable-q_len mask (for the dynamic-axis decoder). The same
+    /// sliding-window math applies; only the row count changes. Pin
+    /// the partial-chunk shape so a future regression that hardcodes
+    /// `CODEC_CHUNK_FRAMES` again gets caught.
+    #[test]
+    fn codec_attention_mask_variable_q_len_partial_chunk() {
+        // Trailing chunk with 1 frame, mid-stream (full window).
+        let step_idx = 100;
+        let mask = build_codec_attention_mask(step_idx, 1);
+        assert_eq!(mask.len(), CODEC_SLIDING_WINDOW);
+        // Row 0 attends to cols 0..(72 - 1 + 0 + 1) = 0..72 — i.e.
+        // the entire sliding window is visible (the single new
+        // frame is the most recent token).
+        for (c, m) in mask.iter().enumerate() {
+            assert_eq!(*m, 0.0, "single-frame trailing chunk col {c}");
+        }
+
+        // Trailing chunk with 2 frames, near the start (sliding
+        // window not yet filled). pad_len = 72 - (step + 2) = 70.
+        let mask = build_codec_attention_mask(0, 2);
+        assert_eq!(mask.len(), 2 * CODEC_SLIDING_WINDOW);
+        let pad_len = CODEC_SLIDING_WINDOW - 2;
+        // Row 0: only col `pad_len` unmasked.
+        for (c, m) in mask.iter().enumerate().take(pad_len) {
+            assert!(m.is_infinite(), "row 0 col {c}");
+        }
+        assert_eq!(mask[pad_len], 0.0);
+        assert!(mask[pad_len + 1].is_infinite());
+        // Row 1: cols pad_len..pad_len+2 unmasked.
+        let row1 = CODEC_SLIDING_WINDOW;
+        assert_eq!(mask[row1 + pad_len], 0.0);
+        assert_eq!(mask[row1 + pad_len + 1], 0.0);
     }
 }

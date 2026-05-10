@@ -22,6 +22,27 @@ Multilingual / Qwen3-TTS engines was clearly worse than the
 upstream demo bundles. Existing installs that seeded those three
 are cleaned up by `purge_deprecated_bundled_voices` on next launch.
 
+## mochi.wav
+
+* **Origin:** Project-local recording. Seeds the voxmochi
+  desktop-pet character's voice across every voxtine install (and
+  every embedder of voxtine-core, since voxmochi embeds it).
+* **License:** Internal — all rights with the voxmochi project.
+  Treat as not-for-redistribution outside the project's own
+  builds.
+* **Format:** 24 kHz mono Int16 — already in Chatterbox's preferred
+  shape, no conversion at bundle time.
+* **Duration:** ~21 s.
+* **Transcript:** Bundled (see `BUNDLED_VOICES` entry
+  `default-mochi` in `app/src-tauri/src/voices.rs`). Lets the voice
+  drive Chatterbox-Turbo (which cross-attends on transcript text)
+  in addition to the audio-only engines.
+* **Position in `BUNDLED_VOICES`:** First. A fresh install with
+  `tts_engine = chatterbox` and no `active_voice_id` lands on
+  Mochi when the user opens the Voices page — fewer steps to a
+  working synth than picking from the upstream-demo references
+  first.
+
 ## chatterbox_default.wav, chatterbox_mtl_default.wav
 
 * **Sources:**

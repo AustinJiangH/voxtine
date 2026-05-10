@@ -194,11 +194,13 @@ export const TTS_CHOICES: ModelChoice[] = [
   },
   {
     id: "qwen3_tts",
-    label: "Qwen3-TTS Base (~5.8 GB)",
-    selectLabel: "Qwen3-TTS — voice cloning, 10 languages",
+    label: "Qwen3-TTS Base (~6.3 GB)",
+    selectLabel: "Qwen3-TTS — multilingual cloning, slower",
     description:
-      "Apache-2.0 streaming voice cloning. 10 languages: English, Spanish, French, German, Portuguese, Italian, Japanese, Korean, Chinese, Russian. Larger than Chatterbox and uses greedy sampling in v1, so quality may trail the upstream demo. After downloading, add a reference recording on the Voices page.",
-    traits: ["Voice cloning", "10 languages", "Apache 2.0", "5.8 GB", "Greedy sampling (v1)"],
+      "Apache-2.0 streaming voice cloning across 10 languages (English, Spanish, French, German, Portuguese, Italian, Japanese, Korean, Chinese, Russian). " +
+      "Better cloning fidelity than Chatterbox in most cases, but the model is GPU-targeted upstream and CPU-only inference runs at ~4× real-time on Apple Silicon — expect noticeable latency before each response. " +
+      "Pick this when multilingual range or cloning quality matters more than speed; otherwise Chatterbox-Turbo is the default English path.",
+    traits: ["Voice cloning", "10 languages", "Apache 2.0", "6.3 GB", "Slower on CPU"],
     assetIds: [
       "qwen3_tts_speaker_encoder",
       "qwen3_tts_text_embed_proj",
@@ -209,6 +211,7 @@ export const TTS_CHOICES: ModelChoice[] = [
       "qwen3_tts_local_step",
       "qwen3_tts_local_lm_head",
       "qwen3_tts_codec_decoder",
+      "qwen3_tts_codec_decoder_dynamic",
       "qwen3_tts_vocab",
       "qwen3_tts_merges",
     ],
