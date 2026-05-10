@@ -397,12 +397,3 @@ export async function reinitializeEngine(): Promise<void> {
 export async function ttsSpeak(text: string): Promise<void> {
   return invoke("tts_speak", { text });
 }
-
-/** Hot-swap the active cloning voice on the running engine — no
- *  reinit. Persists `active_voice_id` so the swap survives restart.
- *  Errors when the active engine doesn't support cloning (use
- *  `activateVoice` + `reinitializeEngine` for the engine-swap path
- *  instead). */
-export async function setVoiceHot(voiceId: string): Promise<void> {
-  return invoke("set_voice_hot", { voiceId });
-}

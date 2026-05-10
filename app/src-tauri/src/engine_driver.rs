@@ -195,16 +195,22 @@ async fn run_driver<R: tauri::Runtime>(
                 settings,
                 reply,
             } => {
-                // Tear down the existing engine first. If it fails
-                // we still try to build the new one — the worst
-                // case is the old engine leaks a few JoinHandles
-                // (CPAL stream auto-closes via Drop on the
-                // keep_alive list) and the new engine takes over
-                // the device. Better than refusing to reinitialize
-                // because shutdown was flaky.
+                // Tear down the existing engine first AND wait for it
+                // to be fully gone before starting the new one. The
+                // async `shutdown` awaits every aborted task's
+                // JoinHandle, which is what releases the LLM context,
+                // the TTS sessions, and (critically) the VPIO
+                // `AVAudioEngine`. Without that wait, the new engine's
+                // VPIO would race against the still-tearing-down old
+                // one — both engines momentarily live, two AVAudioEngine
+                // instances competing on the input bus, and the new
+                // engine's audio pipeline appears dead even though it
+                // booted cleanly. The "conversation is unresponsive
+                // after switching the voice model" symptom traced
+                // back to that overlap window.
                 if let Some(prev) = engine.take() {
                     log::info!("engine: reinitialize — tearing down running engine");
-                    if let Err(err) = prev.shutdown() {
+                    if let Err(err) = prev.shutdown().await {
                         log::warn!("engine: prior shutdown failed during reinitialize: {err:#}");
                     }
                 }
@@ -303,13 +309,9 @@ async fn run_driver<R: tauri::Runtime>(
                 };
                 let _ = reply.send(result);
             }
-            EngineCommand::SetVoiceHot { voice_id, reply } => {
-                let result = handle_set_voice_hot(engine.as_ref(), &voice_id).await;
-                let _ = reply.send(result);
-            }
             EngineCommand::Shutdown => {
                 if let Some(e) = engine.take() {
-                    if let Err(err) = e.shutdown() {
+                    if let Err(err) = e.shutdown().await {
                         log::warn!("engine shutdown failed: {err:#}");
                     }
                 }
@@ -318,53 +320,6 @@ async fn run_driver<R: tauri::Runtime>(
         }
     }
     log::info!("engine driver loop exited");
-}
-
-/// Resolve a voice id to a `VoiceReference` and hot-swap it onto the
-/// running engine. Persists `active_voice_id` so the next reinit
-/// picks up the same voice — without this, a hot-swap would be
-/// invisible after restart.
-///
-/// Returns a user-facing error string. Failure modes:
-/// * Engine not built yet.
-/// * Voice id has no manifest on disk (deleted out of band).
-/// * Audio file missing (corrupt voice directory).
-/// * Engine doesn't support hot-swap (Kokoro / Piper — the trait's
-///   default impl returns a specific error; we surface it).
-async fn handle_set_voice_hot(
-    engine: Option<&voxtine_core::RunningEngine>,
-    voice_id: &str,
-) -> Result<(), String> {
-    let engine = engine.ok_or_else(|| "engine not initialized — load a model first".to_string())?;
-    let voices_root = crate::settings::voices_dir().map_err(|e| format!("{e:#}"))?;
-    let manifest = crate::voices::get_voice(&voices_root, voice_id)
-        .map_err(|e| format!("{e:#}"))?
-        .ok_or_else(|| format!("voice {voice_id:?} no longer exists"))?;
-    let audio_path = crate::voices::audio_path(&voices_root, &manifest.id);
-    let voice_ref = voxtine_core::inference::voice::VoiceReference::load_wav(
-        &audio_path,
-        manifest.transcript.clone(),
-    )
-    .map_err(|e| format!("loading voice {:?}: {e:#}", manifest.name))?;
-    engine
-        .set_active_voice(voice_ref)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    // Persist the active voice id only after the swap succeeded —
-    // otherwise a "you've switched to voice X" indicator would lie if
-    // the engine rejected the swap (e.g. Kokoro engine + Chatterbox
-    // voice).
-    crate::settings::modify(|s| {
-        s.active_voice_id = Some(voice_id.to_string());
-        Ok(())
-    })
-    .map_err(|e| format!("persisting active voice: {e:#}"))?;
-    log::info!(
-        "engine: hot-swapped voice to {:?} ({})",
-        manifest.name,
-        manifest.id
-    );
-    Ok(())
 }
 
 /// The expensive bit: resolve model paths, build the engine, install

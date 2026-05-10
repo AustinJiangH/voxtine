@@ -17,6 +17,7 @@
 // take effect on app launch automatically.
 
 import { useEffect, useRef } from "react";
+import { ENGINE_STATUS_KIND } from "../lib/tauri";
 import { useEngineCtx } from "./EngineProvider";
 
 export function useAutoInit() {
@@ -25,7 +26,7 @@ export function useAutoInit() {
 
   useEffect(() => {
     if (initFired.current) return;
-    if (conversation.status.kind !== "uninitialized") return;
+    if (conversation.status.kind !== ENGINE_STATUS_KIND.Uninitialized) return;
     // Gate not yet probed: wait. The first model_cache_status RTT
     // is sub-50 ms in practice; the user won't notice the delay.
     if (!modelGate.ready) return;

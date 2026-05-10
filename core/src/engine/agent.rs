@@ -506,6 +506,6 @@ mod tests {
         );
         assert!(saw_metrics);
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 }

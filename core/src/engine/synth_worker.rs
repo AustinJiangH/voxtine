@@ -87,25 +87,16 @@ pub(crate) enum SynthRequest {
         /// `Synthesize` variant in TtsSynthesisStarted).
         label: String,
     },
-    /// Hot-swap the cloning voice on the running TTS provider.
-    /// Gated on `voice-reference` because the parameter type lives
-    /// there. Engines built without that feature don't support any
-    /// cloning architecture and have nothing to swap.
-    #[cfg(feature = "voice-reference")]
-    SetVoice {
-        reference: crate::inference::voice::VoiceReference,
-    },
 }
 
 impl SynthRequest {
-    /// Turn id for requests that drive a playback turn. `None` for
-    /// control-plane requests like `SetVoice` that don't produce
-    /// audio.
+    /// Turn id for requests that drive a playback turn. Both
+    /// variants currently carry one; kept as `Option<u64>` to leave
+    /// room for future control-plane variants without breaking the
+    /// signature.
     pub(crate) fn turn_id(&self) -> Option<u64> {
         match self {
             Self::Synthesize { turn_id, .. } | Self::Prerendered { turn_id, .. } => Some(*turn_id),
-            #[cfg(feature = "voice-reference")]
-            Self::SetVoice { .. } => None,
         }
     }
 }
@@ -176,47 +167,8 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
             "tts: synth task online (sink rate {synth_sink_rate} Hz)"
         );
         while let Some(req) = synth_rx.recv().await {
-            // Control-plane requests (no turn_id) take a separate
-            // path — they don't produce audio and shouldn't go
-            // through the playback handoff. Handle them inline and
-            // continue.
-            #[cfg(feature = "voice-reference")]
-            if let SynthRequest::SetVoice { reference } = req {
-                log::info!(
-                    "tts/synth: hot-swapping voice ({} samples @ {} Hz)",
-                    reference.samples.len(),
-                    reference.sample_rate,
-                );
-                let join = tokio::task::spawn_blocking(move || {
-                    let result = tts.set_voice(&reference);
-                    (tts, result)
-                })
-                .await;
-                match join {
-                    Ok((returned_tts, set_result)) => {
-                        tts = returned_tts;
-                        match set_result {
-                            Ok(()) => log::info!("tts/synth: voice swap complete"),
-                            // `{e:#}` walks the full anyhow chain so we
-                            // see ORT / IO causes, not just the outer
-                            // context label. Same convention as the
-                            // Synthesize error path below.
-                            Err(e) => log::warn!("tts/synth: voice swap failed: {e:#}"),
-                        }
-                    }
-                    Err(join_err) => {
-                        log::error!(
-                            "tts/synth: set_voice spawn_blocking failed: {join_err}"
-                        );
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // Audio-producing requests carry a turn_id. The match
-            // above + cfg arm leaves only Synthesize / Prerendered
-            // here; expect always succeeds by construction.
+            // Audio-producing request — Synthesize / Prerendered are
+            // the only variants today, both carry a turn_id.
             let turn_id = req.turn_id().expect(
                 "audio-producing SynthRequest must carry a turn_id",
             );
@@ -369,18 +321,6 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                         }
                     }
                 }
-                // SetVoice was already drained by the cfg-gated
-                // early-return above; reaching this arm would mean a
-                // newly-added variant slipped past it. unreachable!()
-                // makes the failure mode "fast crash with a clear
-                // message" rather than "silent stall on stale
-                // request."
-                #[cfg(feature = "voice-reference")]
-                SynthRequest::SetVoice { .. } => unreachable!(
-                    "SetVoice handled in early-return above; reaching the \
-                     inner match means a new variant was added without \
-                     updating the early-return"
-                ),
             }
         }
     });

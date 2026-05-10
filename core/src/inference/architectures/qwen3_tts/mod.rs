@@ -1178,9 +1178,6 @@ impl TtsProvider for Qwen3TtsEngine {
         Ok(())
     }
 
-    fn set_voice(&mut self, voice: &VoiceReference) -> Result<()> {
-        Qwen3TtsEngine::set_voice(self, voice)
-    }
 }
 
 // ---------------------------------------------------------------------
