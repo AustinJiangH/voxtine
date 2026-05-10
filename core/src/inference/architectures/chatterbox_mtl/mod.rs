@@ -393,11 +393,16 @@ impl ChatterboxMtlTts {
             config.intra_op_threads,
             "ChatterboxMtlTts",
         );
+        log::info!("ChatterboxMtlTts: stage 1/8 — loading embed_tokens.onnx");
         let embed_tokens = mk(&embed_path)?;
+        log::info!("ChatterboxMtlTts: stage 2/8 — loading speech_encoder.onnx");
         let speech_encoder = mk(&speech_encoder_path)?;
+        log::info!("ChatterboxMtlTts: stage 3/8 — loading language_model.onnx");
         let language_model = mk(&language_model_path)?;
+        log::info!("ChatterboxMtlTts: stage 4/8 — loading conditional_decoder.onnx");
         let conditional_decoder = mk(&conditional_decoder_path)?;
 
+        log::info!("ChatterboxMtlTts: stage 5/8 — validating ONNX input names");
         // dev 2: embed_tokens takes 3 inputs (id + position + exaggeration).
         crate::inference::runtimes::onnx::validate_inputs(
             &embed_tokens,
@@ -428,14 +433,24 @@ impl ChatterboxMtlTts {
             "ChatterboxMtlTts",
         )?;
 
+        log::info!("ChatterboxMtlTts: stage 6/8 — loading tokenizer.json");
         let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
             anyhow::anyhow!("ChatterboxMtlTts: failed to load tokenizer.json: {e}")
         })?;
 
+        log::info!("ChatterboxMtlTts: stage 7/8 — validating language ({:?})", config.language);
         let lang_tag = validate_language(&config.language);
 
+        log::info!(
+            "ChatterboxMtlTts: stage 8/8 — encoding voice reference \
+             ({} samples @ {} Hz, {:?})",
+            config.voice_reference.samples.len(),
+            config.voice_reference.sample_rate,
+            config.voice_reference.source.as_deref(),
+        );
         let mut speech_encoder = speech_encoder;
         let voice_cache = encode_voice(&mut speech_encoder, &config.voice_reference)?;
+        log::info!("ChatterboxMtlTts: construction complete");
 
         let engine = Self {
             embed_tokens,
@@ -941,11 +956,18 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
         );
     }
     let samples = &resampled[..n];
+    log::info!(
+        "ChatterboxMtlTts: encode_voice — feeding {n} samples to speech_encoder"
+    );
     let audio_values = Tensor::from_array(([1_i64, n as i64], samples.to_vec()))
         .context("ChatterboxMtlTts: build speech_encoder audio_values")?;
     let outputs = session
         .run(ort::inputs!["audio_values" => audio_values])
         .context("ChatterboxMtlTts: speech_encoder session run")?;
+    log::info!(
+        "ChatterboxMtlTts: encode_voice — speech_encoder produced {} output(s)",
+        outputs.len()
+    );
 
     // dev 5: cond_emb [1, L, 1024]
     let cond_value = outputs
