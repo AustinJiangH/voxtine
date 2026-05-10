@@ -8,6 +8,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
+  ENGINE_STATUS_KIND,
   EngineEvent,
   EngineStatus,
   listenEngineEvents,
@@ -441,8 +442,9 @@ export function useConversation(): ConversationState & {
           // are already empty so the clear is a no-op), and Loading
           // → Loading just refreshes the in-flight phase string.
           const wasLive =
-            s.status.kind === "ready" || s.status.kind === "active";
-          if (wasLive && status.kind === "loading") {
+            s.status.kind === ENGINE_STATUS_KIND.Ready ||
+            s.status.kind === ENGINE_STATUS_KIND.Active;
+          if (wasLive && status.kind === ENGINE_STATUS_KIND.Loading) {
             return { ...s, status, entries: [], partial: "" };
           }
           return { ...s, status };

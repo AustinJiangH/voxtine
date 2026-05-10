@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import {
   AppSettings,
+  ENGINE_STATUS_KIND,
   ModelAssetStatus,
   ModelCacheStatus,
   ModelDownloadProgress,
@@ -195,8 +196,11 @@ export function ModelDownloadPage() {
       await modelGate.refresh();
       // Apply the new model choice to the engine. If nothing is
       // running yet, do a cold initialize. Otherwise reinitialize.
-      const status = conversation.status.kind;
-      if (status === "uninitialized" || status === "error") {
+      const statusKind = conversation.status.kind;
+      if (
+        statusKind === ENGINE_STATUS_KIND.Uninitialized ||
+        statusKind === ENGINE_STATUS_KIND.Error
+      ) {
         await engine.initialize({});
       } else {
         await reinitializeEngine();

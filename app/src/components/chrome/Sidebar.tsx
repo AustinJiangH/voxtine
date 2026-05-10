@@ -25,7 +25,7 @@
 
 import voxtineIcon from "../../assets/voxtine.svg";
 import { useEngineCtx } from "../../hooks/EngineProvider";
-import type { EngineStatus } from "../../lib/tauri";
+import { ENGINE_STATUS_KIND, type EngineStatus } from "../../lib/tauri";
 import {
   MicIcon,
   ModelsIcon,
@@ -147,15 +147,15 @@ export function Sidebar({ view, onChangeView, isDark, onToggleTheme }: Props) {
 
 function summarizeStatus(status: EngineStatus) {
   switch (status.kind) {
-    case "uninitialized":
+    case ENGINE_STATUS_KIND.Uninitialized:
       return "Not loaded";
-    case "loading":
+    case ENGINE_STATUS_KIND.Loading:
       return `Loading… ${status.pct}%`;
-    case "ready":
+    case ENGINE_STATUS_KIND.Ready:
       return "Ready";
-    case "active":
+    case ENGINE_STATUS_KIND.Active:
       return "In conversation";
-    case "error":
+    case ENGINE_STATUS_KIND.Error:
       return "Error";
   }
 }
@@ -163,13 +163,13 @@ function summarizeStatus(status: EngineStatus) {
 function StatusDot({ status }: { status: EngineStatus }) {
   const color = (() => {
     switch (status.kind) {
-      case "ready":
+      case ENGINE_STATUS_KIND.Ready:
         return "var(--color-ok)";
-      case "active":
+      case ENGINE_STATUS_KIND.Active:
         return "var(--color-accent)";
-      case "loading":
+      case ENGINE_STATUS_KIND.Loading:
         return "var(--color-warn)";
-      case "error":
+      case ENGINE_STATUS_KIND.Error:
         return "var(--color-danger)";
       default:
         return "var(--color-fg-tertiary)";

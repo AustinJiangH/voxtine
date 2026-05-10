@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useEngineCtx } from "../../hooks/EngineProvider";
 import type { ConversationState } from "../../hooks/useEvents";
+import { ENGINE_STATUS_KIND } from "../../lib/tauri";
 import { ModalShell } from "../ui/Modal";
 import type { MicState } from "./MicButton";
 import { MicButton } from "./MicButton";
@@ -53,11 +54,11 @@ export function TalkPage({
   );
 
   const onMicClick = useCallback(async () => {
-    if (status.kind === "ready") {
+    if (status.kind === ENGINE_STATUS_KIND.Ready) {
       await start();
       return;
     }
-    if (status.kind === "active") {
+    if (status.kind === ENGINE_STATUS_KIND.Active) {
       await end();
       return;
     }
@@ -66,11 +67,13 @@ export function TalkPage({
   }, [status, start, end]);
 
   const caption = (() => {
-    if (status.kind === "uninitialized") return "Getting ready…";
-    if (status.kind === "loading") return `${status.phase} · ${status.pct}%`;
-    if (status.kind === "error") return status.message;
-    if (status.kind === "ready") return "Tap the mic to talk";
-    if (status.kind === "active") {
+    if (status.kind === ENGINE_STATUS_KIND.Uninitialized)
+      return "Getting ready…";
+    if (status.kind === ENGINE_STATUS_KIND.Loading)
+      return `${status.phase} · ${status.pct}%`;
+    if (status.kind === ENGINE_STATUS_KIND.Error) return status.message;
+    if (status.kind === ENGINE_STATUS_KIND.Ready) return "Tap the mic to talk";
+    if (status.kind === ENGINE_STATUS_KIND.Active) {
       if (micState === "thinking") return "Thinking…";
       if (micState === "speaking") return "Speaking…";
       return "Listening…";
@@ -92,11 +95,12 @@ export function TalkPage({
         entries={entries}
         partial={partial}
         emptyHint={
-          status.kind === "uninitialized" || status.kind === "loading"
+          status.kind === ENGINE_STATUS_KIND.Uninitialized ||
+          status.kind === ENGINE_STATUS_KIND.Loading
             ? "One moment, getting set up…"
-            : status.kind === "ready"
+            : status.kind === ENGINE_STATUS_KIND.Ready
               ? "Tap the mic and start talking."
-              : status.kind === "error"
+              : status.kind === ENGINE_STATUS_KIND.Error
                 ? `Something went wrong: ${status.message}`
                 : undefined
         }
@@ -124,15 +128,15 @@ function deriveMicState(
   partial: string,
 ): MicState {
   switch (status.kind) {
-    case "uninitialized":
+    case ENGINE_STATUS_KIND.Uninitialized:
       return "uninitialized";
-    case "loading":
+    case ENGINE_STATUS_KIND.Loading:
       return "loading";
-    case "ready":
+    case ENGINE_STATUS_KIND.Ready:
       return "ready";
-    case "error":
+    case ENGINE_STATUS_KIND.Error:
       return "error";
-    case "active":
+    case ENGINE_STATUS_KIND.Active:
       if (partial) return "listening";
       return "listening";
   }
