@@ -145,27 +145,6 @@ pub async fn tts_speak(
         .map_err(|_| "engine driver dropped reply".to_string())?
 }
 
-/// Hot-swap the active cloning voice on the running engine — no
-/// reinit. Voice id must reference a manifest in the local library.
-/// Persists `active_voice_id` so the swap survives the next reinit.
-///
-/// Errors when:
-/// * The engine isn't built yet.
-/// * The voice id no longer exists (deleted out of band).
-/// * The active engine doesn't support cloning (Kokoro / Piper /
-///   Sine — the user is told to use `activate_voice` + reinit
-///   instead, which is the engine-swap path).
-#[tauri::command]
-pub async fn set_voice_hot(
-    controller: tauri::State<'_, SharedController>,
-    voice_id: String,
-) -> Result<(), String> {
-    let (reply, rx) = oneshot::channel();
-    controller.send(EngineCommand::SetVoiceHot { voice_id, reply })?;
-    rx.await
-        .map_err(|_| "engine driver dropped reply".to_string())?
-}
-
 // ---- Settings commands -----------------------------------------
 
 #[tauri::command]

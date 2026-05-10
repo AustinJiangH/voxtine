@@ -78,18 +78,6 @@ pub enum EngineCommand {
         text: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Hot-swap the cloning reference voice without rebuilding the
-    /// engine. Loads the voice from the library on the engine thread
-    /// (need filesystem access; shouldn't run on Tauri's command
-    /// runtime). Persists `active_voice_id` as a side effect so the
-    /// next reinit picks up the same voice. Errs if the engine isn't
-    /// built, the voice id doesn't exist, or the engine doesn't
-    /// support hot-swap (Kokoro / Piper / Sine — the trait's default
-    /// impl returns an actionable error message).
-    SetVoiceHot {
-        voice_id: String,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
     /// Sent by the Tauri `CloseRequested` handler so the engine
     /// thread tears the engine down before the process exits.
     Shutdown,

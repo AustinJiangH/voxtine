@@ -21,7 +21,6 @@ import {
   getSettings,
   listVoices,
   reinitializeEngine,
-  setVoiceHot,
   ttsSpeak,
   updateSettings,
   type TtsEngine,
@@ -252,27 +251,19 @@ export function VoicesPage({
 
   const reload = useCallback(() => setReloadKey((n) => n + 1), []);
 
-  // Voice row activation. Two paths:
+  // Voice row activation. Always atomic-settings-write + full
+  // reinit — the hot-swap path was removed because the small (~100–
+  // 300 ms) saving on a same-engine voice change wasn't worth the
+  // complexity of running two engines' state in parallel: the live
+  // engine's barge / playback / abort flag would carry over into the
+  // post-swap state in subtle, hard-to-test ways. A clean restart is
+  // slower (~10–20 s on Apple Silicon for cloning engines) but
+  // produces a deterministic post-switch state every time.
   //
-  //  1. **Hot-swap.** The voice's engine matches the engine that's
-  //     already loaded. We can re-encode the speaker embedding on
-  //     the running TTS provider in ~100-300 ms — no LLM/STT/VAD
-  //     touch, no model reload. The `setVoiceHot` Tauri command
-  //     also persists `active_voice_id` so the swap survives the
-  //     next reinit.
-  //
-  //  2. **Engine swap.** The voice targets a different engine than
-  //     the one currently loaded — we can't hot-swap. Fall back to
-  //     the original `activateVoice` + `reinitializeEngine` flow
-  //     (atomic settings write of `tts_engine` + `active_voice_id`,
-  //     then full engine rebuild). Slower (~10–20 s on Apple
-  //     Silicon) but unavoidable when the engine itself changes.
-  //
-  // The hot path is what makes "test TTS with different voices"
-  // actually fast inside one engine; the cold path keeps cross-
-  // engine switches working.
+  // `currentEngine` is unused by this body but kept on the signature
+  // for callers' convenience — they read it from settings anyway.
   const onActivateVoice = useCallback(
-    async (voice: VoiceManifest, currentEngine: TtsEngine) => {
+    async (voice: VoiceManifest, _currentEngine: TtsEngine) => {
       setBusy(voice.id);
       try {
         const targetEngine = ENGINES.find(
@@ -280,41 +271,14 @@ export function VoicesPage({
         );
         const targetEngineValue =
           targetEngine?.ttsEngineValue ?? (voice.engine as TtsEngine);
-
-        if (targetEngineValue === currentEngine) {
-          // Same engine — hot-swap. No reinit.
-          try {
-            await setVoiceHot(voice.id);
-          } catch (e) {
-            console.warn(
-              "setVoiceHot rejected, falling back to engine reinit",
-              e,
-            );
-            // Fall back: maybe engine is in an error state, or the
-            // active provider doesn't actually support cloning even
-            // though the voice manifest claims it does. Going
-            // through activateVoice + reinit always works.
-            await activateVoice({
-              ttsEngine: targetEngineValue,
-              voiceId: voice.id,
-            });
-            try {
-              await reinitializeEngine();
-            } catch (reinitErr) {
-              console.warn("activateVoice: reinit failed", reinitErr);
-            }
-          }
-        } else {
-          // Different engine — settings update + full reinit.
-          await activateVoice({
-            ttsEngine: targetEngineValue,
-            voiceId: voice.id,
-          });
-          try {
-            await reinitializeEngine();
-          } catch (e) {
-            console.warn("activateVoice: reinit failed", e);
-          }
+        await activateVoice({
+          ttsEngine: targetEngineValue,
+          voiceId: voice.id,
+        });
+        try {
+          await reinitializeEngine();
+        } catch (e) {
+          console.warn("activateVoice: reinit failed", e);
         }
         reload();
       } catch (e) {

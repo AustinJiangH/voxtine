@@ -1036,51 +1036,6 @@ impl RunningEngine {
         Ok(())
     }
 
-    /// Hot-swap the cloning reference voice on the running TTS
-    /// engine — no rebuild, no LLM/STT touch. Cuts the voice-switch
-    /// time from the engine-reinit path's ~10–20 s on Apple Silicon
-    /// (LLM cache prime, model reload) to ~100–300 ms (re-encoding
-    /// the speaker embedding for the new reference).
-    ///
-    /// Triggers barge-in first so any in-flight TTS playback is
-    /// cancelled — otherwise the queued `SetVoice` would sit behind
-    /// the current utterance and the swap would only take effect on
-    /// the *next* call. Callers that want to keep the current
-    /// utterance playing with the old voice and only switch on the
-    /// next turn should call `synth_tx`-equivalent path directly;
-    /// the public method makes the "I want to hear the new voice
-    /// now" path the easy one.
-    ///
-    /// Errors propagate from the synth task (e.g. the TTS engine
-    /// doesn't support cloning — that's a Kokoro/Piper/Sine + a
-    /// VoiceReference combo — falls into the trait's default impl
-    /// which always errors). Errors are logged on the synth side
-    /// regardless; this method's `Err` indicates the request didn't
-    /// reach the synth task.
-    ///
-    /// Gated on `voice-reference` because `VoiceReference` lives
-    /// under that feature.
-    #[cfg(feature = "voice-reference")]
-    pub async fn set_active_voice(
-        &self,
-        voice: crate::inference::voice::VoiceReference,
-    ) -> Result<()> {
-        let synth_tx = match self.core.synth_tx.as_ref() {
-            Some(tx) => tx,
-            None => return Ok(()),
-        };
-        // Cancel current playback so the swap is felt immediately —
-        // otherwise the queued SetVoice waits behind the in-flight
-        // Synthesize, and the user hears the old voice finish before
-        // anything changes.
-        self.core.barge.trigger();
-        synth_tx
-            .send(SynthRequest::SetVoice { reference: voice })
-            .await
-            .map_err(|_| anyhow!("synth worker is no longer running"))?;
-        Ok(())
-    }
-
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.core.pipeline_task.await;
@@ -1109,30 +1064,61 @@ impl RunningEngine {
         pipeline_result.map_err(anyhow::Error::from)?
     }
 
-    /// Stop capture and abort background tasks. Returns immediately.
-    pub fn shutdown(mut self) -> Result<()> {
+    /// Stop capture, abort background tasks, and **wait for them to
+    /// actually drop** before returning.
+    ///
+    /// The previous (sync) version called `.abort()` on every task
+    /// JoinHandle and returned immediately. Aborted tokio tasks aren't
+    /// dropped synchronously — they sit in the runtime until the
+    /// scheduler polls them, at which point their futures (and every
+    /// resource the task owned: LLM context, TTS sessions, the VPIO
+    /// `AVAudioEngine`, sink Arcs) finally drop.
+    ///
+    /// On the engine_driver's reinit path, that lazy drop produced a
+    /// 200–500 ms window where two engines were live at once: the new
+    /// VPIO had installed its tap and started capture, while the old
+    /// engine's VPIO was still draining its abort. Two AVAudioEngines
+    /// competing for the same input bus muxed badly — the new engine
+    /// "started" but no audio reached VAD, and TTS playback went
+    /// silent within 200 ms of starting. Visible to the user as
+    /// "conversation is unresponsive after switching voice."
+    ///
+    /// Awaiting the JoinHandles after `.abort()` resolves once tokio
+    /// has actually polled the task and dropped its future. By the
+    /// time this method returns, the engine and every resource it
+    /// owned are gone — the next engine can build cleanly.
+    pub async fn shutdown(mut self) -> Result<()> {
         self.core.source.stop()?;
         let _ = self
             .core
             .event_broadcast
             .send(EngineEvent::EngineStopped { at: Instant::now().into() });
         self.core.pipeline_task.abort();
+        let _ = self.core.pipeline_task.await;
         self.core.event_task.abort();
+        let _ = self.core.event_task.await;
         self.core.synth_task.abort();
+        let _ = self.core.synth_task.await;
         self.core.playback_task.abort();
+        let _ = self.core.playback_task.await;
         if let Some(t) = self.core.filler_task.take() {
             t.abort();
+            let _ = t.await;
         }
         if let Some(t) = self.core.thinking_sound_task.take() {
             t.abort();
+            let _ = t.await;
         }
         #[cfg(feature = "mcp")]
-        if let Some(t) = self.core.mcp_forwarder_task.take() {
-            t.abort();
+        {
+            if let Some(t) = self.core.mcp_forwarder_task.take() {
+                t.abort();
+                let _ = t.await;
+            }
+            if let Some(registry) = &self.core.mcp_registry {
+                registry.shutdown_all().await;
+            }
         }
-        // Note: shutdown() is sync, so we can't await registry shutdown
-        // here. MCP clients' `shutdown()` is best-effort anyway — they
-        // get dropped with the Arc, and rmcp's Drop closes the child.
         Ok(())
     }
 }
@@ -1327,7 +1313,7 @@ mod tests {
         assert!(frames.iter().all(|f| f.sample_rate == 16_000));
         assert!(frames.iter().any(|f| !f.samples.is_empty()));
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1363,7 +1349,7 @@ mod tests {
             "expected ≥5 streamed chunks, got {}",
             frames.len()
         );
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1416,7 +1402,7 @@ mod tests {
         assert!(saw_final, "broadcast missed FinalTranscript");
         assert!(saw_metrics, "broadcast missed TurnMetrics");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
 
@@ -1464,7 +1450,7 @@ mod tests {
             assert!((0.0..=1.0).contains(p), "probability out of range: {p}");
         }
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1523,7 +1509,7 @@ mod tests {
         assert_eq!(completed, 1, "expected exactly one TtsSentenceCompleted");
         assert!(chunks >= 3, "expected ≥3 chunk events, got {chunks}");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1568,7 +1554,7 @@ mod tests {
         assert!(a_count > 0, "subscriber A got nothing");
         assert!(b_count > 0, "subscriber B got nothing");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1599,7 +1585,7 @@ mod tests {
         assert_eq!(sink.flush_count(), 1, "flush should fire exactly once");
         assert!(sink.frames().is_empty(), "buffer should be cleared");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     // ---- Conversation lifecycle -----------------------------------------
@@ -1688,7 +1674,7 @@ mod tests {
             "TurnMetrics should fire after start_conversation + a full turn"
         );
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// `end_conversation` must propagate through the command channel
@@ -1755,7 +1741,7 @@ mod tests {
             "end_conversation must call reset_conversation on the backend"
         );
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// `inject_user_text` while the conversation is inactive (engine
@@ -1810,7 +1796,7 @@ mod tests {
         );
         assert!(sink.frames().is_empty(), "no TTS audio should reach the sink");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// `speak_text` synthesises through the TTS path without
@@ -1870,7 +1856,7 @@ mod tests {
         }
         assert!(!sink.frames().is_empty(), "speak_text audio never reached the sink");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// `inject_user_text` after `start_conversation` runs the same
@@ -1926,7 +1912,7 @@ mod tests {
         }
         assert!(!sink.frames().is_empty(), "TTS audio never reached the sink after inject");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     // ---- SynthTextProcessor hook -----------------------------------
@@ -1964,7 +1950,7 @@ mod tests {
             &["Hello.".to_string()],
             "default pipeline should pass LlmSentence text through unchanged",
         );
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// A rewrite processor (e.g. `<x>` → `[x]`) sees and transforms
@@ -2034,7 +2020,7 @@ mod tests {
         }
         assert!(saw_broadcast, "expected broadcast LlmSentence not seen");
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 
     /// A processor that wants to fire avatar events does so via
@@ -2101,6 +2087,6 @@ mod tests {
             "processor should have emitted an EmotionCue via ctx.broadcast",
         );
 
-        engine.shutdown().expect("clean shutdown");
+        engine.shutdown().await.expect("clean shutdown");
     }
 }
