@@ -63,16 +63,16 @@
 //! 4. The LM has **30 layers** (vs Turbo's 24). KV cache binding
 //!    therefore needs 60 named tensors per pass (30 × {key,value}).
 //! 5. `speech_encoder.onnx` has **four** outputs, not three:
-//!    `cond_emb` (the conditioning prefix), `prompt_token` (a
+//!    `audio_features` (the conditioning prefix), `audio_tokens` (a
 //!    discrete-token prompt that gets concatenated into the decoder's
-//!    speech-token input), `ref_x_vector` (the speaker x-vector),
-//!    `prompt_feat` (the reference mel). Both `ref_x_vector` and
-//!    `prompt_feat` get forwarded into `conditional_decoder.onnx` as
+//!    speech-token input), `speaker_embeddings` (the speaker x-vector),
+//!    `speaker_features` (the reference mel). Both `speaker_embeddings` and
+//!    `speaker_features` get forwarded into `conditional_decoder.onnx` as
 //!    speaker conditioning. (Turbo emitted three outputs:
 //!    `audio_features` / `speaker_embeddings` / `speaker_features`.)
-//! 6. Decoder input flow is `concat(prompt_token, generated[1..-1])`
+//! 6. Decoder input flow is `concat(audio_tokens, generated[1..-1])`
 //!    — strip BOS *and* the trailing STOP, **no silence trailer**.
-//!    Decoder also takes `ref_x_vector` + `prompt_feat` (NOT Turbo's
+//!    Decoder also takes `speaker_embeddings` + `speaker_features` (NOT Turbo's
 //!    `speaker_embeddings` + `speaker_features`).
 //! 7. Bootstrap: tokenizer auto-prepends `[START] = 255` (BOS); we
 //!    explicitly prepend a language tag like `[en]` to the user's
@@ -101,7 +101,7 @@
 //!    via the deviation-2 gate. Call `embed_tokens.onnx` with
 //!    `input_ids`, `position_ids`, `exaggeration` to get the
 //!    text-side embedding `[1, L, 1024]`.
-//! 3. **Concat** along seq with the cached `cond_emb` to form the
+//! 3. **Concat** along seq with the cached `audio_features` to form the
 //!    LM prefill input.
 //! 4. **Autoregressive LM**: drive `language_model.onnx` greedy with
 //!    KV-cache reuse for ≤ `max_new_tokens` steps starting from
@@ -110,8 +110,8 @@
 //!    Each step's per-token `embed_tokens` re-call uses a single
 //!    position id of 0 (the dev-2 gate forces speech-vocab ids to
 //!    position 0 anyway).
-//! 5. **Decode**: pass `concat(prompt_token, generated[1..-1])` plus
-//!    cached `ref_x_vector` + `prompt_feat` through
+//! 5. **Decode**: pass `concat(audio_tokens, generated[1..-1])` plus
+//!    cached `speaker_embeddings` + `speaker_features` through
 //!    `conditional_decoder.onnx`. Returns 24 kHz mono f32 directly
 //!    in one shot.
 //!
@@ -276,13 +276,13 @@ impl ChatterboxMtlConfig {
 }
 
 /// Cached output of `speech_encoder.onnx`. The four outputs split
-/// into "feeds the LM prefix" (`cond_emb`) and "feeds the decoder"
-/// (`prompt_token`, `ref_x_vector`, `prompt_feat`).
+/// into "feeds the LM prefix" (`audio_features`) and "feeds the decoder"
+/// (`audio_tokens`, `speaker_embeddings`, `speaker_features`).
 struct VoiceCache {
     /// `[1, L_cond, 1024]` row-major — concat with `text_emb` as the
     /// LM prefill input.
-    cond_emb: Vec<f32>,
-    cond_emb_len: i64,
+    audio_features: Vec<f32>,
+    audio_features_len: i64,
     /// `[1, P]` discrete prompt tokens (i64). Concatenated in front
     /// of `generated[1..-1]` to form the decoder's `speech_tokens`
     /// input — see dev 6.
@@ -291,21 +291,21 @@ struct VoiceCache {
     /// instead our `try_extract_tensor::<i64>` call will return a
     /// clear error at first run, which is preferable to silent
     /// miscasting.
-    prompt_token: Vec<i64>,
+    audio_tokens: Vec<i64>,
     /// Length is captured at cache time so tests can verify the
     /// shape extraction path; the runtime decoder builds its tensor
-    /// from `prompt_token.len()` directly.
+    /// from `audio_tokens.len()` directly.
     #[allow(dead_code)]
-    prompt_token_len: i64,
+    audio_tokens_len: i64,
     /// `[1, D_x]` speaker x-vector. Dim D_x is captured dynamically
     /// rather than hardcoded (Turbo was 192, mtl may differ — TODO
     /// once we have a real model bundle to point at).
-    ref_x_vector: Vec<f32>,
-    ref_x_vector_dim: i64,
+    speaker_embeddings: Vec<f32>,
+    speaker_embeddings_dim: i64,
     /// `[1, F, 80]` reference mel. Same 80-bin layout as Turbo's
     /// `speaker_features`.
-    prompt_feat: Vec<f32>,
-    prompt_feat_dim: i64,
+    speaker_features: Vec<f32>,
+    speaker_features_dim: i64,
 }
 
 /// Multilingual Chatterbox engine. Holds the four ONNX sessions, the
@@ -424,11 +424,11 @@ impl ChatterboxMtlTts {
             &language_model_path,
             "ChatterboxMtlTts",
         )?;
-        // dev 6: decoder takes the speech_tokens + ref_x_vector +
-        // prompt_feat triple.
+        // dev 6: decoder takes the speech_tokens + speaker_embeddings +
+        // speaker_features triple.
         crate::inference::runtimes::onnx::validate_inputs(
             &conditional_decoder,
-            &["speech_tokens", "ref_x_vector", "prompt_feat"],
+            &["speech_tokens", "speaker_embeddings", "speaker_features"],
             &conditional_decoder_path,
             "ChatterboxMtlTts",
         )?;
@@ -500,11 +500,11 @@ impl ChatterboxMtlTts {
         let text_emb = self.run_embed_tokens(&text_ids, &position_ids, self.exaggeration)?;
         let text_emb_len = bootstrap_len as i64;
 
-        // Stage 2 — cond_emb ⨁ text_emb along seq.
-        let cond_seq = self.voice_cache.cond_emb_len;
+        // Stage 2 — audio_features ⨁ text_emb along seq.
+        let cond_seq = self.voice_cache.audio_features_len;
         let mut prefix_embeds: Vec<f32> =
             Vec::with_capacity((cond_seq * LM_HIDDEN as i64) as usize + text_emb.len());
-        prefix_embeds.extend_from_slice(&self.voice_cache.cond_emb);
+        prefix_embeds.extend_from_slice(&self.voice_cache.audio_features);
         prefix_embeds.extend_from_slice(&text_emb);
         let prefix_seq = cond_seq + text_emb_len;
 
@@ -512,7 +512,7 @@ impl ChatterboxMtlTts {
         let generated = self.run_lm_loop(prefix_embeds, prefix_seq)?;
 
         // Stage 4 — decode.
-        let speech_tokens = build_decoder_input(&self.voice_cache.prompt_token, &generated);
+        let speech_tokens = build_decoder_input(&self.voice_cache.audio_tokens, &generated);
         let waveform = self.run_decoder(&speech_tokens)?;
 
         let audio_ms = (waveform.len() as f64 * 1000.0 / OUTPUT_SAMPLE_RATE as f64) as u64;
@@ -617,7 +617,7 @@ impl ChatterboxMtlTts {
             .collect();
         let mut past_kv_data: Vec<Vec<f32>> = (0..LM_LAYERS * 2).map(|_| Vec::<f32>::new()).collect();
 
-        // First-step seq length is the prefix length (cond_emb +
+        // First-step seq length is the prefix length (audio_features +
         // text_emb). Subsequent steps feed a single-token embedding.
         let mut step_seq = total_seq;
         let mut emitted_stop = false;
@@ -751,7 +751,7 @@ impl ChatterboxMtlTts {
 
         // If we hit the cap without seeing STOP, append it ourselves
         // so the `[1..-1]` slice in build_decoder_input still drops
-        // the trailing token and `prompt_token + body` is well-defined.
+        // the trailing token and `audio_tokens + body` is well-defined.
         if !emitted_stop {
             generated.push(SPEECH_STOP);
         }
@@ -767,26 +767,26 @@ impl ChatterboxMtlTts {
             Tensor::from_array(([1_i64, n_tokens], speech_tokens.to_vec()))
                 .context("ChatterboxMtlTts: build conditional_decoder speech_tokens")?;
 
-        let ref_x_vector_dim = self.voice_cache.ref_x_vector_dim;
-        let ref_x_vector = Tensor::from_array((
-            [1_i64, ref_x_vector_dim],
-            self.voice_cache.ref_x_vector.clone(),
+        let speaker_embeddings_dim = self.voice_cache.speaker_embeddings_dim;
+        let speaker_embeddings = Tensor::from_array((
+            [1_i64, speaker_embeddings_dim],
+            self.voice_cache.speaker_embeddings.clone(),
         ))
-        .context("ChatterboxMtlTts: build conditional_decoder ref_x_vector")?;
+        .context("ChatterboxMtlTts: build conditional_decoder speaker_embeddings")?;
 
-        let prompt_feat_dim = self.voice_cache.prompt_feat_dim;
-        let prompt_feat = Tensor::from_array((
-            [1_i64, prompt_feat_dim, 80_i64],
-            self.voice_cache.prompt_feat.clone(),
+        let speaker_features_dim = self.voice_cache.speaker_features_dim;
+        let speaker_features = Tensor::from_array((
+            [1_i64, speaker_features_dim, 80_i64],
+            self.voice_cache.speaker_features.clone(),
         ))
-        .context("ChatterboxMtlTts: build conditional_decoder prompt_feat")?;
+        .context("ChatterboxMtlTts: build conditional_decoder speaker_features")?;
 
         let outputs = self
             .conditional_decoder
             .run(ort::inputs![
                 "speech_tokens" => speech_tokens_tensor,
-                "ref_x_vector" => ref_x_vector,
-                "prompt_feat" => prompt_feat,
+                "speaker_embeddings" => speaker_embeddings,
+                "speaker_features" => speaker_features,
             ])
             .context("ChatterboxMtlTts: conditional_decoder session run")?;
 
@@ -896,11 +896,11 @@ pub(crate) fn compute_text_position_ids(input_ids: &[i64]) -> Vec<i64> {
 }
 
 /// Build the decoder's `speech_tokens` input per dev 6:
-/// `concat(prompt_token, generated[1..-1])` — strip BOS and STOP, no
+/// `concat(audio_tokens, generated[1..-1])` — strip BOS and STOP, no
 /// silence trailer. The slice protects against `generated` shorter
 /// than 2 entries (only BOS + STOP, no real tokens) by emitting just
-/// the prompt_token prefix.
-pub(crate) fn build_decoder_input(prompt_token: &[i64], generated: &[i64]) -> Vec<i64> {
+/// the audio_tokens prefix.
+pub(crate) fn build_decoder_input(audio_tokens: &[i64], generated: &[i64]) -> Vec<i64> {
     debug_assert!(
         !generated.is_empty(),
         "build_decoder_input called on empty generated vec; the engine seeds [BOS] before any decode"
@@ -914,8 +914,8 @@ pub(crate) fn build_decoder_input(prompt_token: &[i64], generated: &[i64]) -> Ve
     } else {
         &[]
     };
-    let mut out = Vec::with_capacity(prompt_token.len() + body.len());
-    out.extend_from_slice(prompt_token);
+    let mut out = Vec::with_capacity(audio_tokens.len() + body.len());
+    out.extend_from_slice(audio_tokens);
     out.extend_from_slice(body);
     out
 }
@@ -969,89 +969,89 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
         outputs.len()
     );
 
-    // dev 5: cond_emb [1, L, 1024]
+    // dev 5: audio_features [1, L, 1024]
     let cond_value = outputs
-        .get("cond_emb")
-        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `cond_emb` missing"))?;
+        .get("audio_features")
+        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `audio_features` missing"))?;
     let (cond_shape, cond_data) = cond_value
         .try_extract_tensor::<f32>()
-        .context("extract cond_emb")?;
+        .context("extract audio_features")?;
     let cond_shape: Vec<i64> = cond_shape.as_ref().to_vec();
     if cond_shape.len() != 3
         || cond_shape[0] != 1
         || cond_shape[2] as usize != LM_HIDDEN
     {
         anyhow::bail!(
-            "ChatterboxMtlTts: unexpected cond_emb shape {:?} (want [1, ?, {}])",
+            "ChatterboxMtlTts: unexpected audio_features shape {:?} (want [1, ?, {}])",
             cond_shape,
             LM_HIDDEN
         );
     }
-    let cond_emb_len = cond_shape[1];
-    let cond_emb = cond_data.to_vec();
+    let audio_features_len = cond_shape[1];
+    let audio_features = cond_data.to_vec();
 
-    // dev 5: prompt_token [1, P], i64.
+    // dev 5: audio_tokens [1, P], i64.
     let pt_value = outputs
-        .get("prompt_token")
-        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `prompt_token` missing"))?;
+        .get("audio_tokens")
+        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `audio_tokens` missing"))?;
     let (pt_shape, pt_data) = pt_value
         .try_extract_tensor::<i64>()
-        .context("extract prompt_token")?;
+        .context("extract audio_tokens")?;
     let pt_shape: Vec<i64> = pt_shape.as_ref().to_vec();
     if pt_shape.len() != 2 || pt_shape[0] != 1 {
         anyhow::bail!(
-            "ChatterboxMtlTts: unexpected prompt_token shape {:?} (want [1, ?])",
+            "ChatterboxMtlTts: unexpected audio_tokens shape {:?} (want [1, ?])",
             pt_shape
         );
     }
-    let prompt_token_len = pt_shape[1];
-    let prompt_token = pt_data.to_vec();
+    let audio_tokens_len = pt_shape[1];
+    let audio_tokens = pt_data.to_vec();
 
-    // dev 5: ref_x_vector [1, D]. We capture D dynamically rather
+    // dev 5: speaker_embeddings [1, D]. We capture D dynamically rather
     // than hardcoding (Turbo was 192; mtl may differ — TODO verify
     // once we have a real bundle to inspect).
     let xv_value = outputs
-        .get("ref_x_vector")
-        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `ref_x_vector` missing"))?;
+        .get("speaker_embeddings")
+        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `speaker_embeddings` missing"))?;
     let (xv_shape, xv_data) = xv_value
         .try_extract_tensor::<f32>()
-        .context("extract ref_x_vector")?;
+        .context("extract speaker_embeddings")?;
     let xv_shape: Vec<i64> = xv_shape.as_ref().to_vec();
     if xv_shape.len() != 2 || xv_shape[0] != 1 {
         anyhow::bail!(
-            "ChatterboxMtlTts: unexpected ref_x_vector shape {:?} (want [1, ?])",
+            "ChatterboxMtlTts: unexpected speaker_embeddings shape {:?} (want [1, ?])",
             xv_shape
         );
     }
-    let ref_x_vector_dim = xv_shape[1];
-    let ref_x_vector = xv_data.to_vec();
+    let speaker_embeddings_dim = xv_shape[1];
+    let speaker_embeddings = xv_data.to_vec();
 
-    // dev 5: prompt_feat [1, F, 80].
+    // dev 5: speaker_features [1, F, 80].
     let pf_value = outputs
-        .get("prompt_feat")
-        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `prompt_feat` missing"))?;
+        .get("speaker_features")
+        .ok_or_else(|| anyhow::anyhow!("speech_encoder output `speaker_features` missing"))?;
     let (pf_shape, pf_data) = pf_value
         .try_extract_tensor::<f32>()
-        .context("extract prompt_feat")?;
+        .context("extract speaker_features")?;
     let pf_shape: Vec<i64> = pf_shape.as_ref().to_vec();
     if pf_shape.len() != 3 || pf_shape[0] != 1 || pf_shape[2] != 80 {
         anyhow::bail!(
-            "ChatterboxMtlTts: unexpected prompt_feat shape {:?} (want [1, ?, 80])",
+            "ChatterboxMtlTts: unexpected speaker_features shape {:?} (want [1, ?, 80])",
             pf_shape
         );
     }
-    let prompt_feat_dim = pf_shape[1];
-    let prompt_feat = pf_data.to_vec();
+    let speaker_features_dim = pf_shape[1];
+    let speaker_features = pf_data.to_vec();
 
     Ok(VoiceCache {
-        cond_emb,
-        cond_emb_len,
-        prompt_token,
-        prompt_token_len,
-        ref_x_vector,
-        ref_x_vector_dim,
-        prompt_feat,
-        prompt_feat_dim,
+        audio_features,
+        audio_features_len,
+        audio_tokens,
+        audio_tokens_len,
+        speaker_embeddings,
+        speaker_embeddings_dim,
+        speaker_features,
+        speaker_features_dim,
     })
 }
 
@@ -1340,19 +1340,19 @@ mod tests {
         // builds. This is a no-op at runtime; the assertion only
         // exists so the test isn't optimised away.
         let cache = VoiceCache {
-            cond_emb: vec![0.0; 8],
-            cond_emb_len: 2,
-            prompt_token: vec![1, 2, 3],
-            prompt_token_len: 3,
-            ref_x_vector: vec![0.0; 192],
-            ref_x_vector_dim: 192,
-            prompt_feat: vec![0.0; 80 * 4],
-            prompt_feat_dim: 4,
+            audio_features: vec![0.0; 8],
+            audio_features_len: 2,
+            audio_tokens: vec![1, 2, 3],
+            audio_tokens_len: 3,
+            speaker_embeddings: vec![0.0; 192],
+            speaker_embeddings_dim: 192,
+            speaker_features: vec![0.0; 80 * 4],
+            speaker_features_dim: 4,
         };
-        assert_eq!(cache.cond_emb_len, 2);
-        assert_eq!(cache.prompt_token_len, 3);
-        assert_eq!(cache.ref_x_vector_dim, 192);
-        assert_eq!(cache.prompt_feat_dim, 4);
+        assert_eq!(cache.audio_features_len, 2);
+        assert_eq!(cache.audio_tokens_len, 3);
+        assert_eq!(cache.speaker_embeddings_dim, 192);
+        assert_eq!(cache.speaker_features_dim, 4);
     }
 
     // ---- env-gated integration smoke --------------------------------

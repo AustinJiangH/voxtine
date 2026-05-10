@@ -177,6 +177,17 @@ async fn run_driver<R: tauri::Runtime>(
                     &mut engine,
                 )
                 .await;
+                if let Err(ref msg) = result {
+                    log::error!("engine init failed: {msg}");
+                    controller
+                        .set_status(
+                            &app,
+                            EngineStatus::Error {
+                                message: msg.clone(),
+                            },
+                        )
+                        .await;
+                }
                 let _ = reply.send(result);
             }
             EngineCommand::Reinitialize {
@@ -207,6 +218,17 @@ async fn run_driver<R: tauri::Runtime>(
                     &mut engine,
                 )
                 .await;
+                if let Err(ref msg) = result {
+                    log::error!("engine reinit failed: {msg}");
+                    controller
+                        .set_status(
+                            &app,
+                            EngineStatus::Error {
+                                message: msg.clone(),
+                            },
+                        )
+                        .await;
+                }
                 let _ = reply.send(result);
             }
             EngineCommand::Start { reply } => {
