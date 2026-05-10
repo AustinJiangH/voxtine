@@ -69,8 +69,7 @@ export function TalkPage({
   const caption = (() => {
     if (status.kind === ENGINE_STATUS_KIND.Uninitialized)
       return "Getting ready…";
-    if (status.kind === ENGINE_STATUS_KIND.Loading)
-      return `${status.phase} · ${status.pct}%`;
+    if (status.kind === ENGINE_STATUS_KIND.Loading) return status.phase;
     if (status.kind === ENGINE_STATUS_KIND.Error) return status.message;
     if (status.kind === ENGINE_STATUS_KIND.Ready) return "Tap the mic to talk";
     if (status.kind === ENGINE_STATUS_KIND.Active) {

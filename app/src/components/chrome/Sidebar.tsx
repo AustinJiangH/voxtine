@@ -150,7 +150,7 @@ function summarizeStatus(status: EngineStatus) {
     case ENGINE_STATUS_KIND.Uninitialized:
       return "Not loaded";
     case ENGINE_STATUS_KIND.Loading:
-      return `Loading… ${status.pct}%`;
+      return "Loading…";
     case ENGINE_STATUS_KIND.Ready:
       return "Ready";
     case ENGINE_STATUS_KIND.Active:
