@@ -203,10 +203,18 @@ pub const DEFAULT_MAX_NEW_TOKENS: u32 = 256;
 /// upstream README example).
 pub const DEFAULT_REPETITION_PENALTY: f32 = 1.2;
 
-/// Default `max_phrase_chars` for `synthesize_stream`. Mirrors
-/// Kokoro / Chatterbox-Turbo so the orchestrator's clause-flush UX
-/// feels identical across backends.
-pub const DEFAULT_MAX_PHRASE_CHARS: usize = 80;
+/// Default `max_phrase_chars` for `synthesize_stream`. Lower than
+/// Kokoro / Turbo (80) deliberately — MTL's ~2 GB language_model
+/// runs at ~1.3-1.5× real-time on CPU, so an 80-char unpunctuated
+/// clause produces 5-7 s of "thinking silence" before first audio.
+/// At 50 chars, `split_sentences`'s force-split-at-whitespace path
+/// breaks long sentences into 2-3 clauses, dropping perceived
+/// first-audio latency to 2-3 s while throughput stays the same
+/// (slight overhead per extra clause for LM warmup, amortized
+/// across the rest playing). Tradeoff is a small risk of prosody
+/// discontinuity at force-split boundaries — acceptable for the
+/// 3× snappier UX on CPU.
+pub const DEFAULT_MAX_PHRASE_CHARS: usize = 50;
 
 /// 23 supported languages, per the upstream README. The
 /// `tokenizer.json` actually carries 31 language-tag tokens, but the
