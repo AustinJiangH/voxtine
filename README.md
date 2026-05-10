@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="app/src-tauri/icons/voxtine.svg" alt="voxtine" width="128" height="128" />
+</p>
+
 # voxtine
 
 **An embeddable Rust voice-agent runtime — speech in, speech out, locally.**
