@@ -172,7 +172,7 @@ const ENGINES: EngineCard[] = [
     voiceEngineKind: "chatterbox_multilingual",
     label: "Chatterbox Multilingual (~3.1 GB)",
     description:
-      "MIT-licensed voice cloning across 23 languages. Pick or upload a reference recording below; set the language on the voice manifest.",
+      "MIT-licensed voice cloning across 23 languages. Larger language_model than Turbo (~2 GB) — runs at ~2-3× real-time on Apple Silicon CPU. Pick when multilingual range matters; Chatterbox-Turbo is the faster English default.",
     cloning: true,
     bundleAssetIds: [
       "chatterbox_mtl_tokenizer",

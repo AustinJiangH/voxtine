@@ -2,6 +2,11 @@
 name = "voxtine-python"
 version = "0.1.0"
 edition = "2021"
+description = "Python bindings for voxtine-core — the local voice-agent runtime."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AustinJiangH/voxtine"
+homepage = "https://github.com/AustinJiangH/voxtine"
+publish = false
 
 [lib]
 name = "_core"

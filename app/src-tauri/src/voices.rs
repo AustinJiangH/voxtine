@@ -193,29 +193,9 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
     },
 
     // ---- Qwen3-TTS demo references (from `pltobing/Qwen3-TTS-Streaming-ONNX/audio_ref`).
-    // These are the cloning demos shipped with the upstream model.
-    // Audio-only — no transcripts upstream — so tagged Qwen3Tts and
-    // cross-engine reusable on Chatterbox MTL via the compatibility
-    // predicate. Names preserve the upstream filenames so anyone
-    // following the model card can match them up. Some are clearly
-    // character / public-figure clones — see `NOTICE.md` for the
-    // licensing posture.
-    BundledVoice {
-        id: "default-qwen3-david-attenborough",
-        name: "Default — David Attenborough (Qwen3-TTS demo)",
-        transcript: "",
-        engine: VoiceEngineKind::Qwen3Tts,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/david-attenborough.wav"),
-    },
-    BundledVoice {
-        id: "default-qwen3-female-shadowheart",
-        name: "Default — Shadowheart (Qwen3-TTS demo)",
-        transcript: "",
-        engine: VoiceEngineKind::Qwen3Tts,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/female_shadowheart.wav"),
-    },
+    // Generic / non-impersonation entries only. Audio-only — no
+    // transcripts upstream — so tagged Qwen3Tts and cross-engine
+    // reusable on Chatterbox MTL via the compatibility predicate.
     BundledVoice {
         id: "default-qwen3-male-old-movie",
         name: "Default — Old Movie (Qwen3-TTS demo)",
@@ -223,30 +203,6 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         engine: VoiceEngineKind::Qwen3Tts,
         language: "en",
         audio: include_bytes!("../resources/default_voices/male_old_movie.wav"),
-    },
-    BundledVoice {
-        id: "default-qwen3-male-petergriffin",
-        name: "Default — Peter Griffin (Qwen3-TTS demo)",
-        transcript: "",
-        engine: VoiceEngineKind::Qwen3Tts,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/male_petergriffin.wav"),
-    },
-    BundledVoice {
-        id: "default-qwen3-male-stewie",
-        name: "Default — Stewie (Qwen3-TTS demo)",
-        transcript: "",
-        engine: VoiceEngineKind::Qwen3Tts,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/male_stewie.wav"),
-    },
-    BundledVoice {
-        id: "default-qwen3-rick-sanchez",
-        name: "Default — Rick Sanchez (Qwen3-TTS demo)",
-        transcript: "",
-        engine: VoiceEngineKind::Qwen3Tts,
-        language: "en",
-        audio: include_bytes!("../resources/default_voices/rick-sanchez.wav"),
     },
 ];
 
@@ -334,6 +290,11 @@ const DEPRECATED_BUNDLED_IDS: &[&str] = &[
     "default-ljspeech-female-1",
     "default-ljspeech-female-2",
     "default-jfk-male",
+    "default-qwen3-david-attenborough",
+    "default-qwen3-female-shadowheart",
+    "default-qwen3-male-petergriffin",
+    "default-qwen3-male-stewie",
+    "default-qwen3-rick-sanchez",
 ];
 
 /// Outcome of [`purge_deprecated_bundled_voices`] — the voice ids

@@ -24,12 +24,12 @@ are cleaned up by `purge_deprecated_bundled_voices` on next launch.
 
 ## mochi.wav
 
-* **Origin:** Project-local recording. Seeds the voxmochi
-  desktop-pet character's voice across every voxtine install (and
-  every embedder of voxtine-core, since voxmochi embeds it).
-* **License:** Internal — all rights with the voxmochi project.
-  Treat as not-for-redistribution outside the project's own
-  builds.
+* **Origin:** Synthesised reference, no real-person recording. Seeds
+  the voxmochi desktop-pet character's voice across every voxtine
+  install (and every embedder of voxtine-core, since voxmochi
+  embeds it).
+* **License:** No copyright — synthetically generated. Free to
+  redistribute as part of voxtine builds.
 * **Format:** 24 kHz mono Int16 — already in Chatterbox's preferred
   shape, no conversion at bundle time.
 * **Duration:** ~21 s.
@@ -69,23 +69,19 @@ are cleaned up by `purge_deprecated_bundled_voices` on next launch.
   ONNX repackager as voice-cloning demos. They are *not* the named
   model personas (Cherry, Ethan, Dylan, …) — those are accessed via
   built-in control tokens, not audio references.
-* **License posture:** The upstream bundle is published under the
-  same Apache 2.0 as the rest of the model, but several of the
-  audio samples are clearly clones of copyrighted character voices
-  (Peter Griffin, Stewie Griffin, Rick Sanchez) or public figures
-  (David Attenborough). We redistribute them on the same posture
-  the upstream model author does — short reference snippets used as
-  cloning demos. If your deployment context can't carry that kind of
-  redistribution, delete the corresponding files from
-  `app/src-tauri/resources/default_voices/` and remove the matching
-  `BundledVoice` entries before building.
-* **Format:** Originals are a mix of MP3, FLAC, and WAV at 24 / 44.1 /
-  48 kHz, mono and stereo. Decoded losslessly to WAV at the native
-  rate / channel count / bit depth via `afconvert` — no resampling,
-  no downmix, no precision change. The voice library handles the
-  runtime stereo→mono downmix and resample-to-24 kHz before the
-  speaker encoder, so what the model sees is identical to a fresh
-  upstream download.
+* **Bundled today:** `male_old_movie.wav` only. The character /
+  public-figure samples that previously shipped with the bundle
+  (Peter Griffin, Stewie, Rick Sanchez, Shadowheart, David
+  Attenborough) were dropped before the public open-source release —
+  the upstream Apache-2.0 cover does not extend to the depicted
+  voices. Existing installs that seeded those entries are cleaned
+  up by `purge_deprecated_bundled_voices` on next launch (see
+  `DEPRECATED_BUNDLED_IDS` in `app/src-tauri/src/voices.rs`).
+* **Format:** Decoded losslessly to WAV at the native rate / channel
+  count / bit depth via `afconvert` — no resampling, no downmix, no
+  precision change. The voice library handles the runtime stereo→mono
+  downmix and resample-to-24 kHz before the speaker encoder, so what
+  the model sees is identical to a fresh upstream download.
 * **Transcripts:** None documented upstream. Bundled with empty
   transcripts; usable on Chatterbox Multilingual / Qwen3-TTS only.
 

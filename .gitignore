@@ -23,6 +23,18 @@ Cargo.lock
 .DS_Store
 Thumbs.db
 
+# Editor / IDE
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# Local scratch / secrets
+/.scratch/
+*.local.toml
+
 # Downloaded model weights. Never tracked — the core library just
 # resolves paths; model distribution is an app-level concern.
 /models/
