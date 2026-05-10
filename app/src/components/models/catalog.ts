@@ -175,10 +175,12 @@ export const TTS_CHOICES: ModelChoice[] = [
   {
     id: "chatterbox_multilingual",
     label: "Chatterbox Multilingual (~3.1 GB)",
-    selectLabel: "Chatterbox Multilingual — voice cloning, 23 languages",
+    selectLabel: "Chatterbox Multilingual — multilingual cloning, slower",
     description:
-      "MIT-licensed multilingual voice cloning. 23 languages including English, Spanish, French, German, Japanese, Chinese, Arabic, Hindi, and more. ~3.1 GB total — same four-ONNX shape as Turbo, each graph paired with a `.onnx_data` sidecar. After downloading, head to Voices to add a reference recording, then pick the language on the manifest.",
-    traits: ["Voice cloning", "23 languages", "MIT", "3.1 GB"],
+      "MIT-licensed multilingual voice cloning across 23 languages (English, Spanish, French, German, Japanese, Chinese, Arabic, Hindi, and more). " +
+      "Same four-ONNX shape as Turbo but the language_model is ~2× larger to cover the language range, so CPU-only inference runs at ~2-3× real-time on Apple Silicon — expect a few seconds of latency before each response. " +
+      "Pick this when multilingual range matters; for English-only, Chatterbox-Turbo is the faster default.",
+    traits: ["Voice cloning", "23 languages", "MIT", "3.1 GB", "Slower on CPU"],
     assetIds: [
       "chatterbox_mtl_tokenizer",
       "chatterbox_mtl_embed_tokens",

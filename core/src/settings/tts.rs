@@ -340,7 +340,18 @@ impl TtsSettings {
             } => {
                 use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
-                *intra_op_threads = Some(ids.len().max(1));
+                // Same autoregressive-loop pattern as Qwen3-TTS —
+                // ORT's intra-op parallelism saturates around 4–8
+                // threads on Apple Silicon for per-token forward
+                // passes, and synchronisation overhead past that
+                // exceeds the compute it saves. MTL's language_model
+                // is also significantly heavier than Turbo's (~2 GB
+                // of weights vs Turbo's ~1 GB) because of the
+                // multilingual coverage, so the per-step compute is
+                // already the bottleneck — letting ORT spawn 18
+                // threads against it just adds context-switch cost.
+                // Cap at 8.
+                *intra_op_threads = Some(ids.len().clamp(1, 8));
                 Ok(())
             }
             #[cfg(feature = "arch-qwen3-tts")]
