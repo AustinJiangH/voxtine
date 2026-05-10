@@ -2,6 +2,13 @@
 name = "voxtine-core"
 version = "0.1.0"
 edition = "2021"
+description = "Embeddable Rust voice-agent runtime — speech-to-text, LLM, text-to-speech with turn detection and barge-in. The orchestrator missing from the local-first AI stack."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AustinJiangH/voxtine"
+homepage = "https://github.com/AustinJiangH/voxtine"
+readme = "../README.md"
+keywords = ["voice", "tts", "stt", "speech", "agent"]
+categories = ["multimedia::audio", "science::ml"]
 
 [features]
 # Default: canned-token mock LLM + ONNX-backed Whisper STT. The
