@@ -426,7 +426,27 @@ export function useConversation(): ConversationState & {
       });
       const offSt = await listenEngineStatus((status) => {
         if (!alive) return;
-        setState((s) => ({ ...s, status }));
+        setState((s) => {
+          // Engine restart (Ready/Active → Loading) means a new engine
+          // is being built. The new engine's `turn_id` counters start
+          // fresh from 0, so an LlmSentence/TtsSynthesisStarted with
+          // turn_id=N from the new engine collides with leftover
+          // entries the previous engine left in the log: the greeting
+          // bubble for turn_id=0 is silently suppressed by the
+          // tts_synthesis_started reducer's "already-have-an-entry-
+          // for-this-turn" guard. Drop the entries on the transition
+          // so the new engine paints onto an empty log.
+          //
+          // Initial Uninitialized → Loading is also covered (entries
+          // are already empty so the clear is a no-op), and Loading
+          // → Loading just refreshes the in-flight phase string.
+          const wasLive =
+            s.status.kind === "ready" || s.status.kind === "active";
+          if (wasLive && status.kind === "loading") {
+            return { ...s, status, entries: [], partial: "" };
+          }
+          return { ...s, status };
+        });
       });
       offs.push(offEv, offSt);
     })();
