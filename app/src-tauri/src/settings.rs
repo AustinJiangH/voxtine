@@ -215,15 +215,24 @@ impl<'de> Deserialize<'de> for TtsEngine {
 /// Per-backend model paths. Empty string = "use the built-in
 /// default" (whichever path the engine driver would pick from
 /// env-var or platform-cache fallback).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// `Default` is the **first-run** profile — Whisper large-v3-turbo
+/// (GGML) for STT, Qwen3 8B for LLM, Chatterbox-Turbo for TTS — and
+/// matches the recommended-default rows of the Models page catalog.
+/// The bundled Mochi voice (seeded by `seed_default_voices`) is
+/// tagged `Chatterbox` and carries a transcript, so the default
+/// settings boot a working voice agent the moment the matching
+/// model bundles are downloaded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSettings {
-    #[serde(default)]
+    #[serde(default = "default_llm")]
     pub llm: String,
-    #[serde(default)]
+    #[serde(default = "default_stt")]
     pub stt: String,
     /// Explicit TTS backend selection. `TtsEngine::Auto` (wire
-    /// format `""`) preserves the legacy auto-pick behaviour.
-    #[serde(default)]
+    /// format `""`) preserves the legacy auto-pick behaviour;
+    /// fresh installs land on `Chatterbox`.
+    #[serde(default = "default_tts_engine")]
     pub tts_engine: TtsEngine,
     #[serde(default)]
     pub tts_kokoro: String,
@@ -239,6 +248,32 @@ pub struct ModelSettings {
     pub tts_piper: String,
     #[serde(default)]
     pub vad: String,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            llm: default_llm(),
+            stt: default_stt(),
+            tts_engine: default_tts_engine(),
+            tts_kokoro: String::new(),
+            tts_kokoro_voice: String::new(),
+            tts_piper: String::new(),
+            vad: String::new(),
+        }
+    }
+}
+
+fn default_llm() -> String {
+    "llm/Qwen3-8B-Q4_K_M.gguf".into()
+}
+
+fn default_stt() -> String {
+    "whisper-ggml/ggml-large-v3-turbo.bin".into()
+}
+
+fn default_tts_engine() -> TtsEngine {
+    TtsEngine::Chatterbox
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -355,7 +390,12 @@ impl Default for AppSettings {
             models: ModelSettings::default(),
             mcp: McpSettings::default(),
             advanced: AdvancedSettings::default(),
-            active_voice_id: None,
+            // Matches the Mochi entry seeded by `seed_default_voices`
+            // — a Chatterbox-tagged cloning reference with a
+            // transcript. Pairs with `default_tts_engine() = Chatterbox`
+            // so the engine driver lands on Chatterbox-Turbo + Mochi
+            // out of the box once the bundle is downloaded.
+            active_voice_id: Some("default-mochi".to_string()),
         }
     }
 }

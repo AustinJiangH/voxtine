@@ -5,8 +5,12 @@
 //
 // Sections:
 //   * Engine — greeting, system prompt, filler audio, thinking mode
-//   * MCP servers — list of stdio MCP server entries (add / remove
-//                   / enable / edit command + args).
+//   * Developer — collapsible escape hatches for hardware accel
+//
+// MCP server management is supported by voxtine-core (the `mcp`
+// feature) but the editor UI is hidden in v0.1 OSS pending UX
+// verification. Re-importing `McpServersEditor` and re-adding the
+// MCP <Section> below is all it takes to bring it back.
 //
 // Model selection lives on its own page (`/models`); this page
 // intentionally does NOT expose per-backend model paths to avoid two
@@ -14,7 +18,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AppSettings, getSettings, updateSettings } from "../../lib/tauri";
-import { McpServersEditor } from "./McpServersEditor";
 import { Toggle } from "./Toggle";
 
 type LoadState =
@@ -122,8 +125,6 @@ export function SettingsPage() {
   };
   const updateEngine = (patch: Partial<AppSettings["engine"]>) =>
     update({ engine: { ...state.draft.engine, ...patch } });
-  const updateMcp = (patch: Partial<AppSettings["mcp"]>) =>
-    update({ mcp: { ...state.draft.mcp, ...patch } });
   const updateAdvanced = (patch: Partial<AppSettings["advanced"]>) =>
     update({ advanced: { ...state.draft.advanced, ...patch } });
 
@@ -180,16 +181,6 @@ export function SettingsPage() {
           checked={state.draft.engine.thinking_enabled}
           onChange={(v) => updateEngine({ thinking_enabled: v })}
           label={state.draft.engine.thinking_enabled ? "Enabled" : "Disabled"}
-        />
-      </Section>
-
-      <Section
-        label="MCP servers"
-        hint="External tool servers launched via stdio. Engine connects on next launch."
-      >
-        <McpServersEditor
-          servers={state.draft.mcp.servers}
-          onChange={(servers) => updateMcp({ servers })}
         />
       </Section>
 
