@@ -41,6 +41,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # cpal pulls `alsa-sys` on Linux for the cross-platform audio
+      # backend; alsa-sys's build.rs runs pkg-config and fails the
+      # whole build when the dev headers are missing. The macOS dev
+      # box doesn't need this — CoreAudio is in the SDK — but the
+      # ubuntu runner is bare.
+      - name: Install ALSA dev headers (cpal Linux backend)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev
+
       # `rust-toolchain.toml` pins channel = stable. The action reads
       # it automatically; we just give it the components we need.
       - name: Install Rust toolchain
