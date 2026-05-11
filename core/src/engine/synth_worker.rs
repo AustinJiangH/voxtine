@@ -163,15 +163,13 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
     let synth_sink_rate = sink.sample_rate();
     let mut tts = tts;
     let synth_task = tokio::spawn(async move {
-        log::info!(
-            "tts: synth task online (sink rate {synth_sink_rate} Hz)"
-        );
+        log::info!("tts: synth task online (sink rate {synth_sink_rate} Hz)");
         while let Some(req) = synth_rx.recv().await {
             // Audio-producing request — Synthesize / Prerendered are
             // the only variants today, both carry a turn_id.
-            let turn_id = req.turn_id().expect(
-                "audio-producing SynthRequest must carry a turn_id",
-            );
+            let turn_id = req
+                .turn_id()
+                .expect("audio-producing SynthRequest must carry a turn_id");
             // Drop work queued before a barge-in.
             if synth_barge.generation() != turn_id {
                 log::debug!(
@@ -192,15 +190,10 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
             // Hand the receiver to playback BEFORE producing
             // any frames so playback is already awaiting.
             if let Err(e) = playback_tx
-                .send(PlaybackRequest {
-                    turn_id,
-                    frame_rx,
-                })
+                .send(PlaybackRequest { turn_id, frame_rx })
                 .await
             {
-                log::info!(
-                    "playback channel closed; synth task exiting: {e}"
-                );
+                log::info!("playback channel closed; synth task exiting: {e}");
                 break;
             }
 
@@ -387,9 +380,7 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                             turn_id: turn,
                             at: Instant::now().into(),
                         });
-                        log::info!(
-                            "tts/playback: speech ended turn_id={turn} (engine shutdown)"
-                        );
+                        log::info!("tts/playback: speech ended turn_id={turn} (engine shutdown)");
                     }
                     break;
                 }
@@ -535,9 +526,7 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                 if stream_amplitude {
                     amp_buf.extend_from_slice(&frame.samples);
                     while amp_buf.len() >= amplitude_window_samples {
-                        let drained: Vec<f32> = amp_buf
-                            .drain(..amplitude_window_samples)
-                            .collect();
+                        let drained: Vec<f32> = amp_buf.drain(..amplitude_window_samples).collect();
                         let (peak, rms) = window_peak_rms(&drained);
                         let _ = playback_broadcast.send(EngineEvent::TtsAmplitude {
                             turn_id: req.turn_id,
@@ -552,7 +541,9 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                         if amp_log_count % 50 == 0 {
                             log::info!(
                                 "tts/playback: amplitude turn={} peak={:.3} rms={:.3}",
-                                req.turn_id, peak, rms
+                                req.turn_id,
+                                peak,
+                                rms
                             );
                         }
                         amp_log_count = amp_log_count.wrapping_add(1);
@@ -570,9 +561,8 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                         // after the entire amplitude burst.
                         amp_windows_emitted += 1;
                         let pace_start = *amp_pace_start.get_or_insert_with(Instant::now);
-                        let target = std::time::Duration::from_millis(
-                            20 * amp_windows_emitted as u64,
-                        );
+                        let target =
+                            std::time::Duration::from_millis(20 * amp_windows_emitted as u64);
                         let elapsed = pace_start.elapsed();
                         if elapsed < target {
                             tokio::time::sleep(target - elapsed).await;
@@ -580,9 +570,7 @@ pub(crate) fn spawn<T: TtsProvider + Send + 'static>(
                     }
                 }
             }
-            if chunks_emitted > 0
-                && playback_barge.generation() == req.turn_id
-            {
+            if chunks_emitted > 0 && playback_barge.generation() == req.turn_id {
                 let _ = playback_broadcast.send(EngineEvent::TtsSentenceCompleted {
                     turn_id: req.turn_id,
                     at: Instant::now().into(),
@@ -647,7 +635,10 @@ mod amplitude_tests {
         }
         let (peak, rms) = window_peak_rms(&samples);
         assert!((peak - 1.0).abs() < 1e-3, "peak = {peak}");
-        assert!((rms - 0.7071).abs() < 1e-2, "rms = {rms}");
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-2,
+            "rms = {rms}"
+        );
     }
 
     #[test]

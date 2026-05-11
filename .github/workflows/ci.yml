@@ -1,0 +1,94 @@
+# Minimum-viable CI for the public-launch v0.1.
+#
+# What it covers:
+# - voxtine-core compiles + tests on its default feature set
+#   (`llm-mock` + `arch-whisper-onnx`). No native C/C++ deps so the
+#   build is fast and works on a clean GitHub runner without CMake /
+#   ggml / ANE-toolchain setup. Heavier feature sets (`arch-llama-cpp`,
+#   `arch-whisper-cpp`, `arch-chatterbox*`, `arch-qwen3-tts`, etc.)
+#   need C++ toolchains + GPU SDKs we don't want to install in CI for
+#   every PR — those land in a follow-up matrix job.
+# - The Tauri reference app type-checks (`tsc --noEmit`) so a broken
+#   TypeScript prop signature doesn't slip past review.
+# - cargo fmt + clippy on the default workspace surface. clippy stays
+#   at warn-level for now (no `-D warnings`) — first-pass lint cleanup
+#   lands as a separate housekeeping PR.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Allow manual trigger from the Actions tab for diagnosing flakes.
+  workflow_dispatch:
+
+# Cancel in-progress runs for the same branch when a new commit lands.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
+jobs:
+  rust:
+    name: rust — core (default features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      # `rust-toolchain.toml` pins channel = stable. The action reads
+      # it automatically; we just give it the components we need.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Restore cargo registry + target between runs. The cache key
+      # tracks Cargo.lock + the workflow file so a dep bump or CI
+      # change naturally invalidates.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+          shared-key: rust-default
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (default features)
+        run: cargo clippy -p voxtine-core --all-targets
+
+      - name: Build
+        run: cargo build -p voxtine-core
+
+      - name: Test
+        run: cargo test -p voxtine-core --lib
+
+  frontend:
+    name: frontend — type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
