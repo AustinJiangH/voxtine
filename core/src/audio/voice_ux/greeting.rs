@@ -91,9 +91,7 @@ impl GreetingConfig {
         S: Into<String>,
     {
         Self {
-            source: GreetingSource::TextVariants(
-                phrases.into_iter().map(|s| s.into()).collect(),
-            ),
+            source: GreetingSource::TextVariants(phrases.into_iter().map(|s| s.into()).collect()),
         }
     }
 
@@ -135,8 +133,7 @@ impl GreetingConfig {
             }
             GreetingSource::Text(_) => None,
             GreetingSource::TextVariants(v) => {
-                let live: Vec<&String> =
-                    v.iter().filter(|s| !s.trim().is_empty()).collect();
+                let live: Vec<&String> = v.iter().filter(|s| !s.trim().is_empty()).collect();
                 if live.is_empty() {
                     return None;
                 }

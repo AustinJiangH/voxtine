@@ -100,9 +100,7 @@ impl TtsProvider for TtsBackend {
 #[derive(Debug, Clone)]
 pub enum TtsSettings {
     /// Sine tone. No model; useful for smoke tests.
-    Sine {
-        sample_rate: u32,
-    },
+    Sine { sample_rate: u32 },
     /// Piper voice file. `model: None` falls back to
     /// [`ModelsSettings::tts_piper_voice`].
     #[cfg(feature = "arch-piper")]
@@ -243,9 +241,7 @@ impl TtsSettings {
         use crate::host::{QosClass, TargetRequest};
         use crate::host::{WorkloadKind, WorkloadPreference};
         match self {
-            TtsSettings::Sine { .. } => {
-                WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1)
-            }
+            TtsSettings::Sine { .. } => WorkloadPreference::pinned_cpu(WorkloadKind::Tts, 1),
             #[cfg(feature = "arch-piper")]
             TtsSettings::Piper { .. } => WorkloadPreference {
                 workload: WorkloadKind::Tts,
@@ -378,11 +374,7 @@ impl TtsSettings {
         }
     }
 
-    pub fn build(
-        &self,
-        resolver: &ModelResolver,
-        models: &ModelsSettings,
-    ) -> Result<TtsBackend> {
+    pub fn build(&self, resolver: &ModelResolver, models: &ModelsSettings) -> Result<TtsBackend> {
         #[cfg(not(any(
             feature = "arch-piper",
             feature = "arch-kokoro",
@@ -392,7 +384,9 @@ impl TtsSettings {
         )))]
         let _ = (resolver, models);
         match self {
-            TtsSettings::Sine { sample_rate } => Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate))),
+            TtsSettings::Sine { sample_rate } => {
+                Ok(TtsBackend::Sine(SineToneTts::new(*sample_rate)))
+            }
             #[cfg(feature = "arch-piper")]
             TtsSettings::Piper {
                 model,
@@ -401,7 +395,8 @@ impl TtsSettings {
                 noise_scale,
                 noise_w,
             } => {
-                let model_path = resolve_model_path(resolver, model.as_deref(), &models.tts_piper_voice)?;
+                let model_path =
+                    resolve_model_path(resolver, model.as_deref(), &models.tts_piper_voice)?;
                 let cfg = PiperConfig {
                     model_path,
                     speaker_id: None,
@@ -422,7 +417,8 @@ impl TtsSettings {
                 max_phrase_chars,
                 intra_op_threads,
             } => {
-                let model_path = resolve_model_path(resolver, model.as_deref(), &models.tts_kokoro)?;
+                let model_path =
+                    resolve_model_path(resolver, model.as_deref(), &models.tts_kokoro)?;
                 let voices_resolved = match voices_dir {
                     Some(d) => Some(resolver.resolve(&d.to_string_lossy())?),
                     None => None,
@@ -448,11 +444,8 @@ impl TtsSettings {
                 max_phrase_chars,
                 intra_op_threads,
             } => {
-                let model_dir = resolve_model_path(
-                    resolver,
-                    model_dir.as_deref(),
-                    &models.tts_chatterbox,
-                )?;
+                let model_dir =
+                    resolve_model_path(resolver, model_dir.as_deref(), &models.tts_chatterbox)?;
                 let voice = voice_reference.clone().ok_or_else(|| {
                     anyhow::anyhow!(
                         "TtsSettings::Chatterbox requires a voice_reference; \
@@ -480,11 +473,8 @@ impl TtsSettings {
                 max_phrase_chars,
                 intra_op_threads,
             } => {
-                let model_dir = resolve_model_path(
-                    resolver,
-                    model_dir.as_deref(),
-                    &models.tts_chatterbox_mtl,
-                )?;
+                let model_dir =
+                    resolve_model_path(resolver, model_dir.as_deref(), &models.tts_chatterbox_mtl)?;
                 let voice = voice_reference.clone().ok_or_else(|| {
                     anyhow::anyhow!(
                         "TtsSettings::ChatterboxMultilingual requires a voice_reference; \
@@ -515,11 +505,8 @@ impl TtsSettings {
                 max_phrase_chars,
                 intra_op_threads,
             } => {
-                let model_dir = resolve_model_path(
-                    resolver,
-                    model_dir.as_deref(),
-                    &models.tts_qwen3_tts,
-                )?;
+                let model_dir =
+                    resolve_model_path(resolver, model_dir.as_deref(), &models.tts_qwen3_tts)?;
                 let voice = voice_reference.clone().ok_or_else(|| {
                     anyhow::anyhow!(
                         "TtsSettings::Qwen3Tts requires a voice_reference; \
@@ -534,8 +521,7 @@ impl TtsSettings {
                     repetition_penalty: *repetition_penalty,
                     repetition_window:
                         crate::inference::architectures::qwen3_tts::DEFAULT_REPETITION_WINDOW,
-                    temperature:
-                        crate::inference::architectures::qwen3_tts::DEFAULT_TEMPERATURE,
+                    temperature: crate::inference::architectures::qwen3_tts::DEFAULT_TEMPERATURE,
                     top_p: crate::inference::architectures::qwen3_tts::DEFAULT_TOP_P,
                     top_k: crate::inference::architectures::qwen3_tts::DEFAULT_TOP_K,
                     seed: None,

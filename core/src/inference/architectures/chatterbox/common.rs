@@ -136,17 +136,7 @@ pub(crate) fn split_sentences(text: &str, max_chars: usize) -> Vec<&str> {
     let is_break = |c: char| {
         matches!(
             c,
-            '.' | '!'
-                | '?'
-                | ';'
-                | ':'
-                | ','
-                | '。'
-                | '！'
-                | '？'
-                | '；'
-                | '，'
-                | '、'
+            '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '，' | '、'
         )
     };
 
@@ -243,10 +233,7 @@ mod tests {
 
     #[test]
     fn punc_norm_collapses_whitespace_runs() {
-        assert_eq!(
-            punc_norm("hello   there   world"),
-            "Hello there world."
-        );
+        assert_eq!(punc_norm("hello   there   world"), "Hello there world.");
         assert_eq!(punc_norm("a\t\nb"), "A b.");
     }
 

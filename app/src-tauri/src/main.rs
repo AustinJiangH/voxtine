@@ -238,8 +238,7 @@ fn main() {
                                     | NSWindowStyleMask::Resizable;
                                 ns_window.setStyleMask(mask);
                                 ns_window.setTitlebarAppearsTransparent(true);
-                                ns_window
-                                    .setTitleVisibility(NSWindowTitleVisibility::Hidden);
+                                ns_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
                                 ns_window.setHasShadow(true);
                                 ns_window.setOpaque(false);
                                 ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -247,12 +246,9 @@ fn main() {
                         }
                     }
 
-                    if let Err(e) = apply_vibrancy(
-                        &window,
-                        NSVisualEffectMaterial::Menu,
-                        None,
-                        Some(10.0),
-                    ) {
+                    if let Err(e) =
+                        apply_vibrancy(&window, NSVisualEffectMaterial::Menu, None, Some(10.0))
+                    {
                         log::warn!("apply_vibrancy (macOS) failed: {e}");
                     }
                 }

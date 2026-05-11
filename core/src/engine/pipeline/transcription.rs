@@ -450,8 +450,7 @@ where
                     })
                     .await?;
 
-                let speech_started_at =
-                    self.speech_started_at.unwrap_or(speech_ended_at);
+                let speech_started_at = self.speech_started_at.unwrap_or(speech_ended_at);
 
                 let request_id = self.next_request_id();
                 self.pending_final = Some(PendingFinal {
@@ -498,10 +497,7 @@ where
     /// the per-mode pipeline can act on (LLM launch / speculation
     /// commit on finals; Brain launch on finals; partial-stability
     /// tracking on partials).
-    pub(crate) async fn handle_stt_result(
-        &mut self,
-        result: SttResult,
-    ) -> Result<SttOutcome> {
+    pub(crate) async fn handle_stt_result(&mut self, result: SttResult) -> Result<SttOutcome> {
         if result.is_final {
             // Late or duplicated finals (request_id mismatch) drop on
             // the floor — only the most recent SpeechEnded has a
@@ -748,7 +744,10 @@ mod tests {
         let outcome = io.handle_audio_frame(frame(), &cmd_tx).await.unwrap();
         match outcome {
             AudioOutcome::SpeechStarted { was_responding } => {
-                assert!(was_responding, "transcription must report the in-flight flag");
+                assert!(
+                    was_responding,
+                    "transcription must report the in-flight flag"
+                );
             }
             other => panic!("expected SpeechStarted, got {other:?}"),
         }

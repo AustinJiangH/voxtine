@@ -123,9 +123,7 @@ fn main() -> Result<()> {
     // tearing down the stream.
     let pending = handle.pending_samples();
     let drain_ms = (pending as u64 * 1000 / handle.sample_rate() as u64) + 500;
-    eprintln!(
-        "queued; draining {pending} samples (~{drain_ms} ms) before exit..."
-    );
+    eprintln!("queued; draining {pending} samples (~{drain_ms} ms) before exit...");
     std::thread::sleep(Duration::from_millis(drain_ms));
     Ok(())
 }

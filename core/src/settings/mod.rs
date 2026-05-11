@@ -308,7 +308,9 @@ mod tests {
         // step panics or returns Err, this test fails. The disjoint-
         // core property is already verified in
         // runtime::allocator::tests.
-        let _builder = s.build_direct().expect("build_direct should succeed for mocks");
+        let _builder = s
+            .build_direct()
+            .expect("build_direct should succeed for mocks");
     }
 
     #[test]

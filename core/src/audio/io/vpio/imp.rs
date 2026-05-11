@@ -97,8 +97,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_avf_audio::{
-    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioNodeCompletionHandler,
-    AVAudioPCMBuffer, AVAudioPlayerNode, AVAudioTime,
+    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioNodeCompletionHandler, AVAudioPCMBuffer,
+    AVAudioPlayerNode, AVAudioTime,
 };
 use objc2_foundation::NSError;
 use tokio::sync::mpsc;
@@ -482,12 +482,9 @@ impl AudioSource for VpioAudioSource {
                 self.state.voice_io_rate,
                 self.state.input_channels,
             );
-            self.state.input_node.installTapOnBus_bufferSize_format_block(
-                0,
-                4096,
-                None,
-                block_ptr,
-            );
+            self.state
+                .input_node
+                .installTapOnBus_bufferSize_format_block(0, 4096, None, block_ptr);
             // Mark the tap as installed BEFORE attempting to start
             // the engine. AVAudioEngine rejects a second tap on the
             // same bus with an NSException that crosses the FFI
@@ -577,9 +574,7 @@ impl VpioPlaybackHandle {
                 &self.state.player_format,
                 frame_count,
             )
-            .ok_or_else(|| {
-                anyhow!("AVAudioPCMBuffer init failed (frames={})", frame_count)
-            })?;
+            .ok_or_else(|| anyhow!("AVAudioPCMBuffer init failed (frames={})", frame_count))?;
             buffer.setFrameLength(frame_count);
 
             let channel_data = buffer.floatChannelData();

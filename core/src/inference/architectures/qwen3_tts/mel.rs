@@ -310,10 +310,7 @@ mod tests {
         // Each row has at least one non-zero entry.
         for m in 0..N_MELS {
             let row = &bank[m * n_bins..(m + 1) * n_bins];
-            assert!(
-                row.iter().any(|&v| v > 0.0),
-                "mel row {m} is all zeros"
-            );
+            assert!(row.iter().any(|&v| v > 0.0), "mel row {m} is all zeros");
         }
     }
 

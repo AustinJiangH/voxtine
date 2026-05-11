@@ -285,8 +285,7 @@ impl VadEngine {
         full_input.extend_from_slice(chunk);
 
         // 2. Save the new context BEFORE handing the buffer to ORT.
-        self.context
-            .copy_from_slice(&full_input[total_n - ctx_n..]);
+        self.context.copy_from_slice(&full_input[total_n - ctx_n..]);
 
         // 3. Run the model.
         let input_tensor = Tensor::from_array(([1_i64, total_n as i64], full_input))
@@ -315,8 +314,7 @@ impl VadEngine {
     }
 
     fn frame_duration_ms(&self) -> u32 {
-        (silero_chunk_samples(self.config.sample_rate) as u32 * 1000)
-            / self.config.sample_rate
+        (silero_chunk_samples(self.config.sample_rate) as u32 * 1000) / self.config.sample_rate
     }
 
     fn update_state(&mut self, prob: f32) -> VadState {
@@ -427,8 +425,7 @@ impl VadProvider for VadEngine {
         self.pending.extend_from_slice(&frame.samples);
 
         let chunk_n = silero_chunk_samples(self.config.sample_rate);
-        let reset_after_samples =
-            u64::from(self.config.sample_rate) * PERIODIC_RESET_AUDIO_SECS;
+        let reset_after_samples = u64::from(self.config.sample_rate) * PERIODIC_RESET_AUDIO_SECS;
         let mut produced_decision = false;
         while self.pending.len() >= chunk_n {
             let chunk: Vec<f32> = self.pending.drain(..chunk_n).collect();
@@ -445,8 +442,7 @@ impl VadProvider for VadEngine {
             // (One frame after reset starts with zero v5 context so its
             // prob is slightly depressed; that's fine — it's the same
             // tradeoff pipecat lives with, and the next frame recovers.)
-            self.samples_since_reset =
-                self.samples_since_reset.saturating_add(chunk_n as u64);
+            self.samples_since_reset = self.samples_since_reset.saturating_add(chunk_n as u64);
             if self.samples_since_reset >= reset_after_samples {
                 tracing::debug!(
                     state = ?self.state,
@@ -517,8 +513,7 @@ mod tests {
     }
     impl VadEngineNoSession {
         fn frame_ms(&self) -> u32 {
-            (silero_chunk_samples(self.config.sample_rate) as u32 * 1000)
-                / self.config.sample_rate
+            (silero_chunk_samples(self.config.sample_rate) as u32 * 1000) / self.config.sample_rate
         }
         fn update(&mut self, prob: f32) -> VadState {
             let frame_ms = self.frame_ms();
@@ -637,7 +632,10 @@ mod tests {
         assert_eq!(expected_8k, 40_000);
         // Should be sub-chunk-aligned at both rates:
         assert_eq!(expected % silero_chunk_samples(16_000) as u64, 80_000 % 512);
-        assert_eq!(expected_8k % silero_chunk_samples(8_000) as u64, 40_000 % 256);
+        assert_eq!(
+            expected_8k % silero_chunk_samples(8_000) as u64,
+            40_000 % 256
+        );
     }
 
     /// Validates the ONNX model contract our `score_frame` relies on:
@@ -651,9 +649,9 @@ mod tests {
     /// so CI without the model checked out still passes.
     #[test]
     fn silero_onnx_io_contract() {
-        let model_path = std::env::var("VOXTINE_VAD_MODEL").ok().unwrap_or_else(|| {
-            "models/silero-vad/silero_vad.onnx".to_string()
-        });
+        let model_path = std::env::var("VOXTINE_VAD_MODEL")
+            .ok()
+            .unwrap_or_else(|| "models/silero-vad/silero_vad.onnx".to_string());
         if !std::path::Path::new(&model_path).is_file() {
             eprintln!("skipping silero_onnx_io_contract: model not present at {model_path}");
             return;
@@ -708,9 +706,9 @@ mod tests {
     /// Skipped if the model file isn't present.
     #[test]
     fn reset_states_unsticks_lstm_after_speech_warmup() {
-        let model_path = std::env::var("VOXTINE_VAD_MODEL").ok().unwrap_or_else(|| {
-            "models/silero-vad/silero_vad.onnx".to_string()
-        });
+        let model_path = std::env::var("VOXTINE_VAD_MODEL")
+            .ok()
+            .unwrap_or_else(|| "models/silero-vad/silero_vad.onnx".to_string());
         if !std::path::Path::new(&model_path).is_file() {
             eprintln!("skipping reset_states_unsticks_lstm_after_speech_warmup: model not present");
             return;

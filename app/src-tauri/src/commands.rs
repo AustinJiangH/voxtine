@@ -216,8 +216,7 @@ pub async fn download_model_assets<R: tauri::Runtime>(
 #[tauri::command]
 pub fn open_models_dir() -> Result<(), String> {
     let root = settings::default_models_root();
-    std::fs::create_dir_all(&root)
-        .map_err(|e| format!("creating model cache dir: {e}"))?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("creating model cache dir: {e}"))?;
     #[cfg(target_os = "macos")]
     std::process::Command::new("open")
         .arg(&root)
@@ -258,8 +257,7 @@ pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, S
             touched_parents.insert(parent.to_path_buf());
         }
         if path.is_file() {
-            std::fs::remove_file(&path)
-                .map_err(|e| format!("deleting {}: {e}", asset.path))?;
+            std::fs::remove_file(&path).map_err(|e| format!("deleting {}: {e}", asset.path))?;
         }
         // Zip-bundle assets: the on-disk artifact is the extracted
         // directory (zip itself is removed post-extract). Strip the
@@ -267,9 +265,8 @@ pub fn delete_model_assets(asset_ids: Vec<String>) -> Result<ModelCacheStatus, S
         if asset.path.ends_with(".zip") {
             let unpacked = root.join(asset.path.trim_end_matches(".zip"));
             if unpacked.is_dir() {
-                std::fs::remove_dir_all(&unpacked).map_err(|e| {
-                    format!("deleting unpacked bundle {unpacked:?}: {e}")
-                })?;
+                std::fs::remove_dir_all(&unpacked)
+                    .map_err(|e| format!("deleting unpacked bundle {unpacked:?}: {e}"))?;
             }
         }
     }
@@ -514,10 +511,9 @@ fn extract_zip_in_place(zip_path: &std::path::Path) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("canonicalize parent {parent:?}: {e}"))?;
 
-    let file = std::fs::File::open(zip_path)
-        .map_err(|e| format!("open zip {zip_path:?}: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("read zip archive {zip_path:?}: {e}"))?;
+    let file = std::fs::File::open(zip_path).map_err(|e| format!("open zip {zip_path:?}: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("read zip archive {zip_path:?}: {e}"))?;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -532,21 +528,21 @@ fn extract_zip_in_place(zip_path: &std::path::Path) -> Result<(), String> {
         // Zip-slip guard: ensure the resolved path stays under the
         // parent. We can't `canonicalize()` non-existent paths, so
         // walk the components and reject any `..`.
-        if rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        if rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err(format!("zip entry escapes destination: {rel:?}"));
         }
         // Also verify the joined path's prefix (after canonicalising
         // the existing parent) — belt and suspenders for symlinked
         // parents.
-        if !out_path.starts_with(&canonical_parent)
-            && !out_path.starts_with(&parent)
-        {
+        if !out_path.starts_with(&canonical_parent) && !out_path.starts_with(&parent) {
             return Err(format!("zip entry outside destination: {out_path:?}"));
         }
 
         if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| format!("mkdir {out_path:?}: {e}"))?;
+            std::fs::create_dir_all(&out_path).map_err(|e| format!("mkdir {out_path:?}: {e}"))?;
         } else {
             if let Some(parent_dir) = out_path.parent() {
                 std::fs::create_dir_all(parent_dir)
@@ -766,10 +762,7 @@ pub fn activate_voice(
 /// engines, where the user's previously-picked voice should
 /// persist as the active one.
 #[tauri::command]
-pub fn activate_engine(
-    tts_engine: settings::TtsEngine,
-    clear_voice: bool,
-) -> Result<(), String> {
+pub fn activate_engine(tts_engine: settings::TtsEngine, clear_voice: bool) -> Result<(), String> {
     settings::modify(|s| {
         s.models.tts_engine = tts_engine;
         if clear_voice {

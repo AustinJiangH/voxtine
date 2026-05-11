@@ -141,8 +141,7 @@ impl RmcpClient {
         let transport = TokioChildProcess::new(command)
             .map_err(|e| McpError::Transport(format!("spawn {:?}: {e}", stdio.command)))?;
 
-        ()
-            .serve(transport)
+        ().serve(transport)
             .await
             .map_err(|e| McpError::Transport(format!("rmcp handshake: {e}")))
     }
@@ -150,9 +149,7 @@ impl RmcpClient {
 
 /// Pull the server's tool list and translate to our `McpToolDef`
 /// shape. Separated out so `connect` and `refresh_tools` share it.
-async fn list_tools(
-    service: &RunningService<RoleClient, ()>,
-) -> Result<Vec<McpToolDef>, McpError> {
+async fn list_tools(service: &RunningService<RoleClient, ()>) -> Result<Vec<McpToolDef>, McpError> {
     let tools = service
         .list_all_tools()
         .await
@@ -161,8 +158,8 @@ async fn list_tools(
     Ok(tools
         .into_iter()
         .map(|t| {
-            let parameters_schema = serde_json::to_string(&t.input_schema)
-                .unwrap_or_else(|_| "{}".to_string());
+            let parameters_schema =
+                serde_json::to_string(&t.input_schema).unwrap_or_else(|_| "{}".to_string());
             // Annotations: rmcp's Tool struct exposes them via
             // `annotations` (Option<ToolAnnotations>). Translate the
             // bool hints — missing fields default to false which is
@@ -195,10 +192,7 @@ impl McpClient for RmcpClient {
     }
 
     fn tools(&self) -> Vec<McpToolDef> {
-        self.tools
-            .read()
-            .expect("tools RwLock poisoned")
-            .clone()
+        self.tools.read().expect("tools RwLock poisoned").clone()
     }
 
     async fn refresh_tools(&self) -> Result<Vec<McpToolDef>, McpError> {
@@ -228,9 +222,7 @@ impl McpClient for RmcpClient {
         // of `tool_defs()` — so the LLM shouldn't know about it. But
         // a drifting model or an exposed-name prefix mismatch could
         // conceivably reach here with an unlisted name.
-        if !self.enabled_tools.is_empty()
-            && !self.enabled_tools.iter().any(|n| n == name)
-        {
+        if !self.enabled_tools.is_empty() && !self.enabled_tools.iter().any(|n| n == name) {
             return Err(McpError::ToolNotFound {
                 name: format!("{} (not in enabled_tools whitelist)", name),
             });
@@ -388,7 +380,11 @@ mod tests {
         let whitelist = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let out = apply_whitelist(tools, &whitelist);
         let names: Vec<&str> = out.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["c", "a", "b"], "whitelist filtering should NOT reorder");
+        assert_eq!(
+            names,
+            vec!["c", "a", "b"],
+            "whitelist filtering should NOT reorder"
+        );
     }
 
     #[test]

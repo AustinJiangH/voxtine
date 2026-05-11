@@ -1,10 +1,10 @@
 use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::VadProvider;
-use crate::engine::pipeline::transcription::{AudioOutcome, Transcription, SttOutcome};
+use crate::engine::pipeline::transcription::{AudioOutcome, SttOutcome, Transcription};
+use crate::inference::traits::SttProvider;
 use crate::inference::traits::{
     FinishReason, GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams, ToolCall,
 };
-use crate::inference::traits::SttProvider;
 use crate::inference::workers::stt::{SttCommand, SttResult};
 use crate::media::AudioFrame;
 use anyhow::Result;
@@ -367,10 +367,7 @@ where
     /// no way to dispatch tool calls and any the LLM emits just
     /// surface on the event stream without execution.
     #[cfg(feature = "mcp")]
-    pub fn with_mcp_dispatcher(
-        mut self,
-        dispatcher: Arc<crate::mcp::McpToolDispatcher>,
-    ) -> Self {
+    pub fn with_mcp_dispatcher(mut self, dispatcher: Arc<crate::mcp::McpToolDispatcher>) -> Self {
         self.mcp_dispatcher = Some(dispatcher);
         self
     }
@@ -590,7 +587,11 @@ where
             return Ok(());
         }
 
-        match self.transcription.handle_audio_frame(frame, stt_cmd_tx).await? {
+        match self
+            .transcription
+            .handle_audio_frame(frame, stt_cmd_tx)
+            .await?
+        {
             AudioOutcome::None | AudioOutcome::SpeechEnded { .. } => Ok(()),
             AudioOutcome::SpeechStarted { was_responding } => {
                 // Direct-mode-specific state reset on a fresh speech
@@ -737,7 +738,10 @@ where
     }
 
     async fn start_speculation(&mut self, text: String) -> Result<()> {
-        let speech_started_at = self.transcription.speech_started_at().unwrap_or_else(Instant::now);
+        let speech_started_at = self
+            .transcription
+            .speech_started_at()
+            .unwrap_or_else(Instant::now);
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let commit_flag = Arc::new(AtomicBool::new(false));
@@ -774,7 +778,9 @@ where
         // Speculation has launched the LLM — mark the response in
         // flight so the next SpeechStarted is identifiable as a real
         // interruption. Cleared by the spec forwarder at exit.
-        self.transcription.bot_response_in_flight().store(true, Ordering::Release);
+        self.transcription
+            .bot_response_in_flight()
+            .store(true, Ordering::Release);
 
         let controller = self.transcription.barge_in();
         spawn_speculation_forwarder(SpeculationForwarderArgs {
@@ -937,7 +943,10 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                     return;
                 }
                 let pipe_event = match event {
-                    LlmEvent::PromptProcessed { reused_tokens, new_tokens } => {
+                    LlmEvent::PromptProcessed {
+                        reused_tokens,
+                        new_tokens,
+                    } => {
                         // Sum across continuations; see comment at the
                         // accumulator declaration.
                         *prompt_tokens_reused.get_or_insert(0) += reused_tokens;
@@ -1086,8 +1095,7 @@ async fn spawn_normal_llm_run<L: LlmProvider + Send + 'static>(
                         // ToolCall-without-dispatch) leaves history
                         // untouched — the turn didn't really produce a
                         // reply, so the next turn shouldn't see one.
-                        if matches!(reason, FinishReason::EndOfStream | FinishReason::MaxTokens)
-                        {
+                        if matches!(reason, FinishReason::EndOfStream | FinishReason::MaxTokens) {
                             // Push the final assistant segment if any
                             // text accumulated since the last tool
                             // dispatch (or the whole turn if there was
@@ -1631,7 +1639,11 @@ async fn commit_and_drain(
     // events (and capture metadata below); we DON'T re-append tokens.
     let assistant_text = assistant_text_so_far;
     for ev in drained {
-        if let LlmEvent::PromptProcessed { reused_tokens, new_tokens } = &ev {
+        if let LlmEvent::PromptProcessed {
+            reused_tokens,
+            new_tokens,
+        } = &ev
+        {
             *prompt_token_slot.lock().unwrap() = Some((*reused_tokens, *new_tokens));
             continue;
         }
@@ -1988,9 +2000,7 @@ mod tests {
         let mut saw_started = false;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
         while !saw_started && tokio::time::Instant::now() < deadline {
-            if let Ok(Some(ev)) =
-                tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
-            {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
                 if matches!(ev, PipelineEvent::SpeechStarted { .. }) {
                     saw_started = true;
                 }
@@ -2112,7 +2122,8 @@ mod tests {
     {
         let vad_handle = pipeline.transcription.vad_handle();
         let (audio_tx, audio_rx) = mpsc::channel::<AudioFrame>(64);
-        let pump = tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok().unwrap_or(()) });
+        let pump =
+            tokio::spawn(async move { pipeline.run_loop(audio_rx).await.ok().unwrap_or(()) });
         (vad_handle, audio_tx, pump)
     }
 
@@ -2577,8 +2588,8 @@ mod tests {
             next: Arc::new(AtomicUsize::new(0)),
         };
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
-        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
-            .with_speculation(false);
+        let pipeline =
+            Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx).with_speculation(false);
         let (vad_handle, audio_tx, pump) = drive(pipeline);
 
         drive_one_turn(&vad_handle, &audio_tx, &mut rx).await;
@@ -2594,7 +2605,10 @@ mod tests {
 
         // Turn 1: just the new user message.
         assert_eq!(captured[0].messages.len(), 1);
-        assert_eq!(captured[0].messages[0].role, crate::inference::traits::Role::User);
+        assert_eq!(
+            captured[0].messages[0].role,
+            crate::inference::traits::Role::User
+        );
         assert_eq!(captured[0].messages[0].content, "hello");
 
         // Turn 2: prior user + prior assistant + new user.
@@ -2608,14 +2622,20 @@ mod tests {
                 .map(|m| (m.role, m.content.clone()))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(captured[1].messages[0].role, crate::inference::traits::Role::User);
+        assert_eq!(
+            captured[1].messages[0].role,
+            crate::inference::traits::Role::User
+        );
         assert_eq!(captured[1].messages[0].content, "hello");
         assert_eq!(
             captured[1].messages[1].role,
             crate::inference::traits::Role::Assistant
         );
         assert_eq!(captured[1].messages[1].content, "reply-A");
-        assert_eq!(captured[1].messages[2].role, crate::inference::traits::Role::User);
+        assert_eq!(
+            captured[1].messages[2].role,
+            crate::inference::traits::Role::User
+        );
         assert_eq!(captured[1].messages[2].content, "follow up");
 
         drop(audio_tx);
@@ -2665,19 +2685,11 @@ mod tests {
         let requests: Arc<StdMutex<Vec<GenerationRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let llm = CapturingLlm {
             requests: requests.clone(),
-            replies: Arc::new(StdMutex::new(vec![
-                "r1".into(),
-                "r2".into(),
-                "r3".into(),
-            ])),
+            replies: Arc::new(StdMutex::new(vec!["r1".into(), "r2".into(), "r3".into()])),
             next: Arc::new(AtomicUsize::new(0)),
         };
         let stt = SequenceStt {
-            transcripts: Arc::new(StdMutex::new(vec![
-                "u1".into(),
-                "u2".into(),
-                "u3".into(),
-            ])),
+            transcripts: Arc::new(StdMutex::new(vec!["u1".into(), "u2".into(), "u3".into()])),
             next: Arc::new(AtomicUsize::new(0)),
         };
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(128);
@@ -2824,7 +2836,6 @@ mod tests {
         assert_eq!(history.lock().unwrap().len(), 10);
     }
 
-
     /// Default `Pipeline::new` reports zero history before any turn
     /// runs, then increments by 2 after a clean turn (user + assistant).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2839,8 +2850,8 @@ mod tests {
             next: Arc::new(AtomicUsize::new(0)),
         };
         let (tx, mut rx) = mpsc::channel::<PipelineEvent>(64);
-        let pipeline = Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx)
-            .with_speculation(false);
+        let pipeline =
+            Pipeline::new(ToggleMockVad { is_speech: false }, stt, llm, tx).with_speculation(false);
         // Capture the history Arc BEFORE moving the pipeline into the
         // background task — Pipeline doesn't expose history after
         // run_loop consumes it.

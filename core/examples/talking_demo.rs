@@ -391,7 +391,8 @@ fn choose_tts(kokoro_model: &Path, piper_voice: &Path) -> TtsSettings {
             voice: kokoro_voice,
             speed: 1.0,
             british_english: false,
-            max_phrase_chars: voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+            max_phrase_chars:
+                voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
             intra_op_threads: None,
         };
     }
@@ -503,13 +504,21 @@ async fn main() -> Result<()> {
         // Same story as Chatterbox: not produced by `choose_tts`
         // today, but listed so the match stays exhaustive.
         #[cfg(feature = "arch-chatterbox-mtl")]
-        TtsSettings::ChatterboxMultilingual { model_dir, language, .. } => {
+        TtsSettings::ChatterboxMultilingual {
+            model_dir,
+            language,
+            ..
+        } => {
             eprintln!("  TTS:  Chatterbox-Multilingual @ {model_dir:?} (lang={language:?})");
         }
         // Same story as Chatterbox: not produced by `choose_tts`
         // today, but listed so the match stays exhaustive.
         #[cfg(feature = "arch-qwen3-tts")]
-        TtsSettings::Qwen3Tts { model_dir, language, .. } => {
+        TtsSettings::Qwen3Tts {
+            model_dir,
+            language,
+            ..
+        } => {
             eprintln!("  TTS:  Qwen3-TTS @ {model_dir:?} (lang={language:?})");
         }
     }
@@ -603,7 +612,12 @@ async fn main() -> Result<()> {
     let builder = {
         use voxtine_core::audio::FillerConfig;
         let filler = match env::var("VOXTINE_DEMO_FILLER") {
-            Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "disabled" | "no") => {
+            Ok(v)
+                if matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false" | "disabled" | "no"
+                ) =>
+            {
                 eprintln!("  filler: disabled");
                 FillerConfig::default()
             }
@@ -646,12 +660,13 @@ async fn main() -> Result<()> {
             use voxtine_core::settings::{McpServerSettings, McpSettings};
             eprintln!("  MCP:  filesystem @ {fs_root:?} (via npx @modelcontextprotocol/server-filesystem)");
             let mcp_settings = McpSettings {
-                servers: vec![McpServerSettings::stdio("filesystem", npx_command())
-                    .with_args([
+                servers: vec![
+                    McpServerSettings::stdio("filesystem", npx_command()).with_args([
                         "-y",
                         "@modelcontextprotocol/server-filesystem",
                         fs_root.as_str(),
-                    ])],
+                    ]),
+                ],
             };
             match mcp_settings.build_registry().await {
                 Ok(Some(registry)) => {

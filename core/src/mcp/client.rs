@@ -93,11 +93,8 @@ pub trait McpClient: Send + Sync {
     /// raw JSON string the LLM emitted (already validated as parseable
     /// by the tool-call parser; not validated against the tool's
     /// schema — the server does that).
-    async fn call_tool(
-        &self,
-        name: &str,
-        arguments_json: &str,
-    ) -> Result<ToolCallOutput, McpError>;
+    async fn call_tool(&self, name: &str, arguments_json: &str)
+        -> Result<ToolCallOutput, McpError>;
 
     /// Best-effort graceful shutdown. Called when the engine is
     /// dropped. Implementations should be idempotent and never panic.

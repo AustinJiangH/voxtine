@@ -13,16 +13,16 @@ use crate::audio::{
     AudioDriverConfig, AudioSink, AudioSource, BargeInController, CpalAudioSource,
     CpalPlaybackSink, Flushable, PlaybackConfig, ResamplingAudioSource,
 };
-use crate::media::AudioFrame;
+use crate::engine::event_router;
+use crate::engine::pipeline::direct::{
+    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent,
+};
+use crate::engine::synth_worker::{self, SynthRequest};
 use crate::event::EngineEvent;
 use crate::inference::traits::LlmProvider;
 use crate::inference::traits::SttProvider;
 use crate::inference::traits::TtsProvider;
-use crate::engine::pipeline::direct::{
-    ConversationCommand, ConversationCommandSender, Pipeline, PipelineEvent,
-};
-use crate::engine::event_router;
-use crate::engine::synth_worker::{self, SynthRequest};
+use crate::media::AudioFrame;
 use anyhow::{anyhow, Result};
 use std::any::Any;
 use std::sync::Arc;
@@ -275,10 +275,7 @@ where
     /// Feature-gated on `mcp`. Without the feature the method doesn't
     /// exist; build a registry under the feature flag.
     #[cfg(feature = "mcp")]
-    pub fn with_mcp_registry(
-        mut self,
-        registry: Arc<crate::mcp::McpServerRegistry>,
-    ) -> Self {
+    pub fn with_mcp_registry(mut self, registry: Arc<crate::mcp::McpServerRegistry>) -> Self {
         self.mcp_registry = Some(registry);
         self
     }
@@ -537,7 +534,10 @@ where
         let composed_prompt = compose_system_prompt(
             self.system_prompt.as_deref(),
             #[cfg(feature = "mcp")]
-            mcp_dispatcher.as_ref().map(|d| d.has_tools()).unwrap_or(false),
+            mcp_dispatcher
+                .as_ref()
+                .map(|d| d.has_tools())
+                .unwrap_or(false),
             #[cfg(not(feature = "mcp"))]
             false,
         );
@@ -576,9 +576,7 @@ where
                 // will hit.
                 enable_thinking: self.enable_thinking,
             };
-            log::info!(
-                "engine: priming LLM cache (10–30s on cold cache for a 4B model)"
-            );
+            log::info!("engine: priming LLM cache (10–30s on cold cache for a 4B model)");
             let started = Instant::now();
             if let Err(e) = self.llm.prime(prime_request) {
                 log::warn!(
@@ -613,7 +611,9 @@ where
         // Lifecycle: announce the engine is up. We send before the
         // tasks start so a subscriber attached *after* run() returns
         // still observes the right state via the subsequent events.
-        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
+        let _ = broadcast_tx.send(EngineEvent::EngineStarted {
+            at: Instant::now().into(),
+        });
 
         // --- Voice-UX wiring ---------------------------------------
         // Filler pre-render + greeting pre-render BOTH need `&mut
@@ -922,12 +922,7 @@ impl RunningEngine {
                 // skipping TTS. Cache miss (AudioFile / Custom, or a
                 // text the cache doesn't know) → fall back to live
                 // synthesis on the same worker.
-                let req = match self
-                    .core
-                    .greeting_audio
-                    .iter()
-                    .find(|(t, _)| t == &text)
-                {
+                let req = match self.core.greeting_audio.iter().find(|(t, _)| t == &text) {
                     Some((_, frames)) => SynthRequest::Prerendered {
                         frames: frames.clone(),
                         turn_id,
@@ -936,9 +931,7 @@ impl RunningEngine {
                     None => SynthRequest::Synthesize { text, turn_id },
                 };
                 if let Err(e) = synth_tx.send(req).await {
-                    tracing::warn!(
-                        "engine: greeting dispatch failed — synth worker closed: {e}"
-                    );
+                    tracing::warn!("engine: greeting dispatch failed — synth worker closed: {e}");
                 }
             }
             crate::audio::voice_ux::greeting::ResolvedGreeting::AudioFile(path) => {
@@ -1039,10 +1032,9 @@ impl RunningEngine {
     /// Await the pipeline task until the audio channel closes.
     pub async fn wait(self) -> Result<()> {
         let pipeline_result = self.core.pipeline_task.await;
-        let _ = self
-            .core
-            .event_broadcast
-            .send(EngineEvent::EngineStopped { at: Instant::now().into() });
+        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
+            at: Instant::now().into(),
+        });
         self.core.event_task.abort();
         self.core.synth_task.abort();
         self.core.playback_task.abort();
@@ -1089,10 +1081,9 @@ impl RunningEngine {
     /// owned are gone — the next engine can build cleanly.
     pub async fn shutdown(mut self) -> Result<()> {
         self.core.source.stop()?;
-        let _ = self
-            .core
-            .event_broadcast
-            .send(EngineEvent::EngineStopped { at: Instant::now().into() });
+        let _ = self.core.event_broadcast.send(EngineEvent::EngineStopped {
+            at: Instant::now().into(),
+        });
         self.core.pipeline_task.abort();
         let _ = self.core.pipeline_task.await;
         self.core.event_task.abort();
@@ -1130,9 +1121,9 @@ mod tests {
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
     use crate::engine::pipeline::direct::TurnMetrics;
     use crate::engine::ProcessorCtx;
+    use crate::inference::traits::{ChunkedSineTts, SineToneTts};
     use crate::inference::traits::{LlmEvent, LlmProvider};
     use crate::inference::traits::{SttProvider, Transcript};
-    use crate::inference::traits::{ChunkedSineTts, SineToneTts};
     use crate::media::{AudioFrame, TokenFrame};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex as StdMutex;
@@ -1404,7 +1395,6 @@ mod tests {
 
         engine.shutdown().await.expect("clean shutdown");
     }
-
 
     #[tokio::test(flavor = "current_thread")]
     async fn speech_probability_events_reach_subscribers() {
@@ -1794,7 +1784,10 @@ mod tests {
             !saw_voice,
             "no LLM/turn events should surface for an inject made while inactive"
         );
-        assert!(sink.frames().is_empty(), "no TTS audio should reach the sink");
+        assert!(
+            sink.frames().is_empty(),
+            "no TTS audio should reach the sink"
+        );
 
         engine.shutdown().await.expect("clean shutdown");
     }
@@ -1854,7 +1847,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!sink.frames().is_empty(), "speak_text audio never reached the sink");
+        assert!(
+            !sink.frames().is_empty(),
+            "speak_text audio never reached the sink"
+        );
 
         engine.shutdown().await.expect("clean shutdown");
     }
@@ -1910,7 +1906,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!sink.frames().is_empty(), "TTS audio never reached the sink after inject");
+        assert!(
+            !sink.frames().is_empty(),
+            "TTS audio never reached the sink after inject"
+        );
 
         engine.shutdown().await.expect("clean shutdown");
     }

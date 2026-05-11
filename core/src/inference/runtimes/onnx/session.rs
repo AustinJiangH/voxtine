@@ -116,8 +116,8 @@ pub(crate) fn build_session_with_coreml(
     coreml: &CoreMlOptions,
     arch: &'static str,
 ) -> Result<Session> {
-    use ort::ep::CoreML;
     use ort::ep::coreml::{ComputeUnits, ModelFormat, SpecializationStrategy};
+    use ort::ep::CoreML;
 
     // Ensure the cache directory exists; CoreML writes the compiled
     // .mlmodelc bundles into it.
@@ -227,8 +227,14 @@ mod tests {
         let res = build_session(Path::new("does-not-exist.onnx"), None, "TestArch");
         assert!(res.is_err());
         let err = format!("{:#}", res.unwrap_err());
-        assert!(err.contains("TestArch"), "error should carry arch label: {err}");
-        assert!(err.contains("does-not-exist.onnx"), "error should carry path: {err}");
+        assert!(
+            err.contains("TestArch"),
+            "error should carry arch label: {err}"
+        );
+        assert!(
+            err.contains("does-not-exist.onnx"),
+            "error should carry path: {err}"
+        );
     }
 
     #[test]

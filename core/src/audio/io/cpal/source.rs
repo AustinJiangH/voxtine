@@ -45,10 +45,7 @@ impl CpalAudioSource {
     /// device if no match is found (with a warning). Useful for
     /// overriding Windows's default pick when its DSP is interfering
     /// with barge-in.
-    pub fn new_with_name(
-        config: AudioDriverConfig,
-        name_substring: Option<&str>,
-    ) -> Result<Self> {
+    pub fn new_with_name(config: AudioDriverConfig, name_substring: Option<&str>) -> Result<Self> {
         let host = cpal::default_host();
 
         // Enumerate every input device up front so the log shows what
@@ -223,7 +220,10 @@ fn downmix_to_mono<S: Copy, F: Fn(S) -> f32>(
     to_f32: F,
 ) -> Vec<f32> {
     if channels <= 1 {
-        return data.iter().map(|&s| (to_f32(s) * gain).clamp(-1.0, 1.0)).collect();
+        return data
+            .iter()
+            .map(|&s| (to_f32(s) * gain).clamp(-1.0, 1.0))
+            .collect();
     }
     let frames = data.len() / channels;
     let mut out = Vec::with_capacity(frames);

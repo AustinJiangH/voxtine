@@ -45,7 +45,9 @@ pub fn read_mono_f32(path: &Path) -> Result<(Vec<f32>, u32)> {
                 .samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / scale))
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .with_context(|| format!("VoiceReference: failed to decode int PCM from {path:?}"))?
+                .with_context(|| {
+                    format!("VoiceReference: failed to decode int PCM from {path:?}")
+                })?
         }
         hound::SampleFormat::Float => reader
             .samples::<f32>()

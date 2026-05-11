@@ -43,7 +43,10 @@
 /// sin[t, i + head_dim/2]   = sin(freqs[t, i])
 /// ```
 pub fn standard_rope(positions: &[i64], head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-    assert!(head_dim.is_multiple_of(2), "head_dim must be even, got {head_dim}");
+    assert!(
+        head_dim.is_multiple_of(2),
+        "head_dim must be even, got {head_dim}"
+    );
     let half = head_dim / 2;
     let inv_freq: Vec<f32> = (0..half)
         .map(|i| {
@@ -92,7 +95,10 @@ pub fn multimodal_rope(
     theta: f32,
     mrope_section: &[usize],
 ) -> (Vec<f32>, Vec<f32>) {
-    assert!(head_dim.is_multiple_of(2), "head_dim must be even, got {head_dim}");
+    assert!(
+        head_dim.is_multiple_of(2),
+        "head_dim must be even, got {head_dim}"
+    );
     let half = head_dim / 2;
     let total: usize = mrope_section.iter().sum();
     assert_eq!(

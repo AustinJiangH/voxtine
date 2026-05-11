@@ -139,7 +139,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_config_returns_none() {
         let cfg = FillerConfig::default();
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let sink = make_sink();
         let barge = BargeInController::new();
         let bcast = make_broadcast();
@@ -150,7 +152,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn phrase_pool_source_returns_some_join_handle() {
         let cfg = FillerConfig::tts_phrases(["hmm", "one moment"]);
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let sink = make_sink();
         let barge = BargeInController::new();
         let bcast = make_broadcast();
@@ -165,7 +169,9 @@ mod tests {
         // skips them, so the bank ends up empty and setup must return
         // None with a warn.
         let cfg = FillerConfig::tts_phrases(["nope"]);
-        let mut tts = EmptyTts { sample_rate: 16_000 };
+        let mut tts = EmptyTts {
+            sample_rate: 16_000,
+        };
         let sink = make_sink();
         let barge = BargeInController::new();
         let bcast = make_broadcast();
@@ -184,7 +190,9 @@ mod tests {
             source: FillerSource::AudioFile(PathBuf::from("./does_not_matter.wav")),
             ..Default::default()
         };
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let sink = make_sink();
         let barge = BargeInController::new();
         let bcast = make_broadcast();

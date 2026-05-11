@@ -135,10 +135,7 @@ mod tests {
             broadcast: &tx,
             turn_id: 7,
         };
-        assert_eq!(
-            f.process("<laugh> hi".into(), ctx),
-            "[laugh] hi",
-        );
+        assert_eq!(f.process("<laugh> hi".into(), ctx), "[laugh] hi",);
     }
 
     #[test]
@@ -148,9 +145,7 @@ mod tests {
         // that property at compile time; runtime is just a sanity
         // check.
         let seen = Arc::new(AtomicUsize::new(0));
-        let p: Box<dyn SynthTextProcessor> = Box::new(Counter {
-            seen: seen.clone(),
-        });
+        let p: Box<dyn SynthTextProcessor> = Box::new(Counter { seen: seen.clone() });
         let (tx, _rx) = broadcast::channel::<EngineEvent>(8);
         let ctx = ProcessorCtx {
             broadcast: &tx,

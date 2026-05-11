@@ -65,7 +65,6 @@ pub trait TtsProvider: Send {
         emit(frame);
         Ok(())
     }
-
 }
 
 /// Development TTS that emits a short, enveloped sine tone. Duration
@@ -249,5 +248,4 @@ mod tests {
         .unwrap();
         assert_eq!(frames, 3, "should stop after third frame (returned false)");
     }
-
 }

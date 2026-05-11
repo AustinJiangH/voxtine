@@ -308,10 +308,7 @@ impl ChatterboxTts {
         let conditional_decoder_path = resolve_onnx(dir, "conditional_decoder")?;
         let tokenizer_path = dir.join("tokenizer.json");
         if !tokenizer_path.is_file() {
-            anyhow::bail!(
-                "ChatterboxTts: tokenizer.json not found under {:?}",
-                dir
-            );
+            anyhow::bail!("ChatterboxTts: tokenizer.json not found under {:?}", dir);
         }
 
         log::info!(
@@ -435,9 +432,8 @@ impl ChatterboxTts {
 
         // Stage 2 — audio_features ⨁ text_emb along seq.
         let audio_seq = self.voice_cache.audio_features_len;
-        let mut prefix_embeds: Vec<f32> = Vec::with_capacity(
-            (audio_seq * LM_HIDDEN) as usize + text_emb.len(),
-        );
+        let mut prefix_embeds: Vec<f32> =
+            Vec::with_capacity((audio_seq * LM_HIDDEN) as usize + text_emb.len());
         prefix_embeds.extend_from_slice(&self.voice_cache.audio_features);
         prefix_embeds.extend_from_slice(&text_emb);
         let prefix_seq = audio_seq + text_emb_len;
@@ -515,20 +511,16 @@ impl ChatterboxTts {
     /// Drive the LM with KV-cache reuse until it emits `SPEECH_STOP`
     /// or hits `max_new_tokens`. Returns the generated speech-token
     /// sequence including the leading BOS.
-    fn run_lm_loop(
-        &mut self,
-        mut inputs_embeds: Vec<f32>,
-        mut total_seq: i64,
-    ) -> Result<Vec<i64>> {
+    fn run_lm_loop(&mut self, mut inputs_embeds: Vec<f32>, mut total_seq: i64) -> Result<Vec<i64>> {
         let mut generated: Vec<i64> = vec![SPEECH_BOS];
 
         // First pass uses an empty cache. Each `[1, 16, 0, 64]` zero-
         // length tensor signals "no past" to the model.
         let empty_kv_shape = vec![1_i64, LM_HEADS, 0, LM_HEAD_DIM];
-        let mut past_kv_shapes: Vec<Vec<i64>> = (0..LM_LAYERS * 2)
-            .map(|_| empty_kv_shape.clone())
-            .collect();
-        let mut past_kv_data: Vec<Vec<f32>> = (0..LM_LAYERS * 2).map(|_| Vec::<f32>::new()).collect();
+        let mut past_kv_shapes: Vec<Vec<i64>> =
+            (0..LM_LAYERS * 2).map(|_| empty_kv_shape.clone()).collect();
+        let mut past_kv_data: Vec<Vec<f32>> =
+            (0..LM_LAYERS * 2).map(|_| Vec::<f32>::new()).collect();
 
         // First-step seq length is the prefix length (audio_features +
         // text_emb). Subsequent steps feed a single-token embedding.
@@ -583,10 +575,8 @@ impl ChatterboxTts {
                     let shape = past_kv_shapes[i].clone();
                     let data = std::mem::take(&mut past_kv_data[i]);
                     let name = format!("past_key_values.{layer}.{kind}");
-                    let tensor = crate::inference::runtimes::onnx::empty_or_filled_f32(
-                        shape, data,
-                    )
-                    .with_context(|| format!("ChatterboxTts: build {name}"))?;
+                    let tensor = crate::inference::runtimes::onnx::empty_or_filled_f32(shape, data)
+                        .with_context(|| format!("ChatterboxTts: build {name}"))?;
                     named_inputs.push((name.into(), tensor.into()));
                 }
             }
@@ -599,9 +589,9 @@ impl ChatterboxTts {
             // Pull logits from the named output and pick the next
             // token. Logits: `[1, step_seq, 6563]` — we want the last
             // step.
-            let logits_value = outputs
-                .get("logits")
-                .ok_or_else(|| anyhow::anyhow!("ChatterboxTts: language_model output `logits` missing"))?;
+            let logits_value = outputs.get("logits").ok_or_else(|| {
+                anyhow::anyhow!("ChatterboxTts: language_model output `logits` missing")
+            })?;
             let (logits_shape, logits_data) = logits_value
                 .try_extract_tensor::<f32>()
                 .context("ChatterboxTts: extract language_model logits")?;
@@ -775,13 +765,9 @@ impl ChatterboxTts {
         let shape_vec: Vec<i64> = shape.as_ref().to_vec();
         // Accept `[1, N]` or `[N]` — older exports drop the batch dim.
         if shape_vec.is_empty() {
-            anyhow::bail!(
-                "ChatterboxTts: conditional_decoder output has empty shape"
-            );
+            anyhow::bail!("ChatterboxTts: conditional_decoder output has empty shape");
         }
-        if shape_vec.len() >= 2
-            && shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1)
-        {
+        if shape_vec.len() >= 2 && shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1) {
             anyhow::bail!(
                 "ChatterboxTts: unexpected conditional_decoder shape {:?} (want leading dims all 1)",
                 shape_vec
@@ -824,7 +810,6 @@ impl TtsProvider for ChatterboxTts {
         }
         Ok(())
     }
-
 }
 
 // ---------------------------------------------------------------------
@@ -895,9 +880,9 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
     let pt_value = outputs
         .get("prompt_token")
         .or_else(|| outputs.get("audio_tokens")) // back-compat with the older export name
-        .ok_or_else(|| anyhow::anyhow!(
-            "speech_encoder output `prompt_token` (a.k.a. `audio_tokens`) missing"
-        ))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("speech_encoder output `prompt_token` (a.k.a. `audio_tokens`) missing")
+        })?;
     let (pt_shape, pt_data) = pt_value
         .try_extract_tensor::<i64>()
         .context("extract prompt_token")?;
@@ -1038,10 +1023,8 @@ mod tests {
     #[test]
     fn new_rejects_missing_model_dir() {
         let voice = VoiceReference::from_pcm(vec![0.0; 24_000], 24_000, "");
-        let cfg = ChatterboxConfig::new(
-            PathBuf::from("definitely/does/not/exist/chatterbox"),
-            voice,
-        );
+        let cfg =
+            ChatterboxConfig::new(PathBuf::from("definitely/does/not/exist/chatterbox"), voice);
         let err = match ChatterboxTts::new(cfg) {
             Ok(_) => panic!("expected an error for a missing model_dir"),
             Err(e) => e,
@@ -1080,9 +1063,15 @@ mod tests {
         assert_eq!(
             build_decoder_input(&prompt, &generated),
             vec![
-                11, 22, 33,
-                100, 200, 300,
-                SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE,
+                11,
+                22,
+                33,
+                100,
+                200,
+                300,
+                SPEECH_SILENCE,
+                SPEECH_SILENCE,
+                SPEECH_SILENCE,
             ]
         );
     }
@@ -1106,7 +1095,14 @@ mod tests {
         let generated: [i64; 4] = [SPEECH_BOS, 100, 200, 300];
         assert_eq!(
             build_decoder_input(&[], &generated),
-            vec![100, 200, 300, SPEECH_SILENCE, SPEECH_SILENCE, SPEECH_SILENCE]
+            vec![
+                100,
+                200,
+                300,
+                SPEECH_SILENCE,
+                SPEECH_SILENCE,
+                SPEECH_SILENCE
+            ]
         );
     }
 
@@ -1135,10 +1131,10 @@ mod tests {
         let Some(voice_wav) = std::env::var_os("VOXTINE_CHATTERBOX_VOICE_WAV") else {
             panic!("VOXTINE_CHATTERBOX_VOICE_WAV must be set when VOXTINE_CHATTERBOX_DIR is set");
         };
-        let transcript = std::env::var("VOXTINE_CHATTERBOX_VOICE_TXT")
-            .unwrap_or_else(|_| String::from(""));
-        let voice = VoiceReference::load_wav(&voice_wav, transcript)
-            .expect("VoiceReference::load_wav");
+        let transcript =
+            std::env::var("VOXTINE_CHATTERBOX_VOICE_TXT").unwrap_or_else(|_| String::from(""));
+        let voice =
+            VoiceReference::load_wav(&voice_wav, transcript).expect("VoiceReference::load_wav");
         let cfg = ChatterboxConfig::new(PathBuf::from(model_dir), voice);
         let mut engine = ChatterboxTts::new(cfg).expect("ChatterboxTts::new");
         assert_eq!(engine.sample_rate(), CHATTERBOX_SAMPLE_RATE);
@@ -1147,10 +1143,7 @@ mod tests {
             .expect("synthesize");
         assert_eq!(frame.sample_rate, CHATTERBOX_SAMPLE_RATE);
         assert!(!frame.samples.is_empty(), "expected non-empty audio");
-        let peak = frame
-            .samples
-            .iter()
-            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        let peak = frame.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(peak > 0.05, "expected peak > 0.05; got {peak:.4}");
     }
 
@@ -1237,10 +1230,7 @@ mod tests {
         );
         // `]` on a different line stops the inner-search so
         // multi-line input stays intact.
-        assert_eq!(
-            normalize_paralinguistic_tags("[whisper\n]"),
-            "[whisper\n]",
-        );
+        assert_eq!(normalize_paralinguistic_tags("[whisper\n]"), "[whisper\n]",);
     }
 
     #[test]
@@ -1291,7 +1281,8 @@ mod tests {
                 .expect("encode canonical");
             let extra = enc.get_ids().len() - baseline_len;
             assert_eq!(
-                extra, 1,
+                extra,
+                1,
                 "canonical {canon} should tokenise as a single unit (got {extra} extra ids; \
                  raw ids = {:?})",
                 enc.get_ids(),

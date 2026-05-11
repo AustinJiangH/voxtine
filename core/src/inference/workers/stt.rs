@@ -161,9 +161,7 @@ pub async fn run<S: SttProvider + Send + 'static>(
                     None
                 };
                 if is_final {
-                    log::info!(
-                        "stt: transcribe start (is_final=true, req={request_id})"
-                    );
+                    log::info!("stt: transcribe start (is_final=true, req={request_id})");
                 }
                 let join = tokio::task::spawn_blocking(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

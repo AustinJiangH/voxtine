@@ -34,18 +34,13 @@ pub(crate) fn prerender_if_enabled<T: TtsProvider>(
     }
     let texts: Vec<String> = match &config.source {
         GreetingSource::Text(t) if !t.trim().is_empty() => vec![t.clone()],
-        GreetingSource::TextVariants(v) => v
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .collect(),
+        GreetingSource::TextVariants(v) => {
+            v.iter().filter(|s| !s.trim().is_empty()).cloned().collect()
+        }
         // AudioFile + Custom fall through to live synth at start_conversation.
         _ => Vec::new(),
     };
-    let texts_filtered: Vec<String> = texts
-        .into_iter()
-        .filter(|t| !t.trim().is_empty())
-        .collect();
+    let texts_filtered: Vec<String> = texts.into_iter().filter(|t| !t.trim().is_empty()).collect();
     if texts_filtered.is_empty() {
         return Vec::new();
     }
@@ -66,11 +61,8 @@ pub(crate) fn prerender_if_enabled<T: TtsProvider>(
     // variants) the per-call overhead is negligible.
     let mut out: Vec<(String, Arc<[AudioFrame]>)> = Vec::with_capacity(texts_filtered.len());
     for text in texts_filtered {
-        let bank = crate::audio::voice_ux::prerender_phrases(
-            tts,
-            std::slice::from_ref(&text),
-            sink_rate,
-        );
+        let bank =
+            crate::audio::voice_ux::prerender_phrases(tts, std::slice::from_ref(&text), sink_rate);
         match bank.phrases.into_iter().next() {
             Some(frames) => out.push((text, frames)),
             None => log::warn!(
@@ -113,7 +105,9 @@ mod tests {
     #[test]
     fn disabled_config_returns_empty() {
         let cfg = GreetingConfig::default();
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert!(out.is_empty());
     }
@@ -121,7 +115,9 @@ mod tests {
     #[test]
     fn text_variant_returns_one_entry() {
         let cfg = GreetingConfig::text("hello there");
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "hello there");
@@ -131,7 +127,9 @@ mod tests {
     #[test]
     fn text_variants_returns_n_entries() {
         let cfg = GreetingConfig::variants(["hi", "hey", "hello"]);
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert_eq!(out.len(), 3);
         let texts: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
@@ -141,7 +139,9 @@ mod tests {
     #[test]
     fn audio_file_source_returns_empty() {
         let cfg = GreetingConfig::audio_file(PathBuf::from("./does_not_matter.wav"));
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert!(
             out.is_empty(),
@@ -154,7 +154,9 @@ mod tests {
         let cfg = GreetingConfig {
             source: GreetingSource::Custom(Arc::new(|| String::from("dynamic greeting"))),
         };
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert!(
             out.is_empty(),
@@ -165,7 +167,9 @@ mod tests {
     #[test]
     fn whitespace_only_texts_filtered_out() {
         let cfg = GreetingConfig::variants(["", "   ", "hi", "\t\n"]);
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "hi");
@@ -174,7 +178,9 @@ mod tests {
     #[test]
     fn empty_text_variant_returns_empty() {
         let cfg = GreetingConfig::text("");
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert!(out.is_empty());
     }
@@ -182,7 +188,9 @@ mod tests {
     #[test]
     fn all_whitespace_variants_returns_empty() {
         let cfg = GreetingConfig::variants::<_, &str>(["", "   ", "\t"]);
-        let mut tts = SilentTts { sample_rate: 16_000 };
+        let mut tts = SilentTts {
+            sample_rate: 16_000,
+        };
         let out = prerender_if_enabled(&cfg, &mut tts, 16_000);
         assert!(out.is_empty());
     }

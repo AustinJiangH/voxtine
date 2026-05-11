@@ -136,13 +136,9 @@ impl SttSettings {
         &self,
         host: &crate::host::HostInventory,
     ) -> crate::host::WorkloadPreference {
-        use crate::host::{
-            QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
-        };
+        use crate::host::{QosClass, TargetRequest, WorkloadKind, WorkloadPreference};
         match self {
-            SttSettings::Mock { .. } => {
-                WorkloadPreference::pinned_cpu(WorkloadKind::Stt, 1)
-            }
+            SttSettings::Mock { .. } => WorkloadPreference::pinned_cpu(WorkloadKind::Stt, 1),
             #[cfg(feature = "arch-whisper-cpp")]
             SttSettings::WhisperCpp { .. } => WorkloadPreference {
                 workload: WorkloadKind::Stt,
@@ -166,18 +162,14 @@ impl SttSettings {
         }
     }
 
-    pub fn apply_allocation(
-        &mut self,
-        alloc: &crate::host::Allocation,
-    ) -> Result<()> {
+    pub fn apply_allocation(&mut self, alloc: &crate::host::Allocation) -> Result<()> {
         match self {
             SttSettings::Mock { .. } => Ok(()),
             #[cfg(feature = "arch-whisper-cpp")]
             SttSettings::WhisperCpp { .. } => Ok(()),
             #[cfg(feature = "arch-whisper-onnx")]
             SttSettings::WhisperOnnx {
-                intra_op_threads,
-                ..
+                intra_op_threads, ..
             } => {
                 use crate::host::ComputeTargetId;
                 let ComputeTargetId::CpuCores { ids, .. } = &alloc.target;
@@ -187,11 +179,7 @@ impl SttSettings {
         }
     }
 
-    pub fn build(
-        &self,
-        resolver: &ModelResolver,
-        models: &ModelsSettings,
-    ) -> Result<SttBackend> {
+    pub fn build(&self, resolver: &ModelResolver, models: &ModelsSettings) -> Result<SttBackend> {
         // `resolver` and `models` are only consulted by feature-gated
         // real backends; silence the warning under
         // --no-default-features where only the Mock arm survives.
@@ -209,7 +197,8 @@ impl SttSettings {
                 // GGML format: a single `.bin` file. Distinct from
                 // the ONNX-Whisper `stt_whisper_dir` (which is a
                 // directory of three+ ONNX files).
-                let path = resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_ggml)?;
+                let path =
+                    resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_ggml)?;
                 let engine = WhisperEngine::new(SttConfig {
                     model_path: path.to_string_lossy().into_owned(),
                     sample_rate: *sample_rate,
@@ -237,7 +226,8 @@ impl SttSettings {
                 intra_op_threads,
                 disable_coreml,
             } => {
-                let resolved = resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_dir)?;
+                let resolved =
+                    resolve_model_path(resolver, model.as_deref(), &models.stt_whisper_dir)?;
                 let engine = WhisperOnnxEngine::new(SttConfig {
                     model_path: resolved.to_string_lossy().into_owned(),
                     sample_rate: *sample_rate,
@@ -297,7 +287,9 @@ mod tests {
             use_gpu: false,
             initial_prompt: None,
         };
-        assert!(s.build(&ModelResolver::empty(), &ModelsSettings::default()).is_err());
+        assert!(s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .is_err());
     }
 
     #[cfg(feature = "arch-whisper-onnx")]
@@ -315,7 +307,9 @@ mod tests {
             intra_op_threads: None,
             disable_coreml: false,
         };
-        assert!(s.build(&ModelResolver::empty(), &ModelsSettings::default()).is_err());
+        assert!(s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .is_err());
     }
 
     #[cfg(feature = "arch-whisper-onnx")]
@@ -329,6 +323,8 @@ mod tests {
             intra_op_threads: None,
             disable_coreml: false,
         };
-        assert!(s.build(&ModelResolver::empty(), &ModelsSettings::default()).is_err());
+        assert!(s
+            .build(&ModelResolver::empty(), &ModelsSettings::default())
+            .is_err());
     }
 }

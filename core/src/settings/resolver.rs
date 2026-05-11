@@ -53,14 +53,18 @@ impl ModelResolver {
             paths.push(cache);
         }
 
-        Self { search_paths: paths }
+        Self {
+            search_paths: paths,
+        }
     }
 
     /// An empty resolver — only resolves absolute paths and paths
     /// added via `with_path`. Useful for tests that want deterministic
     /// behaviour without environment leakage.
     pub fn empty() -> Self {
-        Self { search_paths: Vec::new() }
+        Self {
+            search_paths: Vec::new(),
+        }
     }
 
     /// Add a search path at the end of the list (lowest priority).
@@ -82,10 +86,7 @@ impl ModelResolver {
             if candidate.exists() {
                 return Ok(candidate.to_path_buf());
             }
-            anyhow::bail!(
-                "model not found at absolute path: {}",
-                candidate.display()
-            );
+            anyhow::bail!("model not found at absolute path: {}", candidate.display());
         }
 
         for base in &self.search_paths {
@@ -128,8 +129,7 @@ impl Default for ModelResolver {
 pub fn platform_cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Caches/voxtine/models"))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches/voxtine/models"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -137,8 +137,12 @@ pub fn platform_cache_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("voxtine").join("Cache").join("models"))
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("voxtine")
+                .join("Cache")
+                .join("models")
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -152,10 +156,7 @@ mod tests {
     use std::fs;
 
     fn tempdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "voxtine-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("voxtine-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -177,7 +178,10 @@ mod tests {
         // exist. `/nonexistent/…` isn't absolute on Windows (no drive
         // letter), so build a path under the temp dir.
         let bogus = tempdir().join("nonexistent").join("model.bin");
-        assert!(bogus.is_absolute(), "test invariant: {bogus:?} must be absolute");
+        assert!(
+            bogus.is_absolute(),
+            "test invariant: {bogus:?} must be absolute"
+        );
         let r = ModelResolver::empty();
         let err = r.resolve(bogus.to_str().unwrap()).unwrap_err();
         assert!(format!("{err}").contains("absolute path"));

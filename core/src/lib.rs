@@ -18,10 +18,10 @@ pub mod engine;
 pub mod event;
 #[cfg(feature = "serde")]
 pub mod event_wire;
+pub mod host;
 pub mod inference;
 #[cfg(feature = "mcp")]
 pub mod mcp;
-pub mod host;
 pub mod media;
 pub mod settings;
 

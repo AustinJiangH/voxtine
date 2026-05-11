@@ -260,7 +260,9 @@ where
         let barge = pipeline.barge_in();
         barge.register_flushable(Arc::clone(&sink) as Arc<dyn Flushable>);
 
-        let _ = broadcast_tx.send(EngineEvent::EngineStarted { at: Instant::now().into() });
+        let _ = broadcast_tx.send(EngineEvent::EngineStarted {
+            at: Instant::now().into(),
+        });
 
         // --- Voice-UX wiring ---------------------------------------
         // Filler pre-render + greeting pre-render BOTH need `&mut
@@ -394,8 +396,8 @@ mod tests {
     use crate::audio::test_support::{CapturingSink, ChannelSource};
     use crate::audio::vad::{VadDecision, VadProvider, VadState};
     use crate::engine::handler::NoOpHandler;
-    use crate::inference::traits::{SttProvider, Transcript};
     use crate::inference::traits::SineToneTts;
+    use crate::inference::traits::{SttProvider, Transcript};
     use crate::media::AudioFrame;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;

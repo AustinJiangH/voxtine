@@ -154,8 +154,7 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
     BundledVoice {
         id: "default-mochi",
         name: "Mochi",
-        transcript:
-            "Hi! My name is Mochi, and I'm a friendly, kind-hearted girl who \
+        transcript: "Hi! My name is Mochi, and I'm a friendly, kind-hearted girl who \
              loves making people smile. I'm super passionate about the things \
              I care about, and I always give my whole heart, whether it's \
              helping a friend or chasing a dream. Some people say I'm really \
@@ -167,7 +166,6 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         language: "en",
         audio: include_bytes!("../resources/default_voices/mochi.wav"),
     },
-
     // ---- Chatterbox default reference (from `onnx-community/chatterbox-onnx`)
     // and its multilingual sibling (`onnx-community/chatterbox-multilingual-onnx`).
     // Tagged for the multilingual engine because the upstream repos ship
@@ -191,7 +189,6 @@ const BUNDLED_VOICES: &[BundledVoice] = &[
         language: "en",
         audio: include_bytes!("../resources/default_voices/chatterbox_mtl_default.wav"),
     },
-
     // ---- Qwen3-TTS demo references (from `pltobing/Qwen3-TTS-Streaming-ONNX/audio_ref`).
     // Generic / non-impersonation entries only. Audio-only — no
     // transcripts upstream — so tagged Qwen3Tts and cross-engine
@@ -378,8 +375,7 @@ fn write_bundled_voice(voices_root: &Path, bv: &BundledVoice) -> Result<()> {
     // `seed_default_voices` call's per-id `manifest.exists()` check
     // would correctly retry the write, but `list_voices` would
     // briefly surface the broken directory as a manifest-read error.
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("voices: mkdir {dir:?}"))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("voices: mkdir {dir:?}"))?;
     let result = (|| {
         std::fs::write(dir.join(AUDIO_FILENAME), bv.audio)
             .with_context(|| format!("voices: write bundled audio under {dir:?}"))?;
@@ -432,9 +428,7 @@ pub fn list_voices(voices_root: &Path) -> Result<Vec<VoiceManifest>> {
         match read_manifest(&manifest_path) {
             Ok(m) => out.push(m),
             Err(e) => {
-                log::warn!(
-                    "voices: skipping {path:?} — manifest unreadable: {e:#}"
-                );
+                log::warn!("voices: skipping {path:?} — manifest unreadable: {e:#}");
             }
         }
     }
@@ -457,16 +451,13 @@ pub fn read_manifest(manifest_path: &Path) -> Result<VoiceManifest> {
 /// rename over the destination. Survives a crash mid-write without
 /// leaving the manifest truncated.
 pub fn write_manifest(manifest_path: &Path, manifest: &VoiceManifest) -> Result<()> {
-    let dir = manifest_path.parent().ok_or_else(|| {
-        anyhow!("voices: manifest path has no parent: {manifest_path:?}")
-    })?;
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("voices: mkdir {dir:?}"))?;
+    let dir = manifest_path
+        .parent()
+        .ok_or_else(|| anyhow!("voices: manifest path has no parent: {manifest_path:?}"))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("voices: mkdir {dir:?}"))?;
     let tmp = manifest_path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(manifest)
-        .context("voices: serialize manifest")?;
-    std::fs::write(&tmp, body)
-        .with_context(|| format!("voices: write {tmp:?}"))?;
+    let body = serde_json::to_string_pretty(manifest).context("voices: serialize manifest")?;
+    std::fs::write(&tmp, body).with_context(|| format!("voices: write {tmp:?}"))?;
     std::fs::rename(&tmp, manifest_path)
         .with_context(|| format!("voices: rename {tmp:?} -> {manifest_path:?}"))?;
     Ok(())
@@ -529,8 +520,7 @@ pub fn add_voice_from_bytes(
 
     let id = uuid::Uuid::new_v4().to_string();
     let dir = voice_dir(voices_root, &id);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("voices: mkdir {dir:?}"))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("voices: mkdir {dir:?}"))?;
     let audio_path = dir.join(AUDIO_FILENAME);
     std::fs::write(&audio_path, audio_bytes)
         .with_context(|| format!("voices: write audio {audio_path:?}"))?;
@@ -568,14 +558,11 @@ pub fn add_voice_from_file(
     let bytes = std::fs::read(audio_src)
         .with_context(|| format!("voices: read source WAV {audio_src:?}"))?;
     if !looks_like_wav(&bytes) {
-        return Err(anyhow!(
-            "source file is not a WAV: {audio_src:?}"
-        ));
+        return Err(anyhow!("source file is not a WAV: {audio_src:?}"));
     }
     let id = uuid::Uuid::new_v4().to_string();
     let dir = voice_dir(voices_root, &id);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("voices: mkdir {dir:?}"))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("voices: mkdir {dir:?}"))?;
     std::fs::write(dir.join(AUDIO_FILENAME), &bytes)
         .with_context(|| format!("voices: write audio under {dir:?}"))?;
 
@@ -600,8 +587,7 @@ pub fn delete_voice(voices_root: &Path, voice_id: &str) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    std::fs::remove_dir_all(&dir)
-        .with_context(|| format!("voices: rmdir {dir:?}"))?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("voices: rmdir {dir:?}"))?;
     Ok(())
 }
 
@@ -637,8 +623,7 @@ fn now_iso8601() -> String {
 /// "show the user a friendly empty state" signal, not an error.
 pub fn list_voicebox_profiles() -> Result<Vec<VoiceboxProfileSummary>> {
     use voxtine_core::inference::voice::voicebox::{discover_profiles, VoiceType};
-    let profiles = discover_profiles()
-        .map_err(|e| anyhow!("voicebox discover failed: {e:#}"))?;
+    let profiles = discover_profiles().map_err(|e| anyhow!("voicebox discover failed: {e:#}"))?;
     let mut out = Vec::with_capacity(profiles.len());
     for p in profiles {
         let has_transcript = p.samples.iter().any(|s| {
@@ -647,9 +632,8 @@ pub fn list_voicebox_profiles() -> Result<Vec<VoiceboxProfileSummary>> {
                 .map(|t| !t.trim().is_empty())
                 .unwrap_or(false)
         });
-        let can_import = matches!(p.voice_type, VoiceType::Cloned)
-            && !p.samples.is_empty()
-            && has_transcript;
+        let can_import =
+            matches!(p.voice_type, VoiceType::Cloned) && !p.samples.is_empty() && has_transcript;
         out.push(VoiceboxProfileSummary {
             id: p.id,
             name: p.name,
@@ -687,10 +671,7 @@ pub fn import_voicebox_profiles(
         let vref = match import(p) {
             Ok(v) => v,
             Err(e) => {
-                log::warn!(
-                    "voicebox import: {pid} ({name:?}): {e:#}",
-                    name = p.name
-                );
+                log::warn!("voicebox import: {pid} ({name:?}): {e:#}", name = p.name);
                 continue;
             }
         };
@@ -698,9 +679,7 @@ pub fn import_voicebox_profiles(
         // voicebox's data dir. Copy that file into our own tree so the
         // voice survives a voicebox uninstall.
         let Some(src) = vref.source.as_deref() else {
-            log::warn!(
-                "voicebox import: {pid}: imported VoiceReference has no source path"
-            );
+            log::warn!("voicebox import: {pid}: imported VoiceReference has no source path");
             continue;
         };
         let manifest = add_voice_from_file(
@@ -747,7 +726,7 @@ mod tests {
         v.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
         v.extend_from_slice(&2u16.to_le_bytes()); // block align
         v.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-        // data chunk
+                                                   // data chunk
         v.extend_from_slice(b"data");
         v.extend_from_slice(&0u32.to_le_bytes());
         v
@@ -948,9 +927,13 @@ mod tests {
         let root = tmp.path();
         // Write three manifests with monotonic timestamps so the
         // sort order is deterministic regardless of FS read_dir order.
-        for (idx, t) in ["2026-04-25T00:00:00Z", "2026-04-26T00:00:00Z", "2026-04-27T00:00:00Z"]
-            .iter()
-            .enumerate()
+        for (idx, t) in [
+            "2026-04-25T00:00:00Z",
+            "2026-04-26T00:00:00Z",
+            "2026-04-27T00:00:00Z",
+        ]
+        .iter()
+        .enumerate()
         {
             let id = format!("v{idx}");
             let dir = root.join(&id);
@@ -1063,7 +1046,10 @@ mod tests {
         let result = purge_deprecated_bundled_voices(root);
         assert_eq!(result.removed, vec![bundled_id.to_string()]);
         assert!(!bundled_dir.exists(), "bundled jfk should be gone");
-        assert!(kept_dir.exists(), "user-source collision must survive the sweep");
+        assert!(
+            kept_dir.exists(),
+            "user-source collision must survive the sweep"
+        );
 
         // Idempotent: second sweep finds nothing left to do.
         let again = purge_deprecated_bundled_voices(root);
@@ -1189,7 +1175,10 @@ mod tests {
         assert!(!dir.exists());
 
         seed_default_voices(root);
-        assert!(dir.exists(), "removed bundled voice must come back on next seed");
+        assert!(
+            dir.exists(),
+            "removed bundled voice must come back on next seed"
+        );
         let listed = list_voices(root).unwrap();
         assert_eq!(listed.len(), BUNDLED_VOICES.len());
     }

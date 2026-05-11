@@ -61,15 +61,13 @@
 // llama.cpp is the only backend that emits tool calls inline in the
 // token stream today; graduates to a more central location once a
 // second backend needs it.
-pub(crate) mod tool_call_parser;
 pub(crate) mod think_parser;
+pub(crate) mod tool_call_parser;
 
 use crate::inference::traits::{
-    Capabilities, FinishReason, GenerationRequest, LlmEvent, LlmProvider, Role,
-    SamplingParams, SentenceAccumulator,
+    Capabilities, FinishReason, GenerationRequest, LlmEvent, LlmProvider, Role, SamplingParams,
+    SentenceAccumulator,
 };
-use tool_call_parser::{ParsedEvent, ToolCallParser};
-use think_parser::{ParsedEvent as ThinkEvent, ThinkParser};
 use crate::media::TokenFrame;
 use anyhow::{anyhow, Context, Result};
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
@@ -85,7 +83,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread;
+use think_parser::{ParsedEvent as ThinkEvent, ThinkParser};
 use tokio::sync::mpsc;
+use tool_call_parser::{ParsedEvent, ToolCallParser};
 
 /// Process-wide llama.cpp backend handle.
 ///
@@ -278,9 +278,7 @@ impl LlamaCppEngine {
                     .ok()
                     .and_then(|g| g.clone())
                     .unwrap_or_else(|| "(no panic message captured)".into());
-                return Err(anyhow!(
-                    "llama.cpp worker panicked during init: {captured}"
-                ));
+                return Err(anyhow!("llama.cpp worker panicked during init: {captured}"));
             }
         }
 
@@ -322,11 +320,7 @@ impl LlamaCppEngine {
         let request = GenerationRequest::from_user("Hi").with_max_tokens(1);
         if self
             .cmd_tx
-            .send(WorkerCmd::Generate {
-                request,
-                tx,
-                abort,
-            })
+            .send(WorkerCmd::Generate { request, tx, abort })
             .is_err()
         {
             log::warn!(
@@ -416,11 +410,7 @@ impl LlmProvider for LlamaCppEngine {
                 // If the worker died with a captured panic message,
                 // surface it so the caller knows *why* the worker is
                 // gone instead of a generic "exited".
-                let captured = self
-                    .panic_msg
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
+                let captured = self.panic_msg.lock().ok().and_then(|g| g.clone());
                 match captured {
                     Some(msg) => anyhow!("llama.cpp worker thread panicked: {msg}"),
                     None => anyhow!("llama.cpp worker thread has exited"),
@@ -464,9 +454,7 @@ impl LlmProvider for LlamaCppEngine {
                 tx,
                 abort,
             })
-            .map_err(|e| {
-                anyhow!("llama.cpp worker hung up before prime request: {e}")
-            })?;
+            .map_err(|e| anyhow!("llama.cpp worker hung up before prime request: {e}"))?;
 
         let drain_handle = std::thread::Builder::new()
             .name("voxtine-llama-cpp-prime-drain".into())
@@ -488,9 +476,7 @@ impl LlmProvider for LlamaCppEngine {
                 }
             }
             Err(e) => {
-                return Err(anyhow!(
-                    "llama.cpp: prime drain thread spawn failed: {e}"
-                ));
+                return Err(anyhow!("llama.cpp: prime drain thread spawn failed: {e}"));
             }
         }
 
@@ -514,17 +500,10 @@ fn load_model(config: &LlamaCppConfig) -> Result<(LlamaModel, Capabilities)> {
     let backend_mu = backend()?;
     let backend_guard = backend_mu.lock().expect("backend mutex poisoned");
 
-    let model_params =
-        LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
+    let model_params = LlamaModelParams::default().with_n_gpu_layers(config.n_gpu_layers);
 
-    let model =
-        LlamaModel::load_from_file(&backend_guard, &config.model_path, &model_params)
-            .with_context(|| {
-                format!(
-                    "loading GGUF model from {}",
-                    config.model_path.display()
-                )
-            })?;
+    let model = LlamaModel::load_from_file(&backend_guard, &config.model_path, &model_params)
+        .with_context(|| format!("loading GGUF model from {}", config.model_path.display()))?;
 
     // Try a few common metadata keys; fall back to the file stem
     // so `capabilities()` always has something human-readable.
@@ -589,16 +568,14 @@ fn worker_main(
     // internally caps `n_batch` against the real `n_ctx` anyway.
     let n_batch = config.n_ctx.max(DEFAULT_N_BATCH);
 
-    let backend_guard = match backend().and_then(|m| {
-        m.lock()
-            .map_err(|_| anyhow!("backend mutex poisoned"))
-    }) {
-        Ok(g) => g,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("{e:#}")));
-            return;
-        }
-    };
+    let backend_guard =
+        match backend().and_then(|m| m.lock().map_err(|_| anyhow!("backend mutex poisoned"))) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
 
     let mut ctx_params = LlamaContextParams::default()
         .with_n_batch(n_batch)
@@ -622,8 +599,8 @@ fn worker_main(
     // For pure-CPU runs (`n_gpu_layers == 0` OR the crate built
     // without any GPU feature) we leave all of this at llama.cpp's
     // defaults and honour `config.threads` as-is.
-    let cuda_or_metal_active = config.n_gpu_layers > 0
-        && cfg!(any(feature = "cuda", feature = "metal"));
+    let cuda_or_metal_active =
+        config.n_gpu_layers > 0 && cfg!(any(feature = "cuda", feature = "metal"));
     if cuda_or_metal_active {
         // 1 = `LLAMA_FLASH_ATTN_TYPE_ENABLED` from
         // `llama_cpp_sys_2::llama_flash_attn_type`. Hard-coding the
@@ -686,8 +663,15 @@ fn worker_main(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCmd::Generate { request, tx, abort } => {
-                let reason =
-                    run_inference(&model, &config, &mut ctx, &mut stored, &request, &tx, &abort);
+                let reason = run_inference(
+                    &model,
+                    &config,
+                    &mut ctx,
+                    &mut stored,
+                    &request,
+                    &tx,
+                    &abort,
+                );
                 // Best-effort finish event. If the receiver has hung up
                 // the send simply drops.
                 let _ = tx.blocking_send(LlmEvent::Finished { reason });
@@ -869,83 +853,80 @@ fn inference_body(
     // tool-call parsing) out to the consumer.
     // Returns `Err(())` if the consumer hung up (forces the outer
     // loop to break with EndOfStream so the worker stays consistent).
-    let forward_tc_events =
-        |events: Vec<ParsedEvent>,
-         tx: &mpsc::Sender<LlmEvent>,
-         acc: &mut SentenceAccumulator,
-         first_token_at: &mut Option<std::time::Instant>|
-         -> Result<(), ()> {
-            for ev in events {
-                match ev {
-                    ParsedEvent::Text(text) => {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if first_token_at.is_none() {
-                            *first_token_at = Some(std::time::Instant::now());
-                        }
-                        if tx
-                            .blocking_send(LlmEvent::Token(TokenFrame::now(text.clone())))
-                            .is_err()
-                        {
-                            return Err(());
-                        }
-                        if let Some(sentence) = acc.push(&text) {
-                            let _ = tx.blocking_send(LlmEvent::SentenceBoundary(
-                                TokenFrame::now(sentence),
-                            ));
-                        }
+    let forward_tc_events = |events: Vec<ParsedEvent>,
+                             tx: &mpsc::Sender<LlmEvent>,
+                             acc: &mut SentenceAccumulator,
+                             first_token_at: &mut Option<std::time::Instant>|
+     -> Result<(), ()> {
+        for ev in events {
+            match ev {
+                ParsedEvent::Text(text) => {
+                    if text.is_empty() {
+                        continue;
                     }
-                    ParsedEvent::ToolCall(call) => {
-                        // Tool calls are pipeline events, not
-                        // TTS-bound text — they must NOT pass
-                        // through the sentence accumulator. Forward
-                        // as-is; the caller's dispatcher routes
-                        // them to the configured backend.
-                        if tx.blocking_send(LlmEvent::ToolCall(call)).is_err() {
-                            return Err(());
-                        }
+                    if first_token_at.is_none() {
+                        *first_token_at = Some(std::time::Instant::now());
+                    }
+                    if tx
+                        .blocking_send(LlmEvent::Token(TokenFrame::now(text.clone())))
+                        .is_err()
+                    {
+                        return Err(());
+                    }
+                    if let Some(sentence) = acc.push(&text) {
+                        let _ =
+                            tx.blocking_send(LlmEvent::SentenceBoundary(TokenFrame::now(sentence)));
+                    }
+                }
+                ParsedEvent::ToolCall(call) => {
+                    // Tool calls are pipeline events, not
+                    // TTS-bound text — they must NOT pass
+                    // through the sentence accumulator. Forward
+                    // as-is; the caller's dispatcher routes
+                    // them to the configured backend.
+                    if tx.blocking_send(LlmEvent::ToolCall(call)).is_err() {
+                        return Err(());
                     }
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
     // Helper: pipe a batch of `ThinkEvent`s through the
     // tool-call parser (for Answer text) or emit them directly as
     // `ThinkingDelta` (for Reasoning text). Reasoning content
     // bypasses the sentence accumulator AND the tool-call parser.
-    let forward_think_events =
-        |events: Vec<ThinkEvent>,
-         tc_parser: &mut ToolCallParser,
-         tx: &mpsc::Sender<LlmEvent>,
-         acc: &mut SentenceAccumulator,
-         first_token_at: &mut Option<std::time::Instant>|
-         -> Result<(), ()> {
-            for ev in events {
-                match ev {
-                    ThinkEvent::Reasoning(text) => {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if first_token_at.is_none() {
-                            *first_token_at = Some(std::time::Instant::now());
-                        }
-                        if tx
-                            .blocking_send(LlmEvent::ThinkingDelta(TokenFrame::now(text)))
-                            .is_err()
-                        {
-                            return Err(());
-                        }
+    let forward_think_events = |events: Vec<ThinkEvent>,
+                                tc_parser: &mut ToolCallParser,
+                                tx: &mpsc::Sender<LlmEvent>,
+                                acc: &mut SentenceAccumulator,
+                                first_token_at: &mut Option<std::time::Instant>|
+     -> Result<(), ()> {
+        for ev in events {
+            match ev {
+                ThinkEvent::Reasoning(text) => {
+                    if text.is_empty() {
+                        continue;
                     }
-                    ThinkEvent::Answer(text) => {
-                        let tc_events = tc_parser.push(&text);
-                        forward_tc_events(tc_events, tx, acc, first_token_at)?;
+                    if first_token_at.is_none() {
+                        *first_token_at = Some(std::time::Instant::now());
+                    }
+                    if tx
+                        .blocking_send(LlmEvent::ThinkingDelta(TokenFrame::now(text)))
+                        .is_err()
+                    {
+                        return Err(());
                     }
                 }
+                ThinkEvent::Answer(text) => {
+                    let tc_events = tc_parser.push(&text);
+                    forward_tc_events(tc_events, tx, acc, first_token_at)?;
+                }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
     let finish_reason = loop {
         if abort.load(Ordering::Relaxed) {
@@ -1054,8 +1035,7 @@ fn inference_body(
     };
 
     let turn_ms = turn_started_at.elapsed().as_millis() as u64;
-    let ttft_ms = first_token_at
-        .map(|t| t.duration_since(prompt_ready_at).as_millis() as u64);
+    let ttft_ms = first_token_at.map(|t| t.duration_since(prompt_ready_at).as_millis() as u64);
     tracing::info!(
         tokens = emitted,
         ttft_ms = ttft_ms.map_or(-1_i64, |v| v as i64),
@@ -1279,7 +1259,10 @@ fn render_tools_section(tools: &[crate::inference::traits::ToolDef]) -> String {
 /// string (per `ToolCall::arguments` docs). If a backend ever produces
 /// non-JSON arguments the marker still parses as text — the model just
 /// sees the raw string.
-fn render_assistant_with_tool_calls(text: &str, calls: &[crate::inference::traits::ToolCall]) -> String {
+fn render_assistant_with_tool_calls(
+    text: &str,
+    calls: &[crate::inference::traits::ToolCall],
+) -> String {
     let mut out = String::with_capacity(text.len() + calls.len() * 64);
     out.push_str(text);
     for call in calls {
@@ -1596,7 +1579,9 @@ mod tests {
             flat[1].1
         );
         assert!(
-            flat[1].1.contains(r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#),
+            flat[1].1.contains(
+                r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#
+            ),
             "tool_call marker should be appended; got: {}",
             flat[1].1
         );
@@ -1663,7 +1648,10 @@ mod tests {
         assert!(content.starts_with("looking up both\n"), "got: {content}");
         // Each tool_call marker on its own line.
         let marker_count = content.matches("<tool_call>").count();
-        assert_eq!(marker_count, 2, "expected 2 tool_call markers, got: {content}");
+        assert_eq!(
+            marker_count, 2,
+            "expected 2 tool_call markers, got: {content}"
+        );
         // Calls preserved in order.
         let paris_pos = content.find("Paris").expect("Paris marker");
         let tokyo_pos = content.find("Tokyo").expect("Tokyo marker");
@@ -1712,8 +1700,7 @@ mod tests {
             ("user", "again".into()),
         ];
         let out = fallback_prompt(&flat);
-        let expected =
-            "system: be brief\nuser: hi\nassistant: hello\nuser: again\nassistant: ";
+        let expected = "system: be brief\nuser: hi\nassistant: hello\nuser: again\nassistant: ";
         assert_eq!(out, expected);
     }
 
@@ -1800,8 +1787,7 @@ mod tests {
     fn llama_cpp_choice_errors_on_bogus_absolute_path() {
         // Uses the absolute-path branch in ModelResolver — still a
         // clean error, not a panic.
-        let bogus =
-            std::env::temp_dir().join("voxtine-definitely-not-a-real-model.gguf");
+        let bogus = std::env::temp_dir().join("voxtine-definitely-not-a-real-model.gguf");
         let s = LlmSettings::LlamaCpp {
             model: Some(bogus),
             n_ctx: 2048,
@@ -1882,8 +1868,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<LlmEvent>(64);
         let abort = Arc::new(AtomicBool::new(false));
-        let req = GenerationRequest::from_user("Say hi in one word.")
-            .with_max_tokens(8);
+        let req = GenerationRequest::from_user("Say hi in one word.").with_max_tokens(8);
         engine.generate_stream(req, tx, abort).unwrap();
 
         let mut saw_token = false;
@@ -1927,8 +1912,8 @@ mod tests {
 
         // Build a long-ish first prompt so re-tokenising it would be
         // measurable. A couple hundred tokens of filler is enough.
-        let long_context = "Context: ".to_string()
-            + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
+        let long_context =
+            "Context: ".to_string() + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
 
         let turn1 = GenerationRequest {
             messages: vec![Message::user(long_context.clone() + "\nWhat is 2+2?")],
@@ -1983,8 +1968,7 @@ mod tests {
         };
         let mut engine = LlamaCppEngine::new(cfg).expect("load model");
 
-        let turn1 =
-            GenerationRequest::from_user("Name a colour.").with_max_tokens(8);
+        let turn1 = GenerationRequest::from_user("Name a colour.").with_max_tokens(8);
         let (_t1, _text1, finish1) = run_turn(&mut engine, turn1).await;
         assert!(matches!(
             finish1,
@@ -1995,8 +1979,7 @@ mod tests {
         // whatever the chat template's system/BOS tokens are. KV
         // truncation path must handle this cleanly and still produce
         // output.
-        let turn2 =
-            GenerationRequest::from_user("Solve: what is 7+5?").with_max_tokens(8);
+        let turn2 = GenerationRequest::from_user("Solve: what is 7+5?").with_max_tokens(8);
         let (_t2, text2, finish2) = run_turn(&mut engine, turn2).await;
         assert!(matches!(
             finish2,
@@ -2024,13 +2007,17 @@ mod tests {
         };
         let mut engine = LlamaCppEngine::new(cfg).expect("load model");
 
-        let (_t1, _text1, _finish1) =
-            run_turn(&mut engine, GenerationRequest::from_user("Hi there!").with_max_tokens(8))
-                .await;
+        let (_t1, _text1, _finish1) = run_turn(
+            &mut engine,
+            GenerationRequest::from_user("Hi there!").with_max_tokens(8),
+        )
+        .await;
         engine.reset_conversation();
-        let (_t2, text2, finish2) =
-            run_turn(&mut engine, GenerationRequest::from_user("Hi there!").with_max_tokens(8))
-                .await;
+        let (_t2, text2, finish2) = run_turn(
+            &mut engine,
+            GenerationRequest::from_user("Hi there!").with_max_tokens(8),
+        )
+        .await;
         assert!(matches!(
             finish2,
             FinishReason::EndOfStream | FinishReason::MaxTokens
@@ -2054,7 +2041,10 @@ mod tests {
         let mut finish = FinishReason::Error("no finish event".into());
         while let Some(ev) = rx.recv().await {
             match ev {
-                LlmEvent::PromptProcessed { reused_tokens, new_tokens } => {
+                LlmEvent::PromptProcessed {
+                    reused_tokens,
+                    new_tokens,
+                } => {
                     prompt_event = Some((reused_tokens, new_tokens));
                 }
                 LlmEvent::Token(t) => text.push_str(&t.text),
@@ -2096,7 +2086,10 @@ mod tests {
         // Turn 1: nothing cached. Expect 0 reused (or 1 if the rollback
         // path triggered on a degenerate 1-token prompt — both are
         // fine).
-        assert!(reused <= 1, "first turn should reuse ≤1 token, got {reused}");
+        assert!(
+            reused <= 1,
+            "first turn should reuse ≤1 token, got {reused}"
+        );
         assert!(new > 0, "first turn must decode some new tokens");
     }
 
@@ -2120,8 +2113,8 @@ mod tests {
         };
         let mut engine = LlamaCppEngine::new(cfg).expect("load model");
 
-        let long_context = "Context: ".to_string()
-            + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
+        let long_context =
+            "Context: ".to_string() + &"The quick brown fox jumps over the lazy dog. ".repeat(40);
         let turn1 = GenerationRequest {
             messages: vec![Message::user(long_context.clone() + "\nWhat is 2+2?")],
             system_prompt: Some("You answer in one short sentence.".into()),
@@ -2184,10 +2177,7 @@ mod tests {
         // Seed the KV with a long prompt.
         let _ = run_turn_with_prompt_event(
             &mut engine,
-            GenerationRequest::from_user(
-                "A ".repeat(50) + "what comes next?",
-            )
-            .with_max_tokens(4),
+            GenerationRequest::from_user("A ".repeat(50) + "what comes next?").with_max_tokens(4),
         )
         .await;
 
@@ -2199,10 +2189,7 @@ mod tests {
         // everything from scratch → reused_tokens ≤ 1.
         let (e, _t, _f) = run_turn_with_prompt_event(
             &mut engine,
-            GenerationRequest::from_user(
-                "A ".repeat(50) + "what comes next?",
-            )
-            .with_max_tokens(4),
+            GenerationRequest::from_user("A ".repeat(50) + "what comes next?").with_max_tokens(4),
         )
         .await;
         let (reused, new) = e.expect("PromptProcessed");

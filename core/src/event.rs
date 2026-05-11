@@ -11,8 +11,8 @@
 //! `window.emit("voxtine", payload)`); a metrics exporter another;
 //! and so on.
 
-use crate::inference::traits::{FinishReason, ToolCall};
 use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
+use crate::inference::traits::{FinishReason, ToolCall};
 use std::time::Instant;
 
 /// Monotonic event timestamp — a transparent `Instant` wrapper.
@@ -339,9 +339,11 @@ impl From<crate::mcp::McpEvent> for EngineEvent {
                 tool_count,
                 at: at.into(),
             },
-            E::ServerDisconnected { server, reason, at } => {
-                EngineEvent::McpServerDisconnected { server, reason, at: at.into() }
-            }
+            E::ServerDisconnected { server, reason, at } => EngineEvent::McpServerDisconnected {
+                server,
+                reason,
+                at: at.into(),
+            },
             E::ToolsChanged {
                 server,
                 tool_count,
@@ -405,33 +407,42 @@ impl From<crate::mcp::McpEvent> for EngineEvent {
 impl From<PipelineEvent> for EngineEvent {
     fn from(pe: PipelineEvent) -> Self {
         match pe {
-            PipelineEvent::SpeechProbability { value, at } => {
-                EngineEvent::SpeechProbability { value, at: at.into() }
-            }
-            PipelineEvent::SpeechStarted { at } => {
-                EngineEvent::SpeechStarted { at: at.into() }
-            }
-            PipelineEvent::SpeechEnded { at } => {
-                EngineEvent::SpeechEnded { at: at.into() }
-            }
-            PipelineEvent::PartialTranscript { text, at } => {
-                EngineEvent::PartialTranscript { text, at: at.into() }
-            }
-            PipelineEvent::FinalTranscript { text, at } => {
-                EngineEvent::FinalTranscript { text, at: at.into() }
-            }
-            PipelineEvent::LlmToken { text, at, turn_id } => {
-                EngineEvent::LlmToken { text, at: at.into(), turn_id }
-            }
-            PipelineEvent::LlmSentence { text, at, turn_id } => {
-                EngineEvent::LlmSentence { text, at: at.into(), turn_id }
-            }
+            PipelineEvent::SpeechProbability { value, at } => EngineEvent::SpeechProbability {
+                value,
+                at: at.into(),
+            },
+            PipelineEvent::SpeechStarted { at } => EngineEvent::SpeechStarted { at: at.into() },
+            PipelineEvent::SpeechEnded { at } => EngineEvent::SpeechEnded { at: at.into() },
+            PipelineEvent::PartialTranscript { text, at } => EngineEvent::PartialTranscript {
+                text,
+                at: at.into(),
+            },
+            PipelineEvent::FinalTranscript { text, at } => EngineEvent::FinalTranscript {
+                text,
+                at: at.into(),
+            },
+            PipelineEvent::LlmToken { text, at, turn_id } => EngineEvent::LlmToken {
+                text,
+                at: at.into(),
+                turn_id,
+            },
+            PipelineEvent::LlmSentence { text, at, turn_id } => EngineEvent::LlmSentence {
+                text,
+                at: at.into(),
+                turn_id,
+            },
             PipelineEvent::LlmThinkingDelta { text, at, turn_id } => {
-                EngineEvent::LlmThinkingDelta { text, at: at.into(), turn_id }
+                EngineEvent::LlmThinkingDelta {
+                    text,
+                    at: at.into(),
+                    turn_id,
+                }
             }
-            PipelineEvent::LlmToolCall { call, at, turn_id } => {
-                EngineEvent::LlmToolCall { call, at: at.into(), turn_id }
-            }
+            PipelineEvent::LlmToolCall { call, at, turn_id } => EngineEvent::LlmToolCall {
+                call,
+                at: at.into(),
+                turn_id,
+            },
             PipelineEvent::LlmFinished {
                 at,
                 turn_id,
@@ -491,8 +502,8 @@ mod timestamp_tests {
 #[cfg(all(test, feature = "serde"))]
 mod serde_tests {
     use super::*;
-    use crate::inference::traits::{FinishReason, ToolCall};
     use crate::engine::pipeline::direct::TurnMetrics;
+    use crate::inference::traits::{FinishReason, ToolCall};
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
 

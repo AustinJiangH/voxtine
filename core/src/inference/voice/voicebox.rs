@@ -244,7 +244,12 @@ pub fn import(profile: &VoiceboxProfile) -> Result<VoiceReference> {
     let sample = profile
         .samples
         .iter()
-        .find(|s| s.transcript.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false))
+        .find(|s| {
+            s.transcript
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+        })
         .ok_or_else(|| {
             anyhow!(
                 "voicebox profile {:?} ({}) has no sample with a transcript; \
@@ -388,9 +393,7 @@ fn read_profiles(conn: &Connection, data_dir: &Path) -> Result<Vec<VoiceboxProfi
         // (e.g. show "this voice is a preset, you can use it
         // natively in voxtine's Kokoro").
         if matches!(voice_type, VoiceType::Cloned | VoiceType::Unknown) && samples.is_empty() {
-            log::warn!(
-                "voicebox: skipping cloned profile {id} ({name:?}) — no readable samples"
-            );
+            log::warn!("voicebox: skipping cloned profile {id} ({name:?}) — no readable samples");
             continue;
         }
 
@@ -429,10 +432,7 @@ fn read_samples_for(
 
     let rows = stmt
         .query_map([profile_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
         .with_context(|| format!("voicebox: failed to query samples for profile {profile_id}"))?;
 
@@ -595,8 +595,7 @@ mod tests {
         /// Insert a sample row pointing at a path that doesn't exist
         /// on disk — used to verify the importer skips broken samples.
         fn add_phantom_sample(&self, profile_id: &str, sample_id: &str, transcript: &str) {
-            let storage_path =
-                format!("{PROFILES_DIRNAME}/{profile_id}/{sample_id}-missing.wav");
+            let storage_path = format!("{PROFILES_DIRNAME}/{profile_id}/{sample_id}-missing.wav");
             self.conn()
                 .execute(
                     "INSERT INTO profile_samples (id, profile_id, audio_path, reference_text) \
@@ -646,7 +645,10 @@ mod tests {
         assert_eq!(p.samples.len(), 1);
 
         let vref = import(p).unwrap();
-        assert_eq!(vref.transcript, "the quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            vref.transcript,
+            "the quick brown fox jumps over the lazy dog"
+        );
         assert_eq!(vref.sample_rate, 16_000);
         assert_eq!(vref.samples.len(), 1601);
         assert!(vref.source.is_some());
@@ -699,7 +701,10 @@ mod tests {
         let fx = Fixture::new();
         fx.add_profile("empty", "Empty", "cloned");
         let profiles = discover_profiles_at(&fx.db_path(), fx.path()).unwrap();
-        assert!(profiles.is_empty(), "cloned profile w/o samples should be dropped");
+        assert!(
+            profiles.is_empty(),
+            "cloned profile w/o samples should be dropped"
+        );
     }
 
     #[test]
@@ -732,11 +737,9 @@ mod tests {
         // `Path::is_absolute()` returns true on Windows too (which
         // requires a drive letter).
         #[cfg(windows)]
-        let phony_abs =
-            format!("C:/some/old/build/data/{PROFILES_DIRNAME}/legacy/s1.wav");
+        let phony_abs = format!("C:/some/old/build/data/{PROFILES_DIRNAME}/legacy/s1.wav");
         #[cfg(not(windows))]
-        let phony_abs =
-            format!("/some/old/build/data/{PROFILES_DIRNAME}/legacy/s1.wav");
+        let phony_abs = format!("/some/old/build/data/{PROFILES_DIRNAME}/legacy/s1.wav");
         fx.conn()
             .execute(
                 "INSERT INTO profile_samples (id, profile_id, audio_path, reference_text) \

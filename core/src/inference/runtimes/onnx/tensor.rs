@@ -55,11 +55,9 @@ pub fn empty_or_filled_f32(shape: Vec<i64>, data: Vec<f32>) -> Result<Tensor<f32
         // `ort-2.0.0-rc.12/src/value/impl_tensor/mod.rs::DynTensor::new`.
         // So the temporary `Allocator` going out of scope at the
         // end of this expression doesn't dangle the tensor.
-        Tensor::<f32>::new(&Allocator::default(), shape)
-            .context("ort: allocate empty f32 tensor")
+        Tensor::<f32>::new(&Allocator::default(), shape).context("ort: allocate empty f32 tensor")
     } else {
-        Tensor::from_array((shape, data))
-            .context("ort: build f32 tensor from owned data")
+        Tensor::from_array((shape, data)).context("ort: build f32 tensor from owned data")
     }
 }
 

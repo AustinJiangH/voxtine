@@ -239,7 +239,10 @@ mod tests {
         let names: Vec<&str> = reg.tool_defs().iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"local_fs.read_file"));
         assert!(names.contains(&"remote_fs.read_file"));
-        assert!(!names.contains(&"read_file"), "collided name should be gone");
+        assert!(
+            !names.contains(&"read_file"),
+            "collided name should be gone"
+        );
     }
 
     #[test]

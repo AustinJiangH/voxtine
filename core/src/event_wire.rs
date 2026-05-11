@@ -36,10 +36,7 @@ use serde::Serializer;
 use std::time::Duration;
 
 /// Serialize a `Duration` as whole milliseconds (u64).
-pub fn serialize_duration_as_ms<S: Serializer>(
-    d: &Duration,
-    s: S,
-) -> Result<S::Ok, S::Error> {
+pub fn serialize_duration_as_ms<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_u64(d.as_millis() as u64)
 }
 

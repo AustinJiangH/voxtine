@@ -165,11 +165,8 @@ impl PiperTts {
             );
         }
 
-        let session = crate::inference::runtimes::onnx::build_session(
-            &onnx_path,
-            None,
-            "PiperTts",
-        )?;
+        let session =
+            crate::inference::runtimes::onnx::build_session(&onnx_path, None, "PiperTts")?;
 
         let has_sid_input = session.inputs().iter().any(|o| o.name() == "sid");
         if config.speaker_id.is_some() && !has_sid_input {
@@ -235,8 +232,8 @@ impl PiperTts {
 
         let phoneme_n = phoneme_ids.len();
         let len = phoneme_ids.len() as i64;
-        let input_tensor = Tensor::from_array(([1_i64, len], phoneme_ids))
-            .context("build Piper input tensor")?;
+        let input_tensor =
+            Tensor::from_array(([1_i64, len], phoneme_ids)).context("build Piper input tensor")?;
         let input_lengths =
             Tensor::from_array(([1_i64], vec![len])).context("build Piper input_lengths tensor")?;
         // Scales: [noise_scale, length_scale, noise_w] — upstream order.
@@ -245,8 +242,8 @@ impl PiperTts {
             self.config.length_scale,
             self.config.noise_w,
         ];
-        let scales = Tensor::from_array(([3_i64], scales_data))
-            .context("build Piper scales tensor")?;
+        let scales =
+            Tensor::from_array(([3_i64], scales_data)).context("build Piper scales tensor")?;
 
         let mut inputs = ort::inputs![
             "input" => input_tensor,
@@ -368,17 +365,7 @@ fn split_sentences(text: &str) -> Vec<&str> {
     let is_break = |c: char| {
         matches!(
             c,
-            '.' | '!'
-                | '?'
-                | ';'
-                | ':'
-                | ','
-                | '。'
-                | '！'
-                | '？'
-                | '；'
-                | '，'
-                | '、'
+            '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '，' | '、'
         )
     };
 
@@ -503,9 +490,9 @@ fn load_voice_config(path: &Path) -> Result<VoiceConfig> {
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).with_context(|| format!("parse JSON {path:?}"))?;
 
-    let audio = v.get("audio").ok_or_else(|| {
-        anyhow::anyhow!("voice config {path:?} missing `audio` object")
-    })?;
+    let audio = v
+        .get("audio")
+        .ok_or_else(|| anyhow::anyhow!("voice config {path:?} missing `audio` object"))?;
     let sample_rate = audio
         .get("sample_rate")
         .and_then(|x| x.as_u64())
@@ -522,21 +509,19 @@ fn load_voice_config(path: &Path) -> Result<VoiceConfig> {
         .unwrap_or("text")
         .to_string();
 
-    let id_map_val = v.get("phoneme_id_map").ok_or_else(|| {
-        anyhow::anyhow!("voice config {path:?} missing `phoneme_id_map`")
-    })?;
-    let id_map_obj = id_map_val.as_object().ok_or_else(|| {
-        anyhow::anyhow!("voice config {path:?}: phoneme_id_map is not an object")
-    })?;
+    let id_map_val = v
+        .get("phoneme_id_map")
+        .ok_or_else(|| anyhow::anyhow!("voice config {path:?} missing `phoneme_id_map`"))?;
+    let id_map_obj = id_map_val
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("voice config {path:?}: phoneme_id_map is not an object"))?;
 
     let mut phoneme_id_map: HashMap<String, Vec<i64>> = HashMap::with_capacity(id_map_obj.len());
     for (k, arr) in id_map_obj.iter() {
         let ids: Vec<i64> = arr
             .as_array()
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "voice config {path:?}: phoneme_id_map[{k:?}] is not an array"
-                )
+                anyhow::anyhow!("voice config {path:?}: phoneme_id_map[{k:?}] is not an array")
             })?
             .iter()
             .map(|n| {
@@ -657,10 +642,7 @@ mod tests {
     #[test]
     fn split_sentences_splits_on_colons_and_semicolons() {
         let out = split_sentences("Warning: fire hazard; stay back.");
-        assert_eq!(
-            out,
-            vec!["Warning:", "fire hazard;", "stay back."]
-        );
+        assert_eq!(out, vec!["Warning:", "fire hazard;", "stay back."]);
     }
 
     #[test]

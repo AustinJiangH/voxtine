@@ -10,9 +10,7 @@
 //! through their respective runtimes.
 
 use crate::host::allocation::{Allocation, AllocationGuard, PinnedThreadPool};
-use crate::host::preference::{
-    QosClass, TargetRequest, WorkloadKind, WorkloadPreference,
-};
+use crate::host::preference::{QosClass, TargetRequest, WorkloadKind, WorkloadPreference};
 use crate::host::target::ComputeTargetId;
 use crate::host::HostInventory;
 use std::sync::{Arc, Mutex};
@@ -60,10 +58,7 @@ impl ResourceAllocator {
         self.state.lock().map(|s| s.free_cores.len()).unwrap_or(0)
     }
 
-    pub fn allocate(
-        &self,
-        pref: &WorkloadPreference,
-    ) -> Result<Allocation, AllocationError> {
+    pub fn allocate(&self, pref: &WorkloadPreference) -> Result<Allocation, AllocationError> {
         for request in &pref.fallbacks {
             if let Some(alloc) = self.try_allocate(pref.workload, pref.qos, request)? {
                 return Ok(alloc);
@@ -79,9 +74,9 @@ impl ResourceAllocator {
         request: &TargetRequest,
     ) -> Result<Option<Allocation>, AllocationError> {
         match request {
-            TargetRequest::PinnedCpu { cores } => self
-                .alloc_cpu(workload, qos, *cores, *cores)
-                .map(Some),
+            TargetRequest::PinnedCpu { cores } => {
+                self.alloc_cpu(workload, qos, *cores, *cores).map(Some)
+            }
             TargetRequest::DedicatedCpu { min, prefer } => {
                 let take = (*prefer).min(self.free_cpu_count()).max(*min);
                 if take > self.free_cpu_count() {
@@ -214,7 +209,11 @@ mod tests {
             .chain(tts.pinned_core_ids())
             .collect();
         let unique: HashSet<usize> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), unique.len(), "core allocations overlapped: {ids:?}");
+        assert_eq!(
+            ids.len(),
+            unique.len(),
+            "core allocations overlapped: {ids:?}"
+        );
     }
 
     #[test]
@@ -238,6 +237,10 @@ mod tests {
             fallbacks: vec![TargetRequest::SharedCpu { threads: 4 }],
         };
         let _tts = alloc.allocate(&pref).unwrap();
-        assert_eq!(alloc.free_cpu_count(), 4, "SharedCpu should not consume partition");
+        assert_eq!(
+            alloc.free_cpu_count(),
+            4,
+            "SharedCpu should not consume partition"
+        );
     }
 }

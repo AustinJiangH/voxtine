@@ -18,8 +18,7 @@
 //! at boot than ship audibly broken audio.
 
 use crate::audio::voice_ux::{
-    ThinkingSoundBuildOutcome, ThinkingSoundBuffer, ThinkingSoundConfig,
-    ThinkingSoundOrchestrator,
+    ThinkingSoundBuffer, ThinkingSoundBuildOutcome, ThinkingSoundConfig, ThinkingSoundOrchestrator,
 };
 use crate::audio::{AudioSink, BargeInController};
 use crate::event::EngineEvent;
@@ -61,11 +60,8 @@ pub(crate) fn setup(
             };
             Ok(Some(tokio::spawn(orch.run())))
         }
-        ThinkingSoundBuildOutcome::Disabled
-        | ThinkingSoundBuildOutcome::Unsupported => Ok(None),
-        ThinkingSoundBuildOutcome::Error(e) => {
-            Err(e.context("thinking-sound build failed"))
-        }
+        ThinkingSoundBuildOutcome::Disabled | ThinkingSoundBuildOutcome::Unsupported => Ok(None),
+        ThinkingSoundBuildOutcome::Error(e) => Err(e.context("thinking-sound build failed")),
     }
 }
 

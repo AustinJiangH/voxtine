@@ -69,9 +69,7 @@ pub fn launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> SharedController {
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        log::error!(
-                            "engine thread: tokio runtime build failed: {e}"
-                        );
+                        log::error!("engine thread: tokio runtime build failed: {e}");
                         return Err(format!("tokio runtime build: {e}"));
                     }
                 };
@@ -245,18 +243,13 @@ async fn run_driver<R: tauri::Runtime>(
                 // restart the app to clear an Error.
                 let current = controller.snapshot().await;
                 let result = if matches!(current, EngineStatus::Error { .. }) {
-                    Err(
-                        "engine is in an error state; restart the app to recover"
-                            .to_string(),
-                    )
+                    Err("engine is in an error state; restart the app to recover".to_string())
                 } else {
                     match engine.as_ref() {
                         None => Err("engine not initialized".to_string()),
                         Some(e) => match e.start_conversation().await {
                             Ok(()) => {
-                                controller
-                                    .set_status(&app, EngineStatus::Active)
-                                    .await;
+                                controller.set_status(&app, EngineStatus::Active).await;
                                 Ok(())
                             }
                             Err(err) => Err(format!("{err:#}")),
@@ -274,9 +267,7 @@ async fn run_driver<R: tauri::Runtime>(
                 // engine…" flash users reported after hangup. If
                 // end_conversation fails (rare), we swap to Error.
                 if engine.is_some() {
-                    controller
-                        .set_status(&app, EngineStatus::Ready)
-                        .await;
+                    controller.set_status(&app, EngineStatus::Ready).await;
                     log::info!("engine: end_conversation requested");
                 }
                 let result = match engine.as_ref() {
@@ -365,10 +356,9 @@ async fn build_and_install<R: tauri::Runtime>(
     // the historical env vars (`VOXTINE_DISABLE_VPIO`,
     // `VOXTINE_DISABLE_COREML`) still override when set so existing
     // CLI workflows / test scripts keep working without code change.
-    let disable_vpio = env_truthy("VOXTINE_DISABLE_VPIO")
-        .unwrap_or(settings.advanced.disable_vpio);
-    let disable_coreml = env_truthy("VOXTINE_DISABLE_COREML")
-        .unwrap_or(settings.advanced.disable_coreml);
+    let disable_vpio = env_truthy("VOXTINE_DISABLE_VPIO").unwrap_or(settings.advanced.disable_vpio);
+    let disable_coreml =
+        env_truthy("VOXTINE_DISABLE_COREML").unwrap_or(settings.advanced.disable_coreml);
     let core_settings =
         build_engine_settings(&paths, active_voice, disable_coreml, &settings.models)?;
 
@@ -391,11 +381,7 @@ async fn build_and_install<R: tauri::Runtime>(
         .unwrap_or(settings.engine.thinking_enabled);
     builder = builder.with_thinking(thinking_enabled);
     log::info!("engine: thinking_enabled={thinking_enabled}");
-    if let Some(text) = config
-        .greeting
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(text) = config.greeting.as_deref().filter(|s| !s.trim().is_empty()) {
         builder = builder.with_greeting(GreetingConfig::text(text));
     }
     // Thinking sound takes precedence over filler when both are
@@ -465,9 +451,7 @@ async fn build_and_install<R: tauri::Runtime>(
                     let _ = events_tx.send(ev);
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    log::warn!(
-                        "engine driver event forwarder lagged by {n} events"
-                    );
+                    log::warn!("engine driver event forwarder lagged by {n} events");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     log::info!("engine broadcast closed; forwarder exiting");
@@ -558,7 +542,11 @@ fn resolve_paths(models: &crate::settings::ModelSettings) -> Result<ResolvedPath
             "VOXTINE_WHISPER_MODEL",
             "whisper-ggml/ggml-base.en.bin",
         ),
-        vad_file: pick(&models.vad, "VOXTINE_VAD_FILE", "silero-vad/silero_vad.onnx"),
+        vad_file: pick(
+            &models.vad,
+            "VOXTINE_VAD_FILE",
+            "silero-vad/silero_vad.onnx",
+        ),
         llm_file: pick(
             &models.llm,
             "VOXTINE_LLM_MODEL",
@@ -602,8 +590,7 @@ async fn build_mcp_registry(
     use std::sync::Arc;
     use std::time::Duration;
     use voxtine_core::mcp::{
-        McpClient, McpServerConfig, McpServerRegistry, McpStdioTransport,
-        McpTransportConfig,
+        McpClient, McpServerConfig, McpServerRegistry, McpStdioTransport, McpTransportConfig,
     };
 
     fn to_core_config(s: &crate::settings::McpServer) -> McpServerConfig {
@@ -704,9 +691,7 @@ async fn build_mcp_registry(
 
     let registry = builder.build();
     if registry.tool_defs().is_empty() {
-        log::warn!(
-            "engine: no MCP servers connected — booting without MCP"
-        );
+        log::warn!("engine: no MCP servers connected — booting without MCP");
         return None;
     }
     Some(Arc::new(registry))
@@ -746,9 +731,7 @@ struct ActiveVoice {
 /// id no longer exists, audio file missing on disk, manifest
 /// unreadable) all collapse to `None` with a `warn!` so engine boot
 /// continues without it.
-fn resolve_active_voice(
-    settings: &crate::settings::AppSettings,
-) -> Option<ActiveVoice> {
+fn resolve_active_voice(settings: &crate::settings::AppSettings) -> Option<ActiveVoice> {
     let id = settings.active_voice_id.as_deref()?;
     let voices_root = match crate::settings::voices_dir() {
         Ok(d) => d,
@@ -807,8 +790,7 @@ fn resolve_active_voice(
                 }
             }
         }
-        crate::voices::VoiceEngineKind::Kokoro
-        | crate::voices::VoiceEngineKind::Sine => None,
+        crate::voices::VoiceEngineKind::Kokoro | crate::voices::VoiceEngineKind::Sine => None,
     };
     Some(ActiveVoice {
         engine: manifest.engine,
@@ -991,7 +973,10 @@ fn build_tts_settings(
         "engine: TTS routing — tts_engine={:?}, active_voice_engine={:?}, has_reference={}",
         tts_engine.as_wire_str(),
         active_voice.as_ref().map(|v| format!("{:?}", v.engine)),
-        active_voice.as_ref().map(|v| v.reference.is_some()).unwrap_or(false),
+        active_voice
+            .as_ref()
+            .map(|v| v.reference.is_some())
+            .unwrap_or(false),
     );
     match tts_engine {
         TtsEngine::Kokoro => Ok(kokoro_tts(paths, &models.tts_kokoro_voice)),
@@ -1206,8 +1191,7 @@ fn kokoro_tts(paths: &ResolvedPaths, voice_name: &str) -> TtsSettings {
         voice: voice_opt,
         speed: 1.0,
         british_english,
-        max_phrase_chars:
-            voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
+        max_phrase_chars: voxtine_core::inference::architectures::kokoro::DEFAULT_MAX_PHRASE_CHARS,
         intra_op_threads: None,
     }
 }
@@ -1359,8 +1343,8 @@ mod tts_routing_tests {
         // can fix it instead of generic "no voice."
         let p = fake_paths();
         let v = Some(fake_voice_no_transcript(VoiceEngineKind::Qwen3Tts));
-        let err = build(&p, v, TtsEngine::Chatterbox)
-            .expect_err("Turbo without transcript should error");
+        let err =
+            build(&p, v, TtsEngine::Chatterbox).expect_err("Turbo without transcript should error");
         assert!(
             err.to_lowercase().contains("transcript"),
             "expected transcript-specific error, got: {err}"
@@ -1392,10 +1376,7 @@ mod tts_routing_tests {
     #[test]
     fn chatterbox_multilingual_accepts_borrowed_voices() {
         let p = fake_paths();
-        for borrowed_kind in [
-            VoiceEngineKind::Chatterbox,
-            VoiceEngineKind::Qwen3Tts,
-        ] {
+        for borrowed_kind in [VoiceEngineKind::Chatterbox, VoiceEngineKind::Qwen3Tts] {
             let v = Some(fake_voice(borrowed_kind, true));
             assert!(
                 matches!(
@@ -1407,7 +1388,9 @@ mod tts_routing_tests {
         }
         // Audio-only voice (no transcript) is also fine — MTL ignores
         // the transcript at synth time.
-        let v = Some(fake_voice_no_transcript(VoiceEngineKind::ChatterboxMultilingual));
+        let v = Some(fake_voice_no_transcript(
+            VoiceEngineKind::ChatterboxMultilingual,
+        ));
         assert!(matches!(
             build(&p, v, TtsEngine::ChatterboxMultilingual).unwrap(),
             TtsSettings::ChatterboxMultilingual { .. }

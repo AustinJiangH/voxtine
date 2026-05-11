@@ -71,7 +71,10 @@ impl std::fmt::Debug for FillerSource {
             Self::TtsPhrases(v) => write!(f, "TtsPhrases({v:?})"),
             Self::AudioFile(p) => write!(f, "AudioFile({p:?})"),
             Self::Adaptive { phrases, ambience } => {
-                write!(f, "Adaptive {{ phrases: {phrases:?}, ambience: {ambience:?} }}")
+                write!(
+                    f,
+                    "Adaptive {{ phrases: {phrases:?}, ambience: {ambience:?} }}"
+                )
             }
             Self::Custom(_) => f.write_str("Custom(..)"),
         }

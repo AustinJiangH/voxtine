@@ -217,8 +217,8 @@ impl Resampler {
                 break;
             }
             let start = self.next_input_idx;
-            let phase_slice = &self.phases[self.phase_idx * self.taps_per_phase
-                ..(self.phase_idx + 1) * self.taps_per_phase];
+            let phase_slice = &self.phases
+                [self.phase_idx * self.taps_per_phase..(self.phase_idx + 1) * self.taps_per_phase];
             let window = &self.pending[start..start + self.taps_per_phase];
             let acc: f32 = phase_slice
                 .iter()
@@ -304,7 +304,10 @@ fn reduce_fraction(n: usize, d: usize) -> (usize, usize) {
 /// `result[phase * (n/up) + tap]`. Phase `p` holds coefficients
 /// `filter[tap * up + p]` — the standard polyphase decomposition.
 fn build_polyphase_fir(n: usize, up: usize, cutoff_normalised: f32) -> Vec<f32> {
-    assert!(n.is_multiple_of(up), "filter length must be divisible by up");
+    assert!(
+        n.is_multiple_of(up),
+        "filter length must be divisible by up"
+    );
     let taps_per_phase = n / up;
     let mut taps = vec![0.0f32; n];
     let centre = (n - 1) as f32 / 2.0;
@@ -320,9 +323,7 @@ fn build_polyphase_fir(n: usize, up: usize, cutoff_normalised: f32) -> Vec<f32> 
         // Hann window; reaches zero at the endpoints. A Kaiser window
         // with β≈7 would trade a bit of transition for a deeper
         // stopband — Hann is good enough for ASR-rate audio.
-        let w = 0.5
-            - 0.5
-                * (2.0 * std::f32::consts::PI * i as f32 / (n - 1).max(1) as f32).cos();
+        let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1).max(1) as f32).cos();
         *tap = sinc * w * up as f32;
     }
 
@@ -378,7 +379,6 @@ impl<S: AudioSource> ResamplingAudioSource<S> {
             forwarder: None,
         }
     }
-
 }
 
 impl<S: AudioSource> AudioSource for ResamplingAudioSource<S> {

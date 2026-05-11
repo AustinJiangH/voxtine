@@ -37,11 +37,11 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use voxtine_core::inference::traits::TtsProvider;
 #[cfg(feature = "arch-kokoro")]
 use voxtine_core::inference::architectures::kokoro::{KokoroConfig, KokoroTts};
 #[cfg(feature = "arch-piper")]
 use voxtine_core::inference::architectures::piper::{PiperConfig, PiperTts};
+use voxtine_core::inference::traits::TtsProvider;
 
 fn write_wav_mono_f32(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     // Minimal PCM-16 WAV writer. Clips to [-1, 1] and quantises. Keeps
@@ -156,8 +156,10 @@ fn main() -> Result<()> {
     let text = args
         .next()
         .unwrap_or_else(|| "Hello, how are you today?".to_string());
-    let out_path =
-        PathBuf::from(args.next().unwrap_or_else(|| "target/tts-dump.wav".to_string()));
+    let out_path = PathBuf::from(
+        args.next()
+            .unwrap_or_else(|| "target/tts-dump.wav".to_string()),
+    );
 
     eprintln!("dump_tts:");
     eprintln!("  text: {text:?}");

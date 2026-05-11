@@ -16,7 +16,7 @@
 use crate::audio::core::barge_in::BargeInController;
 use crate::audio::vad::VadProvider;
 use crate::engine::pipeline::direct::{PipelineEvent, TurnMetrics};
-use crate::engine::pipeline::transcription::{AudioOutcome, Transcription, SttOutcome};
+use crate::engine::pipeline::transcription::{AudioOutcome, SttOutcome, Transcription};
 use crate::inference::brain::Brain;
 use crate::inference::traits::FinishReason;
 use crate::inference::traits::SttProvider;
@@ -74,8 +74,7 @@ where
             .stt
             .take()
             .expect("BrainPipeline::run_loop called twice on the same instance");
-        let (stt_cmd_tx, mut stt_result_rx) =
-            Transcription::<V>::spawn_stt(stt, 256, 16);
+        let (stt_cmd_tx, mut stt_result_rx) = Transcription::<V>::spawn_stt(stt, 256, 16);
 
         loop {
             tokio::select! {
@@ -106,7 +105,11 @@ where
         frame: AudioFrame,
         stt_cmd_tx: &mpsc::Sender<SttCommand>,
     ) -> Result<()> {
-        match self.transcription.handle_audio_frame(frame, stt_cmd_tx).await? {
+        match self
+            .transcription
+            .handle_audio_frame(frame, stt_cmd_tx)
+            .await?
+        {
             AudioOutcome::None | AudioOutcome::SpeechEnded { .. } => Ok(()),
             AudioOutcome::SpeechStarted { was_responding } => {
                 if was_responding {

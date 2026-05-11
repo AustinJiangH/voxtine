@@ -629,10 +629,7 @@ mod tests {
         let mut acc = SentenceAccumulator::new();
         assert!(acc.push("Hi").is_none());
         assert!(acc.push(".").is_none(), "Hi. is below MIN_LEN_TERMINAL");
-        assert_eq!(
-            acc.push(" there.").as_deref(),
-            Some("Hi. there."),
-        );
+        assert_eq!(acc.push(" there.").as_deref(), Some("Hi. there."),);
     }
 
     #[test]
@@ -679,10 +676,7 @@ mod tests {
         let mut acc = SentenceAccumulator::new();
         assert!(acc.push("Meeting at 10:30").is_none());
         assert!(acc.push(" sharp").is_none());
-        assert_eq!(
-            acc.push(".").as_deref(),
-            Some("Meeting at 10:30 sharp."),
-        );
+        assert_eq!(acc.push(".").as_deref(), Some("Meeting at 10:30 sharp."),);
     }
 
     #[test]

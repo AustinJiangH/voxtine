@@ -576,9 +576,7 @@ where
     // valid (we never start writing without holding the lock to
     // completion). Reclaim and continue rather than punish the
     // next caller for someone else's panic.
-    let _guard = SETTINGS_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut s = load();
     f(&mut s)?;
     save(&s)?;
@@ -632,8 +630,7 @@ pub fn model_cache_status() -> ModelCacheStatus {
             let present = if is_zip_bundle {
                 disk_path.is_dir()
             } else {
-                disk_path.is_file()
-                    && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                disk_path.is_file() && disk_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
             };
             let size_bytes = if is_zip_bundle {
                 disk_dir_size(&disk_path)

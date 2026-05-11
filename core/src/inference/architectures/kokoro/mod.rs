@@ -467,9 +467,7 @@ impl KokoroTts {
             .try_extract_tensor::<f32>()
             .context("extract Kokoro output tensor")?;
         let shape_vec: Vec<i64> = shape.as_ref().to_vec();
-        if shape_vec.is_empty()
-            || shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1)
-        {
+        if shape_vec.is_empty() || shape_vec[..shape_vec.len() - 1].iter().any(|&d| d != 1) {
             anyhow::bail!(
                 "unexpected Kokoro output shape {:?} (want leading dims all 1)",
                 shape_vec
@@ -550,17 +548,7 @@ fn split_sentences(text: &str, max_chars: usize) -> Vec<&str> {
     let is_break = |c: char| {
         matches!(
             c,
-            '.' | '!'
-                | '?'
-                | ';'
-                | ':'
-                | ','
-                | '。'
-                | '！'
-                | '？'
-                | '；'
-                | '，'
-                | '、'
+            '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '，' | '、'
         )
     };
 
@@ -676,11 +664,7 @@ fn pick_voice_path(dir: &Path, name: Option<&str>) -> Result<PathBuf> {
         if p.is_file() {
             return Ok(p);
         }
-        anyhow::bail!(
-            "KokoroTts: voice {:?} not found at {:?}",
-            n,
-            p
-        );
+        anyhow::bail!("KokoroTts: voice {:?} not found at {:?}", n, p);
     }
     let default = dir.join("af_heart.bin");
     if default.is_file() {
@@ -721,8 +705,8 @@ mod tests {
         // rather fail here so the regression is obvious.
         let misaki_en = [
             "ˈ", "ˌ", // stress
-            "b", "d", "f", "h", "j", "k", "l", "m", "n", "p", "s", "t", "v", "w", "z",
-            "ɡ", "ŋ", "ɹ", "ʃ", "ʒ", "ð", "θ", "ʤ", "ʧ", // consonants
+            "b", "d", "f", "h", "j", "k", "l", "m", "n", "p", "s", "t", "v", "w", "z", "ɡ", "ŋ",
+            "ɹ", "ʃ", "ʒ", "ð", "θ", "ʤ", "ʧ", // consonants
             "ə", "i", "u", "ɑ", "ɔ", "ɛ", "ɜ", "ɪ", "ʊ", "ʌ", // vowels
             "A", "I", "W", "Y", // diphthongs
             "ᵊ", // custom
@@ -885,10 +869,7 @@ mod tests {
             .expect("synthesize returns audio");
         assert_eq!(frame.sample_rate, KOKORO_SAMPLE_RATE);
         assert!(!frame.samples.is_empty(), "expected non-empty audio");
-        let peak = frame
-            .samples
-            .iter()
-            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        let peak = frame.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(
             peak > 0.05,
             "expected peak > 0.05 (real speech); got {peak:.4}"

@@ -341,9 +341,7 @@ mod tests {
     #[test]
     fn build_pre_applies_gain() {
         let cfg = ThinkingSoundConfig {
-            source: ThinkingSoundSource::Frames(Arc::<[AudioFrame]>::from(vec![frame(
-                4, 24_000,
-            )])),
+            source: ThinkingSoundSource::Frames(Arc::<[AudioFrame]>::from(vec![frame(4, 24_000)])),
             gain: 0.5,
             ..Default::default()
         };
@@ -388,9 +386,7 @@ mod tests {
     #[test]
     fn build_clamps_negative_gain() {
         let cfg = ThinkingSoundConfig {
-            source: ThinkingSoundSource::Frames(Arc::<[AudioFrame]>::from(vec![frame(
-                4, 24_000,
-            )])),
+            source: ThinkingSoundSource::Frames(Arc::<[AudioFrame]>::from(vec![frame(4, 24_000)])),
             gain: -0.5,
             ..Default::default()
         };

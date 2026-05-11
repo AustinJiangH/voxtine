@@ -275,8 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatches_to_the_owning_server() {
-        let invocations: Arc<StdMutex<Vec<(String, String)>>> =
-            Arc::new(StdMutex::new(Vec::new()));
+        let invocations: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
         let call_count = Arc::new(AtomicUsize::new(0));
         let mock: Arc<dyn McpClient> = Arc::new(MockClient {
             label: "fs".into(),
@@ -297,7 +296,11 @@ mod tests {
         };
         let outcome = dispatcher.dispatch(1, &call).await;
 
-        assert!(outcome.result.is_ok(), "expected success, got {:?}", outcome.result);
+        assert!(
+            outcome.result.is_ok(),
+            "expected success, got {:?}",
+            outcome.result
+        );
         assert_eq!(call_count.load(Ordering::Relaxed), 1);
         let invs = invocations.lock().unwrap();
         assert_eq!(invs[0].0, "read_file");

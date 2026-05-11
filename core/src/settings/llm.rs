@@ -75,9 +75,7 @@ impl LlmProvider for LlmBackend {
 pub enum LlmSettings {
     /// Canned-token mock. No model file; no allocation beyond tokens.
     /// For smoke tests, CI, and early frontend development.
-    Mock {
-        n_ctx: u32,
-    },
+    Mock { n_ctx: u32 },
     /// llama.cpp-backed real inference over a GGUF file. `model` is
     /// resolved via `ModelResolver`, so an absolute path, a filename
     /// under `VOXTINE_MODEL_PATH`, or a filename under `./models/` all
@@ -91,9 +89,7 @@ pub enum LlmSettings {
         threads: i32,
     },
     /// Apple Silicon MLX runtime. Placeholder — not yet wired up.
-    Mlx {
-        model: Option<PathBuf>,
-    },
+    Mlx { model: Option<PathBuf> },
     // Future variants, gated per backend:
     //   #[cfg(feature = "llm-openvino")]  OpenVino { model: Option<PathBuf>, n_ctx: u32 },
 }
@@ -115,9 +111,7 @@ impl LlmSettings {
         use crate::host::{QosClass, TargetRequest};
         use crate::host::{WorkloadKind, WorkloadPreference};
         match self {
-            LlmSettings::Mock { .. } => {
-                WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1)
-            }
+            LlmSettings::Mock { .. } => WorkloadPreference::pinned_cpu(WorkloadKind::Llm, 1),
             #[cfg(feature = "arch-llama-cpp")]
             LlmSettings::LlamaCpp { .. } => {
                 // CPU-only preference. llama.cpp's CUDA / Metal
@@ -171,11 +165,7 @@ impl LlmSettings {
         }
     }
 
-    pub fn build(
-        &self,
-        resolver: &ModelResolver,
-        models: &ModelsSettings,
-    ) -> Result<LlmBackend> {
+    pub fn build(&self, resolver: &ModelResolver, models: &ModelsSettings) -> Result<LlmBackend> {
         // `resolver` is only consulted by feature-gated backends;
         // silence the warning on builds that compile none of them.
         #[cfg(not(feature = "arch-llama-cpp"))]

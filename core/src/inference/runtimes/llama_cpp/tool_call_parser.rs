@@ -179,8 +179,8 @@ impl ToolCallParser {
                     // No close marker yet. Hold back a tail that could
                     // still match the start of `</tool_call>`; the rest
                     // stays buffered as marker content.
-                    let safe_len =
-                        self.marker_buf.len() - longest_prefix_match(&self.marker_buf, CLOSE_MARKER);
+                    let safe_len = self.marker_buf.len()
+                        - longest_prefix_match(&self.marker_buf, CLOSE_MARKER);
                     // marker_buf already has everything; we just need to
                     // make sure we don't ship a truncated close marker
                     // back through. There's nothing to emit downstream
@@ -338,7 +338,9 @@ mod tests {
         let out = parse_one("Hello, how can I help you today?");
         assert_eq!(
             out,
-            vec![ParsedEvent::Text("Hello, how can I help you today?".to_string())]
+            vec![ParsedEvent::Text(
+                "Hello, how can I help you today?".to_string()
+            )]
         );
     }
 
@@ -368,9 +370,8 @@ mod tests {
 
     #[test]
     fn text_before_and_after_marker_split_correctly() {
-        let out = parse_one(
-            r#"Let me check. <tool_call>{"name":"f","arguments":{}}</tool_call> Done."#,
-        );
+        let out =
+            parse_one(r#"Let me check. <tool_call>{"name":"f","arguments":{}}</tool_call> Done."#);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0], ParsedEvent::Text("Let me check. ".to_string()));
         match &out[1] {
@@ -401,19 +402,14 @@ mod tests {
         // No intermediate Text events should have leaked partial marker.
         for e in &out {
             if let ParsedEvent::Text(t) = e {
-                assert!(
-                    !t.contains("<tool"),
-                    "partial marker leaked as text: {t:?}"
-                );
+                assert!(!t.contains("<tool"), "partial marker leaked as text: {t:?}");
             }
         }
     }
 
     #[test]
     fn marker_split_one_char_per_push_yields_single_call() {
-        let out = parse_char_by_char(
-            r#"<tool_call>{"name":"f","arguments":{}}</tool_call>"#,
-        );
+        let out = parse_char_by_char(r#"<tool_call>{"name":"f","arguments":{}}</tool_call>"#);
         let calls: Vec<&ToolCall> = out
             .iter()
             .filter_map(|e| match e {
@@ -582,7 +578,9 @@ mod tests {
         let out = parse_one("Use the <em> tag for emphasis.");
         assert_eq!(
             out,
-            vec![ParsedEvent::Text("Use the <em> tag for emphasis.".to_string())]
+            vec![ParsedEvent::Text(
+                "Use the <em> tag for emphasis.".to_string()
+            )]
         );
     }
 

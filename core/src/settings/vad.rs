@@ -28,10 +28,7 @@ impl VadProvider for VadBackend {
 #[derive(Debug, Clone)]
 pub enum VadSettings {
     /// RMS-threshold fallback. No model file required.
-    Energy {
-        sample_rate: u32,
-        threshold: f32,
-    },
+    Energy { sample_rate: u32, threshold: f32 },
     /// Silero v5 via ONNX.
     Silero {
         /// Model path. `None` → use [`ModelsSettings::vad_silero`].
@@ -62,26 +59,16 @@ impl VadSettings {
         &self,
         _host: &crate::host::HostInventory,
     ) -> crate::host::WorkloadPreference {
-        crate::host::WorkloadPreference::pinned_cpu(
-            crate::host::WorkloadKind::Vad,
-            1,
-        )
+        crate::host::WorkloadPreference::pinned_cpu(crate::host::WorkloadKind::Vad, 1)
     }
 
     /// VAD has no per-allocation tuning today (the ORT session is
     /// built with library defaults).
-    pub fn apply_allocation(
-        &mut self,
-        _alloc: &crate::host::Allocation,
-    ) -> Result<()> {
+    pub fn apply_allocation(&mut self, _alloc: &crate::host::Allocation) -> Result<()> {
         Ok(())
     }
 
-    pub fn build(
-        &self,
-        resolver: &ModelResolver,
-        models: &ModelsSettings,
-    ) -> Result<VadBackend> {
+    pub fn build(&self, resolver: &ModelResolver, models: &ModelsSettings) -> Result<VadBackend> {
         match self {
             VadSettings::Energy {
                 sample_rate,

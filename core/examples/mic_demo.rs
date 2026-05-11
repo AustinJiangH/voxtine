@@ -9,12 +9,12 @@
 use anyhow::Result;
 use std::time::Instant;
 use voxtine_core::audio::EnergyVad;
+use voxtine_core::engine::pipeline::direct::TurnMetrics;
 use voxtine_core::engine::{AgentHandler, EngineBuilder};
+use voxtine_core::inference::traits::SineToneTts;
 use voxtine_core::inference::traits::{LlmConfig, MistralEngine};
 use voxtine_core::inference::traits::{SttProvider, Transcript};
-use voxtine_core::inference::traits::SineToneTts;
 use voxtine_core::media::AudioFrame;
-use voxtine_core::engine::pipeline::direct::TurnMetrics;
 
 /// Stub STT: returns a fixed response on every finalisation. Lets the
 /// demo run without a Whisper model.

@@ -904,9 +904,9 @@ impl Qwen3TtsEngine {
         let mut generated_history: Vec<Vec<i64>> = vec![Vec::new(); NUM_CODE_GROUPS];
 
         let mut steps: u32 = 0;
-        let max_steps = self.max_new_tokens.min(
-            (TALKER_MAX_SEQ_LEN - TALKER_PREFILL_LEN) as u32
-        );
+        let max_steps = self
+            .max_new_tokens
+            .min((TALKER_MAX_SEQ_LEN - TALKER_PREFILL_LEN) as u32);
 
         // The text-token cursor walks through `text_tokens`; once
         // exhausted, subsequent Talker steps feed TTS_PAD (matches
@@ -1091,11 +1091,7 @@ impl Qwen3TtsEngine {
             .try_extract_tensor::<f32>()
             .context("Qwen3TtsEngine: extract text_embed_proj output")?;
         let shape: Vec<i64> = shape.as_ref().to_vec();
-        if shape.len() != 3
-            || shape[0] != 1
-            || shape[1] != l
-            || shape[2] != TALKER_HIDDEN as i64
-        {
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != l || shape[2] != TALKER_HIDDEN as i64 {
             anyhow::bail!(
                 "Qwen3TtsEngine: unexpected text_embed_proj output shape {:?} (want [1, {}, {}])",
                 shape,
@@ -1126,11 +1122,7 @@ impl Qwen3TtsEngine {
             .try_extract_tensor::<f32>()
             .context("Qwen3TtsEngine: extract talker_codec_embed output")?;
         let shape: Vec<i64> = shape.as_ref().to_vec();
-        if shape.len() != 3
-            || shape[0] != 1
-            || shape[1] != l
-            || shape[2] != TALKER_HIDDEN as i64
-        {
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != l || shape[2] != TALKER_HIDDEN as i64 {
             anyhow::bail!(
                 "Qwen3TtsEngine: unexpected talker_codec_embed output shape {:?} (want [1, {}, {}])",
                 shape,
@@ -1177,7 +1169,6 @@ impl TtsProvider for Qwen3TtsEngine {
         }
         Ok(())
     }
-
 }
 
 // ---------------------------------------------------------------------
@@ -1616,11 +1607,8 @@ fn encode_voice(session: &mut Session, voice: &VoiceReference) -> Result<VoiceCa
             mel_t[t * mel::N_MELS + m] = mel_data[m * n_frames + t];
         }
     }
-    let mel_tensor = Tensor::from_array((
-        [1_i64, n_frames as i64, mel::N_MELS as i64],
-        mel_t,
-    ))
-    .context("Qwen3TtsEngine: build speaker_encoder mel_spec")?;
+    let mel_tensor = Tensor::from_array(([1_i64, n_frames as i64, mel::N_MELS as i64], mel_t))
+        .context("Qwen3TtsEngine: build speaker_encoder mel_spec")?;
     let outputs = session
         .run(ort::inputs!["mel_spec" => mel_tensor])
         .context("Qwen3TtsEngine: speaker_encoder session run")?;
@@ -1673,17 +1661,7 @@ fn split_sentences(text: &str, max_chars: usize) -> Vec<&str> {
     let is_break = |c: char| {
         matches!(
             c,
-            '.' | '!'
-                | '?'
-                | ';'
-                | ':'
-                | ','
-                | '。'
-                | '！'
-                | '？'
-                | '；'
-                | '，'
-                | '、'
+            '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '，' | '、'
         )
     };
 
@@ -1769,7 +1747,12 @@ impl KvCache {
     }
 
     fn shape(&self) -> [i64; 4] {
-        [1, self.kv_heads as i64, self.seq_len as i64, self.head_dim as i64]
+        [
+            1,
+            self.kv_heads as i64,
+            self.seq_len as i64,
+            self.head_dim as i64,
+        ]
     }
 
     /// Move the layer-i key buffer out for tensor construction. The
@@ -1834,28 +1817,17 @@ fn run_talker_prefill(
 ) -> Result<TalkerStepOutput> {
     let q_len = cache_position.len() as i64;
     let total = TALKER_MAX_SEQ_LEN as i64;
-    let inputs_embeds_t = Tensor::from_array((
-        [1_i64, q_len, TALKER_HIDDEN as i64],
-        inputs_embeds.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_prefill inputs_embeds")?;
+    let inputs_embeds_t =
+        Tensor::from_array(([1_i64, q_len, TALKER_HIDDEN as i64], inputs_embeds.to_vec()))
+            .context("Qwen3TtsEngine: build talker_prefill inputs_embeds")?;
     let cache_pos_t = Tensor::from_array(([q_len], cache_position.to_vec()))
         .context("Qwen3TtsEngine: build talker_prefill cache_position")?;
-    let attn_t = Tensor::from_array((
-        [1_i64, 1, q_len, total],
-        attention_mask.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_prefill attention_mask")?;
-    let cos_t = Tensor::from_array((
-        [1_i64, 1, q_len, TALKER_HEAD_DIM as i64],
-        cos_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_prefill cos_rope")?;
-    let sin_t = Tensor::from_array((
-        [1_i64, 1, q_len, TALKER_HEAD_DIM as i64],
-        sin_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_prefill sin_rope")?;
+    let attn_t = Tensor::from_array(([1_i64, 1, q_len, total], attention_mask.to_vec()))
+        .context("Qwen3TtsEngine: build talker_prefill attention_mask")?;
+    let cos_t = Tensor::from_array(([1_i64, 1, q_len, TALKER_HEAD_DIM as i64], cos_rope.to_vec()))
+        .context("Qwen3TtsEngine: build talker_prefill cos_rope")?;
+    let sin_t = Tensor::from_array(([1_i64, 1, q_len, TALKER_HEAD_DIM as i64], sin_rope.to_vec()))
+        .context("Qwen3TtsEngine: build talker_prefill sin_rope")?;
 
     let mut named = ort::inputs![
         "inputs_embeds" => inputs_embeds_t,
@@ -1908,28 +1880,17 @@ fn run_talker_step(
 ) -> Result<TalkerStepOutput> {
     let q_len = cache_position.len() as i64;
     let total = TALKER_MAX_SEQ_LEN as i64;
-    let inputs_embeds_t = Tensor::from_array((
-        [1_i64, q_len, TALKER_HIDDEN as i64],
-        inputs_embeds.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_step inputs_embeds")?;
+    let inputs_embeds_t =
+        Tensor::from_array(([1_i64, q_len, TALKER_HIDDEN as i64], inputs_embeds.to_vec()))
+            .context("Qwen3TtsEngine: build talker_step inputs_embeds")?;
     let cache_pos_t = Tensor::from_array(([q_len], cache_position.to_vec()))
         .context("Qwen3TtsEngine: build talker_step cache_position")?;
-    let attn_t = Tensor::from_array((
-        [1_i64, 1, q_len, total],
-        attention_mask.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_step attention_mask")?;
-    let cos_t = Tensor::from_array((
-        [1_i64, 1, q_len, TALKER_HEAD_DIM as i64],
-        cos_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_step cos_rope")?;
-    let sin_t = Tensor::from_array((
-        [1_i64, 1, q_len, TALKER_HEAD_DIM as i64],
-        sin_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build talker_step sin_rope")?;
+    let attn_t = Tensor::from_array(([1_i64, 1, q_len, total], attention_mask.to_vec()))
+        .context("Qwen3TtsEngine: build talker_step attention_mask")?;
+    let cos_t = Tensor::from_array(([1_i64, 1, q_len, TALKER_HEAD_DIM as i64], cos_rope.to_vec()))
+        .context("Qwen3TtsEngine: build talker_step cos_rope")?;
+    let sin_t = Tensor::from_array(([1_i64, 1, q_len, TALKER_HEAD_DIM as i64], sin_rope.to_vec()))
+        .context("Qwen3TtsEngine: build talker_step sin_rope")?;
 
     let mut named = ort::inputs![
         "inputs_embeds" => inputs_embeds_t,
@@ -2061,10 +2022,7 @@ fn local_depth_pass(
     // So:
     //   group 1: offset = TALKER_VOCAB
     //   group g (>= 2): offset = TALKER_VOCAB + (g - 1) * LOCAL_VOCAB
-    let mut prev_embed = run_codec_embed_one(
-        talker_codec_embed,
-        tok1 + TALKER_VOCAB as u32,
-    )?;
+    let mut prev_embed = run_codec_embed_one(talker_codec_embed, tok1 + TALKER_VOCAB as u32)?;
     sum_embeds_add(&mut sum_embeds, &prev_embed);
 
     // Steps 2..15.
@@ -2139,29 +2097,18 @@ fn run_local_prefill(
 ) -> Result<Vec<f32>> {
     let q_len = cache_position.len() as i64;
     let total = LOCAL_MAX_SEQ_LEN as i64;
-    let inputs_embeds_t = Tensor::from_array((
-        [1_i64, q_len, TALKER_HIDDEN as i64],
-        inputs_embeds.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_prefill inputs_embeds")?;
+    let inputs_embeds_t =
+        Tensor::from_array(([1_i64, q_len, TALKER_HIDDEN as i64], inputs_embeds.to_vec()))
+            .context("Qwen3TtsEngine: build local_prefill inputs_embeds")?;
     let cache_pos_t = Tensor::from_array(([q_len], cache_position.to_vec()))
         .context("Qwen3TtsEngine: build local_prefill cache_position")?;
-    let attn_t = Tensor::from_array((
-        [1_i64, 1, q_len, total],
-        attention_mask.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_prefill attention_mask")?;
+    let attn_t = Tensor::from_array(([1_i64, 1, q_len, total], attention_mask.to_vec()))
+        .context("Qwen3TtsEngine: build local_prefill attention_mask")?;
     // Local rope is rank-3: [1, q_len, head_dim].
-    let cos_t = Tensor::from_array((
-        [1_i64, q_len, LOCAL_HEAD_DIM as i64],
-        cos_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_prefill cos_rope")?;
-    let sin_t = Tensor::from_array((
-        [1_i64, q_len, LOCAL_HEAD_DIM as i64],
-        sin_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_prefill sin_rope")?;
+    let cos_t = Tensor::from_array(([1_i64, q_len, LOCAL_HEAD_DIM as i64], cos_rope.to_vec()))
+        .context("Qwen3TtsEngine: build local_prefill cos_rope")?;
+    let sin_t = Tensor::from_array(([1_i64, q_len, LOCAL_HEAD_DIM as i64], sin_rope.to_vec()))
+        .context("Qwen3TtsEngine: build local_prefill sin_rope")?;
 
     let mut named = ort::inputs![
         "inputs_embeds" => inputs_embeds_t,
@@ -2210,28 +2157,17 @@ fn run_local_step(
 ) -> Result<Vec<f32>> {
     let q_len = cache_position.len() as i64;
     let total = LOCAL_MAX_SEQ_LEN as i64;
-    let inputs_embeds_t = Tensor::from_array((
-        [1_i64, q_len, TALKER_HIDDEN as i64],
-        inputs_embeds.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_step inputs_embeds")?;
+    let inputs_embeds_t =
+        Tensor::from_array(([1_i64, q_len, TALKER_HIDDEN as i64], inputs_embeds.to_vec()))
+            .context("Qwen3TtsEngine: build local_step inputs_embeds")?;
     let cache_pos_t = Tensor::from_array(([q_len], cache_position.to_vec()))
         .context("Qwen3TtsEngine: build local_step cache_position")?;
-    let attn_t = Tensor::from_array((
-        [1_i64, 1, q_len, total],
-        attention_mask.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_step attention_mask")?;
-    let cos_t = Tensor::from_array((
-        [1_i64, q_len, LOCAL_HEAD_DIM as i64],
-        cos_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_step cos_rope")?;
-    let sin_t = Tensor::from_array((
-        [1_i64, q_len, LOCAL_HEAD_DIM as i64],
-        sin_rope.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_step sin_rope")?;
+    let attn_t = Tensor::from_array(([1_i64, 1, q_len, total], attention_mask.to_vec()))
+        .context("Qwen3TtsEngine: build local_step attention_mask")?;
+    let cos_t = Tensor::from_array(([1_i64, q_len, LOCAL_HEAD_DIM as i64], cos_rope.to_vec()))
+        .context("Qwen3TtsEngine: build local_step cos_rope")?;
+    let sin_t = Tensor::from_array(([1_i64, q_len, LOCAL_HEAD_DIM as i64], sin_rope.to_vec()))
+        .context("Qwen3TtsEngine: build local_step sin_rope")?;
 
     let mut named = ort::inputs![
         "inputs_embeds" => inputs_embeds_t,
@@ -2271,11 +2207,8 @@ fn run_local_step(
 /// Run the batched local lm_head: hidden `[1, 1024]` → `[15, 2048]`
 /// flattened.
 fn run_local_lm_head(session: &mut Session, hidden: &[f32]) -> Result<Vec<f32>> {
-    let hidden_t = Tensor::from_array((
-        [1_i64, LOCAL_HIDDEN as i64],
-        hidden.to_vec(),
-    ))
-    .context("Qwen3TtsEngine: build local_lm_head hidden_states")?;
+    let hidden_t = Tensor::from_array(([1_i64, LOCAL_HIDDEN as i64], hidden.to_vec()))
+        .context("Qwen3TtsEngine: build local_lm_head hidden_states")?;
     let outputs = session
         .run(ort::inputs!["hidden_states" => hidden_t])
         .context("Qwen3TtsEngine: local_lm_head session run")?;
@@ -2294,11 +2227,7 @@ fn run_codec_embed_one(session: &mut Session, id: u32) -> Result<Vec<f32>> {
     let outputs = session
         .run(ort::inputs!["codec_ids" => input])
         .context("Qwen3TtsEngine: codec_embed session run")?;
-    extract_named_f32(
-        &outputs,
-        "codec_emb",
-        &[1, 1, TALKER_HIDDEN as i64],
-    )
+    extract_named_f32(&outputs, "codec_emb", &[1, 1, TALKER_HIDDEN as i64])
 }
 
 /// Drain the audio-token buffer through the codec decoder. Full
@@ -2325,8 +2254,7 @@ fn run_codec_decoder_drain(
     }
 
     // Initial caches (zero-init).
-    let mut hidden_state_cache: Vec<f32> =
-        vec![0.0f32; CODEC_LATENT_DIM * CODEC_DECODER_LEFT_CTX];
+    let mut hidden_state_cache: Vec<f32> = vec![0.0f32; CODEC_LATENT_DIM * CODEC_DECODER_LEFT_CTX];
     let mut pre_conv_cache: Vec<f32> = vec![0.0f32; CODEC_CODEBOOK_DIM * 2];
     let mut codec_kv = KvCache::zeros(
         CODEC_LAYERS,
@@ -2526,7 +2454,11 @@ fn run_codec_decoder_step(
     ))
     .context("Qwen3TtsEngine: build codec_decoder codes")?;
     let hidden_t = Tensor::from_array((
-        [1_i64, CODEC_LATENT_DIM as i64, CODEC_DECODER_LEFT_CTX as i64],
+        [
+            1_i64,
+            CODEC_LATENT_DIM as i64,
+            CODEC_DECODER_LEFT_CTX as i64,
+        ],
         hidden_state_cache.to_vec(),
     ))
     .context("Qwen3TtsEngine: build codec_decoder hidden_state_cache")?;
@@ -2621,9 +2553,9 @@ fn extract_named_f32_any(
     outputs: &ort::session::SessionOutputs<'_>,
     name: &str,
 ) -> Result<(Vec<f32>, Vec<i64>)> {
-    let value = outputs.get(name).ok_or_else(|| {
-        anyhow::anyhow!("Qwen3TtsEngine: ONNX output `{name}` missing")
-    })?;
+    let value = outputs
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("Qwen3TtsEngine: ONNX output `{name}` missing"))?;
     let (shape, data) = value
         .try_extract_tensor::<f32>()
         .with_context(|| format!("Qwen3TtsEngine: extract `{name}`"))?;
@@ -2731,9 +2663,9 @@ mod tests {
         // be penalised. Token 5 appears inside the window; should be.
         let mut logits = vec![4.0f32, 0.0, 0.0, 0.0, 0.0, 4.0];
         let mut generated: Vec<i64> = vec![0]; // far-back occurrence
-        // Pad with 20 junk tokens so token 0 falls outside the
-        // sliding 5-token penalty window. Same item by design — we
-        // just need *anything* unrelated.
+                                               // Pad with 20 junk tokens so token 0 falls outside the
+                                               // sliding 5-token penalty window. Same item by design — we
+                                               // just need *anything* unrelated.
         generated.extend(std::iter::repeat_n(99i64, 20));
         generated.push(5); // recent
         apply_repetition_penalty(&mut logits, &generated, 2.0, 5);
@@ -2788,9 +2720,9 @@ mod tests {
         assert!(logits[CODEC_EOS as usize].is_finite());
         // Other special / text-side ids in [LOCAL_VOCAB, TALKER_VOCAB)
         // are -inf.
-        assert!(logits[CODEC_THINK as usize]== f32::NEG_INFINITY);
-        assert!(logits[CODEC_BOS as usize]== f32::NEG_INFINITY);
-        assert!(logits[CODEC_PAD as usize]== f32::NEG_INFINITY);
+        assert!(logits[CODEC_THINK as usize] == f32::NEG_INFINITY);
+        assert!(logits[CODEC_BOS as usize] == f32::NEG_INFINITY);
+        assert!(logits[CODEC_PAD as usize] == f32::NEG_INFINITY);
     }
 
     // ---- argmax + punc_norm sanity ----------------------------------
@@ -2940,7 +2872,10 @@ mod tests {
                 break;
             }
         }
-        assert!(nonzero_seen, "seed=0 produced all zeros — degenerate xorshift state");
+        assert!(
+            nonzero_seen,
+            "seed=0 produced all zeros — degenerate xorshift state"
+        );
     }
 
     /// `sample_token` picks the highest-probability index when
@@ -3045,10 +2980,10 @@ mod tests {
         let Some(voice_wav) = std::env::var_os("VOXTINE_QWEN3TTS_VOICE_WAV") else {
             panic!("VOXTINE_QWEN3TTS_VOICE_WAV must be set when VOXTINE_QWEN3TTS_DIR is set");
         };
-        let transcript = std::env::var("VOXTINE_QWEN3TTS_VOICE_TXT")
-            .unwrap_or_else(|_| String::from(""));
-        let voice = VoiceReference::load_wav(&voice_wav, transcript)
-            .expect("VoiceReference::load_wav");
+        let transcript =
+            std::env::var("VOXTINE_QWEN3TTS_VOICE_TXT").unwrap_or_else(|_| String::from(""));
+        let voice =
+            VoiceReference::load_wav(&voice_wav, transcript).expect("VoiceReference::load_wav");
         let cfg = Qwen3TtsConfig::new(PathBuf::from(model_dir), voice, "en");
         let mut engine = Qwen3TtsEngine::new(cfg).expect("Qwen3TtsEngine::new");
         assert_eq!(engine.sample_rate(), OUTPUT_SAMPLE_RATE);
@@ -3214,15 +3149,15 @@ mod tests {
             .take(CODEC_SLIDING_WINDOW)
             .skip(step_idx + 1)
         {
-            assert!(m.is_infinite(), "row 0 col {c} should be masked at boundary");
+            assert!(
+                m.is_infinite(),
+                "row 0 col {c} should be masked at boundary"
+            );
         }
 
         // Row 3 (last row of the chunk): all 72 cols unmasked.
         let row3 = 3 * CODEC_SLIDING_WINDOW;
-        for (c, m) in mask[row3..row3 + CODEC_SLIDING_WINDOW]
-            .iter()
-            .enumerate()
-        {
+        for (c, m) in mask[row3..row3 + CODEC_SLIDING_WINDOW].iter().enumerate() {
             assert_eq!(*m, 0.0, "row 3 col {c} should be unmasked at boundary");
         }
     }

@@ -49,7 +49,7 @@ use anyhow::{Context, Result};
 use ort::session::Session;
 use ort::value::Tensor;
 use rustfft::num_complex::Complex32;
-use rustfft::{FftPlanner, num_complex::Complex};
+use rustfft::{num_complex::Complex, FftPlanner};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -455,16 +455,12 @@ impl WhisperTokens {
             .ok_or_else(|| anyhow::anyhow!("tokenizer missing <|notimestamps|>"))?;
 
         let (language, transcribe) = if model_config.is_multilingual {
-            let lang = tok
-                .token_to_id(&format!("<|{language}|>"))
-                .ok_or_else(|| anyhow::anyhow!(
-                    "multilingual Whisper tokenizer missing <|{language}|>"
-                ))?;
-            let task = tok
-                .token_to_id("<|transcribe|>")
-                .ok_or_else(|| anyhow::anyhow!(
-                    "multilingual Whisper tokenizer missing <|transcribe|>"
-                ))?;
+            let lang = tok.token_to_id(&format!("<|{language}|>")).ok_or_else(|| {
+                anyhow::anyhow!("multilingual Whisper tokenizer missing <|{language}|>")
+            })?;
+            let task = tok.token_to_id("<|transcribe|>").ok_or_else(|| {
+                anyhow::anyhow!("multilingual Whisper tokenizer missing <|transcribe|>")
+            })?;
             (Some(lang), Some(task))
         } else {
             (None, None)
@@ -578,10 +574,7 @@ impl WhisperOnnxEngine {
             ],
         )
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "WhisperOnnxEngine: no decoder_model*.onnx under {:?}",
-                dir
-            )
+            anyhow::anyhow!("WhisperOnnxEngine: no decoder_model*.onnx under {:?}", dir)
         })?;
         let tokenizer_path = dir.join("tokenizer.json");
         if !tokenizer_path.exists() {
@@ -726,7 +719,9 @@ impl WhisperOnnxEngine {
         let warmup_audio: Vec<f32> = {
             let sr = engine.config.sample_rate;
             let step = std::f32::consts::TAU * 440.0 / sr as f32;
-            (0..sr as usize).map(|n| 0.2 * (n as f32 * step).sin()).collect()
+            (0..sr as usize)
+                .map(|n| 0.2 * (n as f32 * step).sin())
+                .collect()
         };
         let mel = log_mel_spectrogram(
             &warmup_audio,
@@ -734,7 +729,10 @@ impl WhisperOnnxEngine {
             &engine.window,
             engine.model_config.n_mels,
         );
-        match engine.run_encoder(mel).and_then(|(h, s)| engine.run_decoder(h, s)) {
+        match engine
+            .run_encoder(mel)
+            .and_then(|(h, s)| engine.run_decoder(h, s))
+        {
             Ok(_) => {
                 tracing::info!(
                     ms = warmup_started.elapsed().as_millis() as u64,
@@ -810,10 +808,8 @@ impl WhisperOnnxEngine {
             .filter(|o| o.name().starts_with("past_key_values"))
             .filter_map(|o| {
                 if let ort::value::ValueType::Tensor { shape, .. } = o.dtype() {
-                    let concrete: Vec<i64> = shape
-                        .iter()
-                        .map(|d| if *d < 0 { 0 } else { *d })
-                        .collect();
+                    let concrete: Vec<i64> =
+                        shape.iter().map(|d| if *d < 0 { 0 } else { *d }).collect();
                     Some((o.name().to_string(), concrete))
                 } else {
                     None
@@ -840,11 +836,7 @@ impl WhisperOnnxEngine {
     /// Re-feeds the entire growing token prefix on every step. O(n²)
     /// per token; the merged variant ([`Self::run_decoder_merged`])
     /// replaces this with O(n).
-    fn run_decoder_legacy(
-        &mut self,
-        hidden: Vec<f32>,
-        hidden_shape: Vec<i64>,
-    ) -> Result<String> {
+    fn run_decoder_legacy(&mut self, hidden: Vec<f32>, hidden_shape: Vec<i64>) -> Result<String> {
         let mut ids: Vec<u32> = self.tokens.prompt_ids();
         let eot = self.tokens.eot;
         let max_total = MAX_TOTAL_TOKENS + 1;
@@ -930,8 +922,8 @@ impl WhisperOnnxEngine {
                 .context("build input_ids tensor")?;
             let encoder_hidden = Tensor::from_array((hidden_shape.clone(), hidden.clone()))
                 .context("build encoder_hidden_states tensor")?;
-            let cache_branch = Tensor::from_array(([1_i64], vec![use_cache]))
-                .context("build use_cache_branch")?;
+            let cache_branch =
+                Tensor::from_array(([1_i64], vec![use_cache])).context("build use_cache_branch")?;
 
             let mut inputs = ort::inputs![
                 "input_ids" => input_ids_tensor,
@@ -1228,7 +1220,10 @@ fn strip_whisper_hallucinations(text: &str) -> String {
     // Drop common music-note unicode markers first — they show up as
     // standalone annotations. Operating char-wise so the bracket-skip
     // below doesn't have to worry about multi-byte sequences.
-    let without_notes: String = text.chars().filter(|c| !matches!(c, '♪' | '♫' | '♬')).collect();
+    let without_notes: String = text
+        .chars()
+        .filter(|c| !matches!(c, '♪' | '♫' | '♬'))
+        .collect();
 
     // Strip [ ... ] and ( ... ) annotations. A single bracket at the
     // end with no close is treated as "rest of string is inside the
@@ -1268,7 +1263,10 @@ fn strip_whisper_hallucinations(text: &str) -> String {
 
     // Trim whitespace + leading speech-start artifacts (a standalone
     // "-" or em-dash that Whisper likes to emit on its own).
-    out.trim().trim_start_matches(['-', '–', '—', '*']).trim().to_string()
+    out.trim()
+        .trim_start_matches(['-', '–', '—', '*'])
+        .trim()
+        .to_string()
 }
 
 /// Quick stats over an audio slice. `peak` = max absolute amplitude;
@@ -1306,7 +1304,11 @@ fn audio_stats(samples: &[f32]) -> (f32, f32, f32, usize) {
 /// Write a slice of f32 mono samples to a 16-bit-PCM WAV file.
 /// Diagnostic only — used by the `VOXTINE_STT_DUMP_DIR` env-gated
 /// dump in `transcribe`. Minimal RIFF header; no bells, no whistles.
-fn dump_pcm16_wav(path: &std::path::Path, samples: &[f32], sample_rate: u32) -> std::io::Result<()> {
+fn dump_pcm16_wav(
+    path: &std::path::Path,
+    samples: &[f32],
+    sample_rate: u32,
+) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1383,10 +1385,7 @@ mod tests {
             strip_whisper_hallucinations("[silence] hello there"),
             "hello there"
         );
-        assert_eq!(
-            strip_whisper_hallucinations("- Hello."),
-            "Hello."
-        );
+        assert_eq!(strip_whisper_hallucinations("- Hello."), "Hello.");
     }
 
     #[test]
@@ -1401,7 +1400,9 @@ mod tests {
         let cfg = SttConfig {
             model_path: String::new(),
             sample_rate: 0,
-            use_gpu: false, intra_op_threads: None, disable_coreml: false,
+            use_gpu: false,
+            intra_op_threads: None,
+            disable_coreml: false,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1414,7 +1415,9 @@ mod tests {
         let cfg = SttConfig {
             model_path: "definitely/does/not/exist".to_string(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None, disable_coreml: false,
+            use_gpu: false,
+            intra_op_threads: None,
+            disable_coreml: false,
             initial_prompt: None,
         };
         assert!(WhisperOnnxEngine::new(cfg).is_err());
@@ -1440,21 +1443,27 @@ mod tests {
         for m in 0..DEFAULT_N_MELS {
             let row = &fb[m * n_bins..(m + 1) * n_bins];
             // Find the argmax, then check up-then-down.
-            let (peak_idx, _peak) = row
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| {
-                    if *v > acc.1 {
-                        (i, *v)
-                    } else {
-                        acc
-                    }
-                });
+            let (peak_idx, _peak) =
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| {
+                        if *v > acc.1 {
+                            (i, *v)
+                        } else {
+                            acc
+                        }
+                    });
             for i in 1..=peak_idx {
-                assert!(row[i] >= row[i - 1] - 1e-6, "row {m} not monotonic rising at bin {i}");
+                assert!(
+                    row[i] >= row[i - 1] - 1e-6,
+                    "row {m} not monotonic rising at bin {i}"
+                );
             }
             for i in peak_idx + 1..n_bins {
-                assert!(row[i] <= row[i - 1] + 1e-6, "row {m} not monotonic falling at bin {i}");
+                assert!(
+                    row[i] <= row[i - 1] + 1e-6,
+                    "row {m} not monotonic falling at bin {i}"
+                );
             }
         }
     }
@@ -1509,7 +1518,10 @@ mod tests {
         let mel = log_mel_spectrogram(&silence, &fb, &win, DEFAULT_N_MELS);
         for &v in &mel {
             assert!(v.is_finite(), "non-finite mel value in silence");
-            assert!((-5.0..=1.5).contains(&v), "mel value {v} out of plausible range");
+            assert!(
+                (-5.0..=1.5).contains(&v),
+                "mel value {v} out of plausible range"
+            );
         }
     }
 
@@ -1544,7 +1556,10 @@ mod tests {
                 b"fmt " => {
                     channels = u16::from_le_bytes([bytes[i + 2], bytes[i + 3]]);
                     sr = u32::from_le_bytes([
-                        bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+                        bytes[i + 4],
+                        bytes[i + 5],
+                        bytes[i + 6],
+                        bytes[i + 7],
                     ]);
                     bits = u16::from_le_bytes([bytes[i + 14], bytes[i + 15]]);
                 }
@@ -1610,11 +1625,12 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None, disable_coreml: false,
+            use_gpu: false,
+            intra_op_threads: None,
+            disable_coreml: false,
             initial_prompt: None,
         };
-        let mut engine =
-            WhisperOnnxEngine::new(cfg).expect("engine constructs from bundled model");
+        let mut engine = WhisperOnnxEngine::new(cfg).expect("engine constructs from bundled model");
         engine.push_audio(&AudioFrame::new_mono(samples, 16_000));
         let t = engine.transcribe(true).expect("transcribe ok");
         eprintln!("jfk transcript: {:?}", t.text);
@@ -1674,7 +1690,9 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None, disable_coreml: false,
+            use_gpu: false,
+            intra_op_threads: None,
+            disable_coreml: false,
             initial_prompt: None,
         };
         let mut engine =
@@ -1793,7 +1811,9 @@ mod tests {
         let cfg = SttConfig {
             model_path: model_dir.to_string_lossy().into_owned(),
             sample_rate: 16_000,
-            use_gpu: false, intra_op_threads: None, disable_coreml: false,
+            use_gpu: false,
+            intra_op_threads: None,
+            disable_coreml: false,
             initial_prompt: None,
         };
         let mut engine = WhisperOnnxEngine::new(cfg).expect("engine constructs");

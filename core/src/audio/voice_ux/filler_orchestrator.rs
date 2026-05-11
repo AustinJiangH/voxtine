@@ -255,9 +255,7 @@ pub fn prerender_phrases<T: crate::inference::traits::TtsProvider>(
                 frame
             } else {
                 let src_rate = frame.sample_rate;
-                let need_rebuild = resampler
-                    .as_ref()
-                    .map_or(true, |(r, _)| *r != src_rate);
+                let need_rebuild = resampler.as_ref().map_or(true, |(r, _)| *r != src_rate);
                 if need_rebuild {
                     match Resampler::new(src_rate, sink_rate) {
                         Ok(r) => resampler = Some((src_rate, r)),
@@ -293,9 +291,7 @@ pub fn prerender_phrases<T: crate::inference::traits::TtsProvider>(
                 bank.phrases.push(Arc::<[AudioFrame]>::from(out));
             }
             Ok(()) => {
-                tracing::warn!(
-                    "filler prerender: phrase {phrase:?} produced no audio; skipping"
-                );
+                tracing::warn!("filler prerender: phrase {phrase:?} produced no audio; skipping");
             }
             Err(e) => {
                 tracing::warn!("filler prerender: synth for {phrase:?} failed: {e}");
@@ -602,10 +598,7 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        assert!(
-            barge.is_aborted(),
-            "filler must not clear the aborted flag"
-        );
+        assert!(barge.is_aborted(), "filler must not clear the aborted flag");
         assert_eq!(
             barge.generation(),
             gen_after_trigger,
@@ -650,7 +643,7 @@ mod tests {
         let mut tts = SineToneTts::new(16_000);
         let phrases = vec![
             "hmm".to_string(),
-            "".to_string(), // should be skipped
+            "".to_string(),   // should be skipped
             "  ".to_string(), // whitespace-only skipped
             "one moment".to_string(),
         ];
