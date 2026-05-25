@@ -19,8 +19,8 @@ pub enum McpError {
     Timeout { tool: String, after_ms: u64 },
     /// Tool's `arguments` JSON could not be parsed or didn't match the
     /// declared schema. Currently surfaced verbatim — schema validation
-    /// is delegated to the server (see `2026-04-23 MCP Client
-    /// Architecture.md` § Schema validation).
+    /// is delegated to the server, so the client trusts the rmcp error
+    /// and forwards it up to the LLM as a tool-result message.
     BadArguments(String),
     /// Catch-all for everything that doesn't fit a more specific
     /// variant. Kept as a string so error sites don't have to invent a

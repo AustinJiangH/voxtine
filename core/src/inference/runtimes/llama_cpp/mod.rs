@@ -43,18 +43,15 @@
 //! For `n_ctx <= DEFAULT_N_BATCH` this is strictly enough because the
 //! KV cache itself is bounded by `n_ctx`.
 //!
-//! Scope for V1 (per [[2026-04-21 LLM Backend Selection]]):
+//! Scope for V1:
 //! * temperature / top-p / top-k / repetition-penalty sampling
 //! * chat-template formatting via the model's embedded template when
 //!   available, otherwise a plain `role: content\n` concatenation
 //! * barge-in (abort flag is polled every token)
 //! * finish-reason propagation (`EndOfStream` / `MaxTokens` / `Aborted`
 //!   / `Error`)
-//! * **no tool-call parsing** — the raw tokens are forwarded to the
-//!   caller. Engine-side tool dispatch needs to catch up across all
-//!   real backends before it's worth parsing Llama-3.1-shape tokens
-//!   here. See the note at the bottom of
-//!   [[2026-04-21 LLM Backend Selection]] for status.
+//! * inline tool-call parsing for Hermes / Qwen-style
+//!   `<tool_call>{json}</tool_call>` markers — see `tool_call_parser`
 
 // Streaming parser that pulls `<tool_call>{json}</tool_call>` markers
 // out of llama.cpp's text output. Lives under this runtime because

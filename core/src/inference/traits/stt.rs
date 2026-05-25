@@ -24,8 +24,7 @@ pub struct SttConfig {
     pub initial_prompt: Option<String>,
     /// ORT `intra_op_num_threads` for the Whisper encoder + decoder
     /// sessions. `None` = library default. Wired by the runtime
-    /// allocator so STT doesn't fight LLM/TTS for cores. See
-    /// [[2026-04-27 Hardware Resource Orchestration]].
+    /// allocator so STT doesn't fight LLM/TTS for cores.
     pub intra_op_threads: Option<usize>,
     /// Force the Whisper-ONNX encoder onto the CPU EP even when
     /// `use_gpu = true`. Developer / debugging knob honoured only by

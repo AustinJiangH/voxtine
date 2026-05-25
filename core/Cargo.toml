@@ -21,8 +21,9 @@ default = ["llm-mock", "arch-whisper-onnx"]
 # `inference/architectures/<arch>/` (or `inference/runtimes/<runtime>/`
 # for the LLM, where the runtime IS the loader). The `arch-` prefix
 # distinguishes architecture-specific code from runtime-acceleration
-# features (`cuda`, `mlx`) — see the design doc
-# `2026-04-27 Inference Layout — Runtimes Architectures Python.md`.
+# features (`cuda`, `metal`, `vulkan`, `rocm`) — `arch-*` selects WHAT
+# is loaded (the model architecture's adapter), the hardware features
+# select WHERE it runs.
 #
 # * `arch-llama-cpp` — llama.cpp via `llama-cpp-2`. Runtime IS the
 #   loader: any GGUF works, no per-architecture file needed.
@@ -174,8 +175,7 @@ vpio = []
 # can call ecosystem tools without the embedding application implementing
 # them itself. M1 ships stdio transport only (subprocess-launched MCP
 # servers); HTTP + OAuth come in M3. Default off so the no-MCP build
-# stays slim. See `2026-04-23 MCP Client Architecture.md` for the
-# integration design.
+# stays slim.
 mcp = ["serde", "dep:rmcp", "dep:schemars", "dep:async-trait"]
 
 # Make public event + metrics types serde-serializable for use over IPC

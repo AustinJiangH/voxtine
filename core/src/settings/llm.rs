@@ -231,9 +231,9 @@ fn resolve_model_path(
 /// the ones compiled in. With `arch-llama-cpp` enabled and
 /// `VOXTINE_LLM_MODEL` pointing at a `.gguf` file, returns a llama.cpp
 /// settings; otherwise falls back to the mock. Once more real backends
-/// ship (MLX on macOS, OpenVINO on Windows+Intel), this grows the
-/// per-platform probe logic described in
-/// [[2026-04-21 LLM Backend Selection]].
+/// ship (MLX on macOS, OpenVINO on Windows+Intel), this grows
+/// per-platform probe logic — preferred backend per OS + accelerator,
+/// falling through the list until one returns settings.
 pub fn default_llm_for_platform() -> LlmSettings {
     #[cfg(feature = "arch-llama-cpp")]
     {

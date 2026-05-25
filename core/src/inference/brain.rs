@@ -8,7 +8,13 @@
 //! LLM calls per turn, RAG, filler audio, routing between models —
 //! all composition concerns that live inside a Brain.
 //!
-//! See [[2026-04-21 Direct and Agent Modes]] for when to use each.
+//! **Direct vs Agent modes:** Direct mode (the default) drives one
+//! `LlmProvider` per turn through the pipeline's built-in
+//! request-builder + tool-dispatch loop. Agent mode (this trait) hands
+//! control over to a user-supplied `Brain` that orchestrates whatever
+//! it wants. Pick Direct for a standard conversational agent, Agent
+//! for anything that doesn't fit the "one LLM call → tokens → TTS"
+//! shape.
 
 use crate::inference::traits::{GenerationRequest, LlmEvent, LlmProvider, Message, SamplingParams};
 use anyhow::Result;

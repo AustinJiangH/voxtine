@@ -205,9 +205,7 @@ fn main() {
                     // analyzer. This setup is fine for direct distribution
                     // + notarization, but a future MAS build would need a
                     // feature-gated path that drops the private-API flag
-                    // and falls back to opaque chrome. See the project doc
-                    // at obsidian-dev/dev/voxtine/2026-05-03 Tauri 2 Window
-                    // Transparency on macOS.md.
+                    // and falls back to opaque chrome.
                     //
                     // Reference: github.com/cloudworxx/tauri-plugin-mac-rounded-corners
                     use objc2::MainThreadMarker;

@@ -35,8 +35,9 @@ pub struct McpToolDef {
 }
 
 /// Tool-call annotations used by the voice UX layer to decide
-/// confirmation requirements. See `2026-04-23 MCP Voice UX
-/// Considerations.md` § confirmation flow.
+/// confirmation requirements. Destructive / write-side tools require
+/// a verbal "yes" from the user before dispatch when the trust policy
+/// is strict; read-only tools fire automatically.
 #[derive(Debug, Clone, Default)]
 pub struct ToolAnnotations {
     /// True if the server claims the tool may have destructive

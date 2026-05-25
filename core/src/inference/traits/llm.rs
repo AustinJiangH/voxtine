@@ -407,7 +407,6 @@ impl SentenceAccumulator {
     /// LLM output is full of clause boundaries, and waiting for the
     /// trailing period before any TTS work begins is the single
     /// largest contributor to per-response latency on the live path.
-    /// See [[2026-04-26 Per-Response Streaming Latency]].
     pub fn push(&mut self, token: &str) -> Option<String> {
         // Strip newlines as we accumulate. They're formatting cues
         // for the UI text bubble (which sees `LlmEvent::Token` raw)

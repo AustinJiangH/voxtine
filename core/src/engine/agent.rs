@@ -361,10 +361,9 @@ where
             event_broadcast: broadcast_tx,
             // Agent mode doesn't wire the conversation control channel
             // yet — brains manage their own history externally and
-            // don't go through `Pipeline::history`. Adding it is a
-            // separate follow-up (the BrainPipeline would need its own
-            // hook for "drop whatever the brain remembers"), tracked
-            // with [[2026-04-23 Module Layout]].
+            // don't go through `Pipeline::history`. Adding it would
+            // require the BrainPipeline to expose a "drop whatever the
+            // brain remembers" hook; that's a separate follow-up.
             conv_cmd_tx: None,
             // Brain mode doesn't integrate MCP in M1 — brains own
             // their tools. The in-process MCP server adapter (deferred

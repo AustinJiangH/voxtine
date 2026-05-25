@@ -67,8 +67,9 @@ where
     }
 
     /// Run until `audio_rx` closes. Spawns the dedicated `SttWorker`
-    /// internally; mirrors `Pipeline::run_loop`. See the design doc
-    /// `2026-04-22 Pipeline STT Architecture.md` for rationale.
+    /// internally; mirrors `Pipeline::run_loop`. The STT worker runs
+    /// on its own task so transcription can overlap with the pipeline's
+    /// audio-handling loop without either side blocking the other.
     pub async fn run_loop(mut self, mut audio_rx: mpsc::Receiver<AudioFrame>) -> Result<()> {
         let stt = self
             .stt

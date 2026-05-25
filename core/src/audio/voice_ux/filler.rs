@@ -25,8 +25,7 @@
 //!   — for example a soft chime or room tone.
 //! * Offer `Adaptive` which picks the right source automatically
 //!   based on the expected wait ("0-500ms: silence; 500ms-2s: phrase;
-//!   >2s: looping ambience"). See
-//!   `2026-04-23 Voice UX Polish.md` for the full tier mapping.
+//!   >2s: looping ambience").
 //!
 //! Programmatic callers (tests, advanced integrations) use
 //! [`FillerSource::Custom`] with a trait object for full control.

@@ -13,9 +13,9 @@ use crate::engine::pipeline::direct::TurnMetrics;
 /// Observational hooks fired as the pipeline processes a conversation.
 /// Tool dispatch is NOT a handler hook — it's handled exclusively by
 /// the MCP dispatcher (when the `mcp` feature is on and a registry is
-/// configured). See `2026-04-23 MCP Client Architecture.md` for the
-/// rationale and the in-process MCP server adapter as the escape hatch
-/// for app-internal tools.
+/// configured). App-internal tools that aren't MCP-shaped can be
+/// surfaced as an in-process MCP server adapter rather than a separate
+/// handler entry point.
 pub trait AgentHandler: Send + 'static {
     fn on_speech_started(&mut self) {}
     fn on_speech_ended(&mut self) {}

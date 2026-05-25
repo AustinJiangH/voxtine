@@ -129,8 +129,7 @@ where
     /// Thinking-sound config. Default disabled. When enabled, a
     /// looping low-volume sound plays during the gap between user
     /// speech end and first real TTS frame, masking arbitrarily
-    /// long synthesis waits. See
-    /// [[2026-04-26 Per-Response Streaming Latency]].
+    /// long synthesis waits.
     thinking_sound: crate::audio::voice_ux::ThinkingSoundConfig,
     /// Whether reasoning-capable LLMs (Qwen3 family etc.) emit a
     /// `<think>...</think>` block before their answer. Default
@@ -269,8 +268,7 @@ where
     /// an [`crate::mcp::McpToolDispatcher`] from the registry and hands
     /// it to the pipeline; every `LlmEvent::ToolCall` routes through
     /// the dispatcher and returns a `Message::tool` result the LLM
-    /// sees on its continuation. See
-    /// `2026-04-23 MCP Client Architecture.md` for the full design.
+    /// sees on its continuation.
     ///
     /// Feature-gated on `mcp`. Without the feature the method doesn't
     /// exist; build a registry under the feature flag.
@@ -769,9 +767,8 @@ impl AudioSource for BoxedSource {
 /// mode); `RunningEngine` wraps it with a stable public API.
 ///
 /// Brain mode has no MCP integration today — Agent-mode brains handle
-/// their own tools internally (future: in-process MCP server adapter,
-/// documented in `2026-04-23 MCP Client Architecture.md`). Leave the
-/// mcp fields `None` in Brain mode.
+/// their own tools internally. Leave the mcp fields `None` in Brain
+/// mode.
 pub struct RunningEngineCore {
     pub source: Box<dyn AudioSource>,
     pub sink: Arc<dyn AudioSink>,
