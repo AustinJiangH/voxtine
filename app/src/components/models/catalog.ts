@@ -110,6 +110,16 @@ export const LLM_CHOICES: ModelChoice[] = [
     settings: { llm: "llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" },
   },
   {
+    id: "gemma-4-12b",
+    label: "Gemma 4 12B",
+    selectLabel: "Gemma 4 12B — Google, Apache 2.0",
+    description:
+      "Google's 12 B instruction-tuned model under Apache 2.0. Slightly heavier than Qwen3 8 B (~7.4 GB on disk, ~16 GB RAM for comfortable use); reasoning quality is on the same level. Pick this when license posture matters or when you want a Google-flavored alternative. The same upstream repo ships a multimodal projector for native audio + vision input — we run text-only here today (Whisper still handles STT in front), but the path is reserved for a future direct-voice mode.",
+    traits: ["Google", "Apache 2.0", "16 GB RAM", "Multimodal-ready"],
+    assetIds: ["gemma_4_12b_gguf"],
+    settings: { llm: "llm/gemma-4-12B-it-Q4_K_M.gguf" },
+  },
+  {
     id: "qwen3-30b-a3b",
     label: "Qwen3 30B-A3B",
     selectLabel: "Qwen3 30B-A3B — MoE, fast inference",

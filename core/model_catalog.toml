@@ -495,6 +495,21 @@ path  = "llm/Qwen3-8B-Q4_K_M.gguf"
 url   = "https://huggingface.co/unsloth/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf"
 kind  = "llm"
 
+# Gemma 4 12B Instruction-Tuned, Apache-2.0. ggml-org hosts the
+# official upstream GGUF conversion. Same repo also ships the
+# `mmproj-*.gguf` multimodal projector for vision + audio inputs;
+# we ship only the text-only path today (the LLM provider's Rust
+# binding doesn't expose llama.cpp's mtmd API yet). The mmproj
+# sidecar is intentionally NOT listed as an asset — pulling it in
+# without wiring the multimodal codepath would download ~3 GB the
+# user can't use.
+[[asset]]
+id    = "gemma_4_12b_gguf"
+label = "Gemma 4 12B Instruct GGUF"
+path  = "llm/gemma-4-12B-it-Q4_K_M.gguf"
+url   = "https://huggingface.co/ggml-org/gemma-4-12B-it-GGUF/resolve/main/gemma-4-12B-it-Q4_K_M.gguf"
+kind  = "llm"
+
 [[asset]]
 id    = "qwen3_30b_a3b_gguf"
 label = "Qwen3 30B-A3B Instruct GGUF"
